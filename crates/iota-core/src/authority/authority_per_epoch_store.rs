@@ -278,7 +278,8 @@ impl CongestionControlParameters {
                 .max_accumulated_txn_cost_per_object_in_mysticeti_commit_as_option(),
             max_congestion_limit_overshoot_per_commit: protocol_config
                 .max_congestion_limit_overshoot_per_commit_as_option(),
-            max_concurrent_execution_workers: protocol_config.concurrent_execution_workers(),
+            max_concurrent_execution_workers: protocol_config
+                .max_concurrent_execution_workers_as_option(),
             max_gas_price: protocol_config.max_gas_price(),
             use_congestion_limit_overshoot_in_gas_price_feedback_mechanism: protocol_config
                 .congestion_limit_overshoot_in_gas_price_feedback_mechanism(),
@@ -7986,6 +7987,25 @@ impl AuthorityPerEpochStore {
         self.consensus_quarantine
             .read()
             .load_stored_object_debts_for_testing(for_randomness, object_ids)
+    }
+
+    /// The execution-worker debt row in the epoch tables, with the round
+    /// that recorded it. Debt of commits still in the quarantine is not
+    /// there.
+    #[cfg(test)]
+    pub(crate) fn stored_worker_debt_for_testing(
+        &self,
+    ) -> IotaResult<
+        Option<(
+            CommitRound,
+            crate::authority::shared_object_congestion_tracker::WorkerDebtSlots,
+        )>,
+    > {
+        Ok(self
+            .tables()?
+            .congestion_control_worker_debt
+            .get(&SINGLETON_KEY)?
+            .map(CongestionWorkerDebt::into_v1))
     }
 
     #[cfg(test)]

@@ -1175,6 +1175,17 @@ fn disable_claim_account() -> iota_protocol_config::OverrideGuard {
     })
 }
 
+/// Clears the execution worker limit until the returned guard is dropped, so
+/// that a kept claim keeps its address until the epoch ends, whatever its
+/// outcome.
+#[cfg(msim)]
+fn without_execution_worker_limit() -> iota_protocol_config::OverrideGuard {
+    iota_protocol_config::ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.disable_max_concurrent_execution_workers_for_testing();
+        config
+    })
+}
+
 /// Executes `tx`, sent by a claimed account, signed by the account's built-in
 /// authenticator with `keypair`, as an explicit account must sign. A
 /// just-claimed account is not visible at the commit until its claim is a
@@ -1535,6 +1546,24 @@ async fn sponsored_claim_account_succeeds() {
     assert!(effects.status().is_success(), "{:?}", effects.status());
 }
 
+/// Under the execution worker limit, a failed claim frees its address: of two
+/// claims sent to two validators, the one that is not kept is dropped as not
+/// final, and refused once the account exists.
+#[cfg(msim)]
+#[sim_test]
+async fn claims_sent_to_two_validators_keep_one() {
+    run_claims_sent_to_two_validators(true).await;
+}
+
+/// Without the execution worker limit, a kept claim keeps its address: of two
+/// claims sent to two validators, the one that is not kept is dropped for
+/// good.
+#[cfg(msim)]
+#[sim_test]
+async fn claims_sent_to_two_validators_keep_one_without_the_execution_worker_limit() {
+    run_claims_sent_to_two_validators(false).await;
+}
+
 /// Two claims of one address submitted to two validators at once, so that no
 /// validator's soft lock sees both: both reach consensus, and post-consensus
 /// validation keeps one. Every node executes the same one; every validator
@@ -1545,8 +1574,7 @@ async fn sponsored_claim_account_succeeds() {
 /// records; sent again once the account exists, every validator refuses it
 /// with `AccountAlreadyExplicit`.
 #[cfg(msim)]
-#[sim_test]
-async fn claims_sent_to_two_validators_keep_one() {
+async fn run_claims_sent_to_two_validators(execution_worker_limit: bool) {
     use iota_sdk_types::ObjectId;
     use iota_types::{
         error::{IotaError, UserInputError},
@@ -1554,6 +1582,7 @@ async fn claims_sent_to_two_validators_keep_one() {
     };
 
     telemetry_subscribers::init_for_testing();
+    let _guard = (!execution_worker_limit).then(without_execution_worker_limit);
     let test_cluster = TestClusterBuilder::new().build().await;
     let owner = test_cluster.get_address_0();
     let keypair = wallet_keypair(&test_cluster, owner);
@@ -1621,6 +1650,10 @@ async fn claims_sent_to_two_validators_keep_one() {
             .protocol_config()
             .allow_claim_account_after_failed_claim()
     });
+    assert_eq!(
+        failed_claim_frees_its_address, execution_worker_limit,
+        "the validators' config must be the one this case is for"
+    );
     if failed_claim_frees_its_address {
         for validator in &validators {
             let answer = submit_to(&test_cluster, validator, claims[loser].clone()).await;

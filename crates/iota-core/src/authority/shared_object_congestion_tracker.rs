@@ -2745,6 +2745,85 @@ mod object_cost_tests {
         }
     }
 
+    // With the chain's per-commit limit of 10 and overshoot of 100, each
+    // commit starting from the debt the previous one left: a commit without
+    // debt schedules 110 transactions per worker and leaves a debt of [0, 100)
+    // on every worker, the next commit has room for 10 per worker, ten commits
+    // without transactions clear the debt, and the next one schedules 110 per
+    // worker again.
+    #[rstest]
+    fn test_worker_debt_carries_over_with_chain_limits(#[values(1, 8, 24)] workers: u16) {
+        const LIMIT: ExecutionTime = 10;
+        const OVERSHOOT: ExecutionTime = 100;
+        let mut congestion_control_parameters = CongestionControlParameters::new_for_test(
+            PerObjectCongestionControlMode::TotalTxCount,
+            true,
+            Some(LIMIT),
+            Some(OVERSHOOT),
+            TEST_ONLY_GAS_PRICE,
+            false,
+            false,
+        );
+        congestion_control_parameters.set_max_concurrent_execution_workers_for_test(workers);
+        let per_worker = |count: ExecutionTime| count as usize * usize::from(workers);
+
+        // Runs the commit at `round` from the debt recorded at `round - 1`,
+        // offering owned-object-only transactions until one is deferred or
+        // `offered` are scheduled. Returns how many were scheduled and the
+        // debt the commit leaves.
+        let run_commit = |round: CommitRound, previous_debt: WorkerDebtSlots, offered: usize| {
+            let mut tracker = SharedObjectCongestionTracker::new(
+                Vec::new(),
+                CongestionWorkerDebt::new(round - 1, previous_debt).decayed(round, LIMIT),
+                Vec::new(),
+                congestion_control_parameters.clone(),
+            );
+            let previously_deferred = PreviouslyDeferredTransactions::new();
+            let mut scheduled = 0;
+            while scheduled < offered {
+                let tx = build_transaction(&[], 0, TEST_ONLY_GAS_PRICE);
+                match tracker.try_schedule(&tx, &previously_deferred, round) {
+                    SequencingResult::Schedule(start_time) => {
+                        tracker.bump_object_execution_slots(&tx, start_time);
+                        scheduled += 1;
+                    }
+                    SequencingResult::Defer(_, congested_objects) => {
+                        assert!(congested_objects.is_empty());
+                        break;
+                    }
+                    SequencingResult::DeferForDependency(..) => {
+                        panic!("no transaction has a dependency")
+                    }
+                }
+            }
+            (scheduled, tracker.accumulated_worker_debt(LIMIT).unwrap())
+        };
+        let full_debt = vec![(0, OVERSHOOT, workers)];
+
+        let (scheduled, debt) = run_commit(1, Vec::new(), usize::MAX);
+        assert_eq!(scheduled, per_worker(LIMIT + OVERSHOOT));
+        assert_eq!(debt, full_debt);
+
+        let (scheduled, mut debt) = run_commit(2, debt, usize::MAX);
+        assert_eq!(scheduled, per_worker(LIMIT));
+        assert_eq!(debt, full_debt);
+
+        for empty_commits in 1..=10 {
+            let round = 2 + empty_commits;
+            (_, debt) = run_commit(round, debt, 0);
+            let remaining = OVERSHOOT - LIMIT * empty_commits;
+            let expected = if remaining > 0 {
+                vec![(0, remaining, workers)]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(debt, expected, "round {round}");
+        }
+
+        let (scheduled, _) = run_commit(13, debt, usize::MAX);
+        assert_eq!(scheduled, per_worker(LIMIT + OVERSHOOT));
+    }
+
     // A worker-shed transaction gets the same deferral-key bookkeeping as an
     // object-shed one: a fresh deferral starts from the current commit round,
     // and a previously-deferred transaction keeps its original round.

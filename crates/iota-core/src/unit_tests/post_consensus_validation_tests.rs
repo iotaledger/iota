@@ -9072,6 +9072,182 @@ async fn deferred_transaction_lock_blocks_a_competitor_after_its_commit_flushes(
     );
 }
 
+/// Under execution-worker congestion control with an overshoot, each commit
+/// starts from the worker debt the previous one left: from the quarantine, or
+/// from the epoch tables once that commit has flushed, aged by the rounds
+/// skipped since. After a restart, replaying the commits that had not flushed
+/// schedules the same transactions.
+#[tokio::test]
+async fn execution_worker_debt_carries_over_flushes_and_is_replayed() {
+    // One worker with a per-commit limit of 1 and an overshoot of 2: a commit
+    // without debt schedules 3 transactions and leaves a debt of [0, 2).
+    let guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_per_object_congestion_control_mode_for_testing(
+            iota_protocol_config::PerObjectCongestionControlMode::TotalTxCount,
+        );
+        config.set_max_accumulated_txn_cost_per_object_in_mysticeti_commit_for_testing(1);
+        config.set_max_congestion_limit_overshoot_per_commit_for_testing(2);
+        config.set_max_concurrent_execution_workers_for_testing(1);
+        config.set_separate_gas_price_feedback_mechanism_for_randomness_for_testing(false);
+        config.set_max_deferral_rounds_for_congestion_control_for_testing(10);
+        config
+    });
+    let (sender, key): (Address, AccountPrivateKey) = get_key_pair();
+    let ids: Vec<_> = (0..14).map(|_| ObjectId::random()).collect();
+    let mut s = setup_handler_object_state_with_config_guard(
+        ids.iter()
+            .map(|id| Object::with_id_owner_for_testing(*id, sender))
+            .collect(),
+        Some(guard),
+    )
+    .await;
+    let transfers: Vec<_> = ids
+        .chunks(2)
+        .map(|pair| s.build_transfer(&pair[0], &pair[1], sender, &key, Address::random()))
+        .collect();
+    let (first_transfers, later_transfers) = transfers.split_at(5);
+    let digests = |scheduled: &[VerifiedExecutableTransaction]| {
+        scheduled
+            .iter()
+            .map(|tx| *tx.digest())
+            .collect::<BTreeSet<_>>()
+    };
+    let metrics = s.authority.metrics.clone();
+
+    let commit_1 = digests(&s.process_at(1, first_transfers).await);
+    assert_eq!(commit_1.len(), 3);
+    assert_eq!(metrics.consensus_handler_execution_worker_debt.get(), 2);
+    // No shared object is used, so this is the execution workers' end time.
+    assert_eq!(
+        metrics
+            .consensus_handler_max_object_costs
+            .with_label_values(&["regular_commit"])
+            .get(),
+        3
+    );
+    assert_eq!(
+        metrics.consensus_handler_commit_deferred_transactions.get(),
+        2
+    );
+    assert_eq!(
+        s.epoch_store.stored_worker_debt_for_testing().unwrap(),
+        None
+    );
+
+    // Flushing commit 1 moves its debt into the epoch tables.
+    let executed: Vec<_> = first_transfers
+        .iter()
+        .filter(|tx| commit_1.contains(tx.digest()))
+        .map(|tx| *s.execute(tx.clone()).transaction_digest())
+        .collect();
+    let height = s
+        .checkpoint_roots()
+        .into_iter()
+        .map(|(height, _)| height)
+        .max()
+        .expect("commit 1 has a pending checkpoint");
+    s.epoch_store
+        .flush_pushed_commits_for_testing(height, 1, executed)
+        .unwrap();
+    assert_eq!(
+        s.epoch_store.stored_worker_debt_for_testing().unwrap(),
+        Some((1, vec![(0, 2, 1)]))
+    );
+
+    // Commit 2 starts from that row and has room for one of the two deferred
+    // transfers.
+    let commit_2 = digests(&s.process_at(2, &[]).await);
+    assert_eq!(commit_2.len(), 1);
+    assert_eq!(metrics.consensus_handler_execution_worker_debt.get(), 2);
+    assert_eq!(
+        metrics.consensus_handler_commit_deferred_transactions.get(),
+        1
+    );
+
+    // Commit 4 skips round 3, so the debt recorded at round 2 has aged by one
+    // round's limit and leaves room for two transactions: the transfer still
+    // deferred, which wins the tie on gas price, and one of the two new ones.
+    let still_deferred = first_transfers
+        .iter()
+        .map(|tx| *tx.digest())
+        .find(|digest| !commit_1.contains(digest) && !commit_2.contains(digest))
+        .unwrap();
+    let commit_4 = digests(&s.process_at(4, later_transfers).await);
+    assert_eq!(commit_4.len(), 2);
+    assert!(commit_4.contains(&still_deferred));
+    assert_eq!(
+        metrics.consensus_handler_commit_deferred_transactions.get(),
+        1
+    );
+
+    // A restart loses commits 2 and 4, which had not flushed. Replayed from the
+    // row of commit 1, they schedule the same transactions.
+    s.restart_epoch_store().await;
+    assert_eq!(digests(&s.process_at(2, &[]).await), commit_2);
+    assert_eq!(digests(&s.process_at(4, later_transfers).await), commit_4);
+}
+
+/// With one transaction scheduled per commit, the transfers that do not fit
+/// are deferred again at every commit until the deferral limit. Then all those
+/// still waiting are cancelled in one commit, which sends them all to
+/// execution although only the one scheduled transfer occupies the worker.
+#[tokio::test]
+async fn deferred_transactions_past_the_limit_are_all_cancelled_in_one_commit() {
+    const TRANSFERS: usize = 50;
+    let (sender, key): (Address, AccountPrivateKey) = get_key_pair();
+    let ids: Vec<_> = (0..2 * TRANSFERS).map(|_| ObjectId::random()).collect();
+    let s = setup_handler_object_state_with_config_guard(
+        ids.iter()
+            .map(|id| Object::with_id_owner_for_testing(*id, sender))
+            .collect(),
+        Some(one_transaction_per_commit()),
+    )
+    .await;
+    let transfers: Vec<_> = ids
+        .chunks(2)
+        .map(|pair| s.build_transfer(&pair[0], &pair[1], sender, &key, Address::random()))
+        .collect();
+    let by_digest: std::collections::HashMap<_, _> =
+        transfers.iter().map(|tx| (*tx.digest(), tx)).collect();
+    let metrics = s.authority.metrics.clone();
+    let worker_cancellations = || {
+        metrics
+            .consensus_handler_cancelled_transactions
+            .with_label_values(&["execution_worker_congestion"])
+            .get()
+    };
+
+    // Deferred at commit 1, a transfer stays within the limit of 10 deferral
+    // rounds up to commit 10.
+    for commit in 1..=10 {
+        let new_transfers = if commit == 1 { &transfers[..] } else { &[] };
+        let scheduled = s.process_at(commit, new_transfers).await;
+        assert_eq!(scheduled.len(), 1, "commit {commit}");
+        assert_eq!(
+            metrics.consensus_handler_commit_deferred_transactions.get(),
+            (TRANSFERS - commit as usize) as i64,
+            "commit {commit}"
+        );
+        assert_eq!(worker_cancellations(), 0, "commit {commit}");
+        // Each commit waits until the commit at its horizon is fully executed.
+        let effects = s.execute(by_digest[scheduled[0].digest()].clone());
+        s.complete_commit(commit, &[&effects]);
+    }
+
+    let commit_11 = s.process_at(11, &[]).await;
+    assert_eq!(commit_11.len(), TRANSFERS - 10);
+    assert_eq!(worker_cancellations(), (TRANSFERS - 11) as u64);
+    assert_eq!(
+        metrics.consensus_handler_commit_deferred_transactions.get(),
+        0
+    );
+    assert!(
+        s.epoch_store
+            .get_all_deferred_transactions_for_test()
+            .is_empty()
+    );
+}
+
 /// An account's transaction that pays its own gas, kept at commit 1 behind a
 /// transfer with a higher gas price and deferred by congestion control, is
 /// reloaded and kept at commit 2 and executes through the scheduler. The
@@ -14091,7 +14267,11 @@ async fn setup_claim_test(
 ) -> HandlerObjectStateSetup {
     setup_handler_object_state_with_config_guard(
         genesis_objects,
-        execution_worker_limit.then(execution_worker_limit_out_of_reach),
+        Some(if execution_worker_limit {
+            execution_worker_limit_out_of_reach()
+        } else {
+            without_execution_worker_limit()
+        }),
     )
     .await
 }
@@ -17652,6 +17832,8 @@ async fn plain_signed_sponsor_drop_is_saved_as_a_copy_when_the_sponsor_cannot_au
         config.set_enable_move_authentication_for_sponsor_for_testing(false);
         if execution_worker_limit {
             set_execution_worker_limit_out_of_reach(&mut config);
+        } else {
+            config.disable_max_concurrent_execution_workers_for_testing();
         }
         config
     });
@@ -17794,6 +17976,8 @@ async fn transaction_failing_two_checks_is_dropped_for_the_first_one_in_the_loop
         config.set_enable_transaction_dependencies_for_testing(true);
         if execution_worker_limit {
             set_execution_worker_limit_out_of_reach(&mut config);
+        } else {
+            config.disable_max_concurrent_execution_workers_for_testing();
         }
         config
     });
@@ -17942,6 +18126,8 @@ async fn attested_claims_and_plain_copies_get_the_decisions_of_unattested_ones(
         config.set_attestation_max_refuted_units_squared_for_testing(100);
         if execution_worker_limit {
             set_execution_worker_limit_out_of_reach(&mut config);
+        } else {
+            config.disable_max_concurrent_execution_workers_for_testing();
         }
         config
     });
@@ -18235,7 +18421,11 @@ async fn admission_never_rejects_what_the_commit_keeps(
 async fn claim_decisions_do_not_depend_on_the_number_of_readers(
     #[values(false, true)] execution_worker_limit: bool,
 ) {
-    let _guard = execution_worker_limit.then(execution_worker_limit_out_of_reach);
+    let _guard = if execution_worker_limit {
+        execution_worker_limit_out_of_reach()
+    } else {
+        without_execution_worker_limit()
+    };
     let keys = KeyHolder::every_scheme(73);
     let (claimed_here, claimed_before, unclaimed) = (&keys[0], &keys[1], &keys[2]);
     let account_id = ObjectId::random();

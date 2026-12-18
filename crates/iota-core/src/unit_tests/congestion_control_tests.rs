@@ -11,7 +11,7 @@ use iota_protocol_config::{
 };
 use iota_sdk_types::{
     Address, ExecutionError, ExecutionStatus, Identifier, InputSharedObject, ObjectId,
-    ObjectReference, ObjectVersion, RandomnessRound, SharedObjectReference, Transaction,
+    ObjectReference, ObjectVersion, Owner, RandomnessRound, SharedObjectReference, Transaction,
     TransactionDigest, TransactionEffects, TransactionKind, Version,
 };
 use iota_test_transaction_builder::TestTransactionBuilder;
@@ -29,7 +29,7 @@ use iota_types::{
         CallArg, TEST_ONLY_GAS_UNIT_FOR_OBJECT_BASICS, TEST_ONLY_GAS_UNIT_FOR_TRANSFER,
         TransactionAPI as _, TransactionEnvelope, TransactionKey, VerifiedTransaction,
     },
-    utils::to_sender_signed_transaction,
+    utils::{to_sender_signed_transaction, to_sender_signed_transaction_with_multi_signers},
 };
 
 use crate::{
@@ -110,6 +110,8 @@ impl TestSetup {
         protocol_config.set_max_congestion_limit_overshoot_per_commit_for_testing(
             max_congestion_limit_overshoot_per_commit,
         );
+        // Tests of execution-worker congestion control set the limit themselves.
+        protocol_config.disable_max_concurrent_execution_workers_for_testing();
 
         // Set max deferral rounds to 0 to testr cancellation. All deferred transactions
         // will be cancelled.
@@ -2345,10 +2347,18 @@ impl SharedObjectSequencing {
         protocol_config.set_max_deferral_rounds_for_congestion_control_for_testing(10);
         protocol_config.set_enable_transaction_dependencies_for_testing(true);
         protocol_config.set_report_pending_transaction_dependency_error_for_testing(false);
-        if let Some(workers) = workers {
-            protocol_config.set_max_concurrent_execution_workers_for_testing(workers);
-            protocol_config
-                .set_separate_gas_price_feedback_mechanism_for_randomness_for_testing(false);
+        match workers {
+            Some(workers) => {
+                protocol_config.set_max_concurrent_execution_workers_for_testing(workers);
+                protocol_config
+                    .set_separate_gas_price_feedback_mechanism_for_randomness_for_testing(false);
+            }
+            // As on the chains without the execution worker limit.
+            None => {
+                protocol_config.disable_max_concurrent_execution_workers_for_testing();
+                protocol_config
+                    .set_separate_gas_price_feedback_mechanism_for_randomness_for_testing(true);
+            }
         }
         adjust(&mut protocol_config);
         let authority = TestAuthorityBuilder::new()
@@ -3374,4 +3384,178 @@ async fn execution_worker_debt_gauge_reports_the_time_past_the_commit_limit() {
         metrics.consensus_handler_commit_deferred_transactions.get(),
         1
     );
+}
+
+// A sponsored owned-object-only transaction cancelled for execution-worker
+// congestion: the cancellation version is carried on the sponsor's gas coin,
+// the sponsor is charged, the sender's input moves to its next version without
+// being transferred, and re-execution from the effects reproduces identical
+// effects.
+#[sim_test]
+async fn test_execution_worker_congestion_cancels_sponsored_tx() {
+    telemetry_subscribers::init_for_testing();
+
+    // Same setup as the owned-object-only cancellation test: one execution
+    // worker, one transaction per commit, no deferral allowance.
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_per_object_congestion_control_mode_for_testing(
+            PerObjectCongestionControlMode::TotalTxCount,
+        );
+        config.set_max_accumulated_txn_cost_per_object_in_mysticeti_commit_for_testing(1);
+        config.set_max_congestion_limit_overshoot_per_commit_for_testing(0);
+        config.set_max_concurrent_execution_workers_for_testing(1);
+        config.set_separate_gas_price_feedback_mechanism_for_randomness_for_testing(false);
+        config.set_max_deferral_rounds_for_congestion_control_for_testing(0);
+        config
+    });
+
+    let (sender, sender_key): (_, AccountPrivateKey) = get_key_pair();
+    let (sponsor, sponsor_key): (_, AccountPrivateKey) = get_key_pair();
+    let object_ids = [ObjectId::random(), ObjectId::random()];
+    let gas_ids = [ObjectId::random(), ObjectId::random()];
+    let authority = init_state_with_ids(
+        object_ids
+            .iter()
+            .map(|id| (sender, *id))
+            .chain(gas_ids.iter().map(|id| (sponsor, *id)))
+            .collect::<Vec<_>>(),
+    )
+    .await;
+    let epoch_store = authority.epoch_store_for_testing();
+    let rgp = authority.reference_gas_price_for_testing().unwrap();
+
+    let genesis_objects: Vec<Object> = object_ids
+        .iter()
+        .chain(&gas_ids)
+        .map(|id| authority.get_object(id).unwrap())
+        .collect();
+
+    // Two transfers by the sender, each paid for with one of the sponsor's
+    // coins.
+    let transactions: Vec<_> = object_ids
+        .iter()
+        .zip(&gas_ids)
+        .map(|(object_id, gas_id)| {
+            let mut builder = ProgrammableTransactionBuilder::new();
+            builder
+                .transfer_object(
+                    dbg_addr(2),
+                    authority.get_object(object_id).unwrap().object_ref(),
+                )
+                .unwrap();
+            let data = Transaction::new_programmable_allow_sponsor(
+                sender,
+                vec![authority.get_object(gas_id).unwrap().object_ref()],
+                builder.finish(),
+                rgp * TEST_ONLY_GAS_UNIT_FOR_TRANSFER,
+                rgp,
+                sponsor,
+            );
+            to_sender_signed_transaction_with_multi_signers(data, vec![&sender_key, &sponsor_key])
+        })
+        .collect();
+
+    let sequenced_transactions = transactions
+        .iter()
+        .map(|tx| {
+            SequencedConsensusTransaction::new_test(ConsensusTransaction {
+                kind: ConsensusTransactionKind::UserTransactionV1(Box::new(
+                    AttestedTransaction::new(tx.clone(), None),
+                )),
+                tracking_id: Default::default(),
+            })
+        })
+        .collect();
+
+    let checkpoint_service = Arc::new(CheckpointServiceNoop {});
+    let (executable_transactions, assigned_versions) = epoch_store
+        .process_consensus_transactions_for_tests(
+            sequenced_transactions,
+            &checkpoint_service,
+            authority.get_object_cache_reader().as_ref(),
+            &authority.metrics,
+            true,
+            authority.as_ref(),
+        )
+        .await
+        .unwrap();
+    let assigned_versions = assigned_versions.into_map();
+    assert_eq!(executable_transactions.len(), 2);
+
+    let mut cancelled = Vec::new();
+    for schedulable in &executable_transactions {
+        let tx = schedulable
+            .as_tx()
+            .expect("the commit schedules only transactions here");
+        let env = ExecutionEnv::new().with_assigned_versions(
+            assigned_versions
+                .get(&tx.key())
+                .cloned()
+                .unwrap_or_default(),
+        );
+        let (effects, _) = authority
+            .try_execute_immediately(tx, env, &epoch_store)
+            .unwrap();
+        let is_cancelled = match effects.status() {
+            ExecutionStatus::Success => false,
+            ExecutionStatus::Failure {
+                error:
+                    ExecutionError::ExecutionCanceledDueToExecutionWorkerCongestion {
+                        suggested_gas_price,
+                    },
+                command: None,
+            } => {
+                assert!(*suggested_gas_price > rgp);
+                true
+            }
+            other => panic!("expected success or congestion cancellation, got {other:?}"),
+        };
+        if is_cancelled {
+            cancelled.push((tx.clone(), effects));
+        }
+    }
+    assert_eq!(
+        cancelled.len(),
+        1,
+        "exactly one transaction fits the single execution worker"
+    );
+    let (cancelled_tx, effects) = cancelled.pop().unwrap();
+
+    // The sponsor's coin carried the cancellation and paid for it; the
+    // sender's object moved to its next version but still belongs to it.
+    let gas_id = cancelled_tx.transaction().gas()[0].object_id;
+    let object_id = object_ids[gas_ids.iter().position(|id| *id == gas_id).unwrap()];
+    let mutated_owner = |id: ObjectId| {
+        effects
+            .mutated()
+            .iter()
+            .find(|mutated| mutated.reference().object_id == id)
+            .map(|mutated| *mutated.owner())
+    };
+    assert_eq!(mutated_owner(gas_id), Some(Owner::Address(sponsor)));
+    assert_eq!(mutated_owner(object_id), Some(Owner::Address(sender)));
+    assert!(effects.gas_cost_summary().computation_cost > 0);
+    assert!(effects.input_shared_objects().is_empty());
+
+    // Re-execution from the effects must reproduce identical effects.
+    let authority_2 = init_state_with_objects(genesis_objects).await;
+    let epoch_store_2 = authority_2.epoch_store_for_testing();
+    let assigned_versions_2 = epoch_store_2
+        .acquire_shared_version_assignments_from_effects(
+            &cancelled_tx,
+            &effects,
+            authority_2.get_object_cache_reader().as_ref(),
+        )
+        .unwrap();
+    // The second authority executes the transaction outside the consensus
+    // handler, so it is assigned a commit first, as the handler would.
+    epoch_store_2.assign_to_a_new_commit_for_testing(&[cancelled_tx.key()]);
+    let (effects_2, _) = authority_2
+        .try_execute_immediately(
+            &cancelled_tx,
+            ExecutionEnv::new().with_assigned_versions(assigned_versions_2),
+            &epoch_store_2,
+        )
+        .unwrap();
+    assert_eq!(effects, effects_2);
 }

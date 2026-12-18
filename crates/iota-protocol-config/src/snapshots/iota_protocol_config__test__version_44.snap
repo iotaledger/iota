@@ -38,7 +38,6 @@ feature_flags:
   consensus_median_timestamp_with_checkpoint_enforcement: true
   consensus_commit_transactions_only_for_traversed_headers: true
   congestion_limit_overshoot_in_gas_price_feedback_mechanism: true
-  separate_gas_price_feedback_mechanism_for_randomness: true
   metadata_in_module_bytes: true
   publish_package_metadata: true
   enable_move_authentication: true
@@ -389,6 +388,7 @@ max_committee_members_count: 100
 deny_rule_update_max_entries_per_tx: 1000
 consensus_gc_depth: 60
 max_congestion_limit_overshoot_per_commit: 100
+max_concurrent_execution_workers: 24
 pcool_deterministic_validation_horizon_distance: 4
 scorer_version: 3
 consensus_absent_rounds_min_gap: 60
@@ -430,3 +430,4 @@ object_runtime_max_loaded_child_value_size: 5000000
 max_generic_instantiation_type_nodes_per_function: 10000
 max_generic_instantiation_type_nodes_per_module: 500000
 bcs_per_input_abstract_unit_cost: 20
+claim_account_max_failed_claims_per_address: 10

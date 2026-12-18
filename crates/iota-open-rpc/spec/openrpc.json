@@ -1383,7 +1383,7 @@
                 "secp256r1_strict_public_keys": true,
                 "select_committee_from_eligible_validators": true,
                 "select_committee_supporting_next_epoch_version": true,
-                "separate_gas_price_feedback_mechanism_for_randomness": true,
+                "separate_gas_price_feedback_mechanism_for_randomness": false,
                 "track_non_committee_eligible_validators": true,
                 "type_layout_cache_v2": true,
                 "uncompressed_g1_group_elements": true,
@@ -1544,7 +1544,9 @@
                 "claim_account_max_computation_units": {
                   "u64": "5000"
                 },
-                "claim_account_max_failed_claims_per_address": null,
+                "claim_account_max_failed_claims_per_address": {
+                  "u64": "10"
+                },
                 "claim_account_storage_bytes_bound": {
                   "u64": "2000"
                 },
@@ -1960,7 +1962,9 @@
                 "max_committee_members_count": {
                   "u64": "100"
                 },
-                "max_concurrent_execution_workers": null,
+                "max_concurrent_execution_workers": {
+                  "u16": "24"
+                },
                 "max_congestion_limit_overshoot_per_commit": {
                   "u64": "100"
                 },
