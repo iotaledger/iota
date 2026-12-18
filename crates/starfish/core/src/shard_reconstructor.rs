@@ -227,7 +227,8 @@ impl ShardAccumulator {
         self.collected_shards[shard_index].is_some()
     }
 
-    /// Remove the shard collected at the given index, if any.
+    /// Remove the shard collected at the given index, if any, with its arrival
+    /// time: a removed shard does not help reconstruct the payload.
     fn remove_shard_at_index(&mut self, shard_index: usize) {
         if self.collected_shards[shard_index].take().is_some() {
             self.arrival_times_ms[shard_index] = None;
@@ -255,7 +256,9 @@ struct ShardDeliveries {
     arrivals: BTreeMap<AuthorityIndex, BlockTimestampMs>,
     /// When the payload became complete.
     completed_at: Instant,
-    /// Peers asked for these shards that are penalized if they send none.
+    /// Peers asked for these shards that are penalized if they send none,
+    /// unless one of their block bundles was rejected for local commit lag
+    /// around then.
     asked_peers: Vec<AuthorityIndex>,
     /// Local clock time when the payload became complete.
     completed_ms: BlockTimestampMs,
@@ -813,7 +816,9 @@ impl<C: CoreThreadDispatcher> ShardReconstructor<C> {
                 self.processed_transactions.insert(tx_ref);
                 // No peer is penalized here for sending none: the local node's
                 // acknowledgement of the full payload stops peers from sending
-                // their shards, which for this payload were not needed.
+                // their shards, which for this payload were not needed. The DAG
+                // state is not checked: the core may already hold this very
+                // block, and the arrival times are real either way.
                 if let Some(accumulator) = self.shard_accumulators.get(&tx_ref) {
                     self.shard_deliveries.insert(
                         tx_ref,
@@ -1166,7 +1171,7 @@ mod tests {
         dag_state::{DagState, DataSource},
         encoder::{ShardEncoder, create_encoder},
         misbehavior_store::MisbehaviorCounts,
-        peer_responsiveness::SHARD_DELIVERY_WINDOW,
+        peer_responsiveness::{SHARD_DELIVERY_WINDOW, SHARD_REQUEST_MARGIN_ROUNDS},
         shard_reconstructor::{
             ShardMessage, ShardReconstructor, ShardReconstructorHandle, TransactionMessage,
         },
@@ -2736,10 +2741,10 @@ mod tests {
 
     /// Starts a reconstructor for 7 validators where peers 2 to 5 are selected
     /// at round 4 to push author 1's shards and peer 6 is not. Returns the
-    /// harness, the ref of author 1's round-5 payload, whose header the DAG
-    /// state holds, and the payload's shards.
+    /// harness, the ref of author 1's payload at the first round they are held
+    /// to, whose header the DAG state holds, and the payload's shards.
     fn shard_delivery_harness() -> (TestHarness, TransactionRef, Vec<Shard>) {
-        let (h, header, shards) = shard_delivery_harness_without_header();
+        let (h, header, shards) = shard_delivery_harness_without_header(Parameters::default());
         let tx_ref = header.transaction_ref();
         h.dag_state
             .write()
@@ -2747,10 +2752,16 @@ mod tests {
         (h, tx_ref, shards)
     }
 
-    /// Like `shard_delivery_harness`, but returns the header instead of
-    /// accepting it.
-    fn shard_delivery_harness_without_header() -> (TestHarness, VerifiedBlockHeader, Vec<Shard>) {
-        let h = TestHarness::new(7);
+    /// Like `shard_delivery_harness`, but with `parameters`, and returns the
+    /// header instead of accepting it.
+    fn shard_delivery_harness_without_header(
+        parameters: Parameters,
+    ) -> (TestHarness, VerifiedBlockHeader, Vec<Shard>) {
+        let (context, _) = Context::new_for_test(7);
+        let h = TestHarness::new_with_block_verifier(
+            Arc::new(context.with_parameters(parameters)),
+            Arc::new(NoopBlockVerifier),
+        );
         let context = h.context.clone();
         let author = AuthorityIndex::new_for_test(1);
         for peer in 2..=6u8 {
@@ -2760,12 +2771,16 @@ mod tests {
                 0,
             );
         }
-        assert_eq!(selected_shard_peers(&context, author, 4), [2, 3, 4, 5]);
+        let asked_round = 4;
+        assert_eq!(
+            selected_shard_peers(&context, author, asked_round),
+            [2, 3, 4, 5]
+        );
 
         let mut encoder = create_encoder(&context);
         let (commitment, shards) = encode_payload_for_slot(&context, &mut encoder, 1);
         let header = VerifiedBlockHeader::new_for_test(
-            TestBlockHeader::new(5, 1)
+            TestBlockHeader::new(asked_round + SHARD_REQUEST_MARGIN_ROUNDS + 1, 1)
                 .set_commitment(commitment)
                 .set_timestamp_ms(context.clock.timestamp_utc_ms())
                 .build(),
@@ -2813,20 +2828,30 @@ mod tests {
         matches!(shard_delivery(context, peer, author), (Some(_), false))
     }
 
-    /// Peers 2 to 4 complete the payload. Selected peer 5 then sends its shard
-    /// after `peer_5_delay`, or never, and is timed only within the delivery
-    /// window; otherwise its shard is missed. Peer 6 was not asked and stays
-    /// unmeasured.
+    /// Peers 2 to 4 complete the payload when its header is stamped. Selected
+    /// peer 5 then sends its shard after `peer_5_delay`, or never, and is timed
+    /// only within the delivery window; otherwise it is penalized as
+    /// delivering at the window end. The header arrives after the window, so
+    /// the deliveries wait for it. Peer 6 was not asked and stays unmeasured.
     #[rstest]
-    #[case::shard_within_the_window_is_timed(Some(SHARD_DELIVERY_WINDOW / 2), true)]
-    #[case::shard_at_the_window_end_is_missed(Some(SHARD_DELIVERY_WINDOW), false)]
-    #[case::shard_never_sent_is_missed(None, false)]
+    #[case::shard_within_the_window_is_timed(
+        Some(SHARD_DELIVERY_WINDOW / 2),
+        (Some(500.0), false)
+    )]
+    #[case::shard_just_before_the_window_end_is_timed(
+        Some(SHARD_DELIVERY_WINDOW - Duration::from_millis(1)),
+        (Some(999.0), false)
+    )]
+    #[case::shard_at_the_window_end_is_missed(Some(SHARD_DELIVERY_WINDOW), (Some(1_000.0), true))]
+    #[case::shard_never_sent_is_missed(None, (Some(1_000.0), true))]
     #[tokio::test(start_paused = true)]
     async fn test_reconstructed_payload_times_late_shards_and_penalizes_missed_ones(
         #[case] peer_5_delay: Option<Duration>,
-        #[case] peer_5_timed: bool,
+        #[case] peer_5_delivery: (Option<f64>, bool),
     ) {
-        let (h, tx_ref, shards) = shard_delivery_harness();
+        let (h, header, shards) = shard_delivery_harness_without_header(Parameters::default());
+        let tx_ref = header.transaction_ref();
+        let author = tx_ref.author;
         let batch = [2, 3, 4].map(|peer| relayed_shard(tx_ref, &shards, peer));
         h.tx.send(batch.to_vec()).await.unwrap();
         if let Some(delay) = peer_5_delay {
@@ -2835,17 +2860,65 @@ mod tests {
                 .await
                 .unwrap();
         }
+        tokio::time::sleep(2 * SHARD_DELIVERY_WINDOW).await;
+        assert_eq!(shard_delivery(&h.context, 2, author), (None, false));
+
+        h.dag_state
+            .write()
+            .accept_block_header(header, DataSource::BlockBundleStream);
+        tokio::time::sleep(2 * SHARD_DELIVERY_WINDOW).await;
+
+        for peer in 2..=4 {
+            assert_eq!(
+                shard_delivery(&h.context, peer, author),
+                (Some(0.0), false),
+                "peer {peer}"
+            );
+        }
+        assert_eq!(shard_delivery(&h.context, 5, author), peer_5_delivery);
+        assert_eq!(shard_delivery(&h.context, 6, author), (None, false));
+        h.handle.stop().await.unwrap();
+    }
+
+    /// A selected peer whose shard was evicted for its budget before the
+    /// payload was reconstructed did not help reconstruct it, and is penalized
+    /// as missing.
+    #[tokio::test(start_paused = true)]
+    async fn test_shard_evicted_for_the_peer_budget_is_missed() {
+        let (h, header, shards) = shard_delivery_harness_without_header(Parameters {
+            shard_budget_per_authority: 1,
+            ..Default::default()
+        });
+        let tx_ref = header.transaction_ref();
+        h.dag_state
+            .write()
+            .accept_block_header(header, DataSource::BlockBundleStream);
+        let mut encoder = create_encoder(&h.context);
+        // Peer 5's shard of a later slot evicts its shard of this payload.
+        let batch = vec![
+            relayed_shard(tx_ref, &shards, 2),
+            relayed_shard(tx_ref, &shards, 5),
+            shard_for_slot(&h.context, &mut encoder, tx_ref.round + 1, 3, 2, 5),
+            relayed_shard(tx_ref, &shards, 3),
+            relayed_shard(tx_ref, &shards, 4),
+        ];
+        h.tx.send(batch).await.unwrap();
 
         tokio::time::sleep(3 * SHARD_DELIVERY_WINDOW).await;
 
-        let author = tx_ref.author;
-        for peer in 2..=4 {
-            assert!(delivered(&h.context, peer, author), "peer {peer}");
-        }
-        let (peer_5_latency, peer_5_missed) = shard_delivery(&h.context, 5, author);
-        assert!(peer_5_latency.is_some());
-        assert_eq!(peer_5_missed, !peer_5_timed);
-        assert_eq!(shard_delivery(&h.context, 6, author), (None, false));
+        assert_eq!(
+            h.context
+                .metrics
+                .node_metrics
+                .shard_reconstructor_dropped_shards
+                .with_label_values(&["peer_budget_evicted"])
+                .get(),
+            1
+        );
+        assert_eq!(
+            shard_delivery(&h.context, 5, tx_ref.author),
+            (Some(1_000.0), true)
+        );
         h.handle.stop().await.unwrap();
     }
 
@@ -2871,30 +2944,6 @@ mod tests {
         for peer in [4, 5] {
             assert_eq!(shard_delivery(&h.context, peer, author), (None, false));
         }
-        h.handle.stop().await.unwrap();
-    }
-
-    /// Shard deliveries of a payload whose header arrives after the delivery
-    /// window are recorded once the header is held by the DAG state.
-    #[tokio::test(start_paused = true)]
-    async fn test_shard_deliveries_wait_for_a_late_header() {
-        let (h, header, shards) = shard_delivery_harness_without_header();
-        let tx_ref = header.transaction_ref();
-        let author = tx_ref.author;
-        let batch = [2, 3, 4].map(|peer| relayed_shard(tx_ref, &shards, peer));
-        h.tx.send(batch.to_vec()).await.unwrap();
-        tokio::time::sleep(3 * SHARD_DELIVERY_WINDOW).await;
-        assert_eq!(shard_delivery(&h.context, 2, author), (None, false));
-
-        h.dag_state
-            .write()
-            .accept_block_header(header, DataSource::BlockBundleStream);
-        tokio::time::sleep(2 * SHARD_DELIVERY_WINDOW).await;
-
-        for peer in 2..=4 {
-            assert!(delivered(&h.context, peer, author), "peer {peer}");
-        }
-        assert!(shard_delivery(&h.context, 5, author).1);
         h.handle.stop().await.unwrap();
     }
 

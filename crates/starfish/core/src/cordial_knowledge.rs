@@ -783,10 +783,11 @@ impl CordialKnowledge {
 
         for author_index in 0..self.last_useful_shards_from_peer_round.len() {
             let author = AuthorityIndex::from(author_index as u8);
-            let Some(round) = self.last_useful_shards_from_peer_round[author_index] else {
+            let Some(useful_round) = self.last_useful_shards_from_peer_round[author_index] else {
                 continue;
             };
-            if round.saturating_add(MAX_ROUND_GAP_FOR_USEFUL_PARTS) < latest_own_block_round {
+            if useful_round.saturating_add(MAX_ROUND_GAP_FOR_USEFUL_PARTS) < latest_own_block_round
+            {
                 self.context.peer_responsiveness.clear_shard_peers(author);
                 continue;
             }
@@ -794,26 +795,28 @@ impl CordialKnowledge {
             if !selection_enabled {
                 for (peer_index, authors) in next_requested_shard_authors.iter_mut().enumerate() {
                     if peer_index != own_index.value() {
-                        authors.insert(author, round);
+                        authors.insert(author, useful_round);
                     }
                 }
                 continue;
             }
 
-            let author_round = self.cordial_knowledge[author_index]
+            // Not the useful round, which can run far ahead of the author's
+            // headers.
+            let highest_header_round = self.cordial_knowledge[author_index]
                 .last_key_value()
-                .map_or(round, |(highest_round, _)| (*highest_round).max(round));
+                .map_or(latest_own_block_round, |(round, _)| *round);
             let Some(selection) = self.context.peer_responsiveness.select_shard_peers(
                 &self.context.committee,
                 own_index,
                 author,
-                author_round,
+                highest_header_round,
                 &mut self.rng,
             ) else {
                 continue;
             };
             for peer in &selection.peers {
-                next_requested_shard_authors[*peer].insert(author, round);
+                next_requested_shard_authors[*peer].insert(author, useful_round);
             }
             latest_selection = Some(selection);
         }
@@ -1592,6 +1595,7 @@ mod tests {
         },
         context::Context,
         dag_state::{DagState, DataSource},
+        peer_responsiveness::SHARD_REQUEST_MARGIN_ROUNDS,
         storage::mem_store::MemStore,
         test_dag_builder::DagBuilder,
         test_dag_parser::parse_dag,
@@ -2941,10 +2945,17 @@ mod tests {
     }
 
     /// Peers are asked for an author's shards as of the author's highest
-    /// known round, which is ahead of the local own-block round here, so they
-    /// are held only to the author's blocks above it.
+    /// accepted header round, or the local own-block round 10 while there is
+    /// none, so they are held only to the author's blocks above it. The useful
+    /// round, far ahead here, plays no part.
+    #[rstest]
+    #[case::header_ahead_of_own_round(Some(15), 15)]
+    #[case::no_header(None, 10)]
     #[tokio::test]
-    async fn test_shard_peers_are_asked_as_of_the_author_highest_known_round() {
+    async fn test_shard_peers_are_asked_as_of_the_author_highest_header_round(
+        #[case] header_round: Option<Round>,
+        #[case] asked_round: Round,
+    ) {
         let (mut cordial_knowledge, _connection_knowledges) =
             cordial_knowledge_for_test(7, |parameters| {
                 parameters.enable_shard_peer_selection = true
@@ -2961,20 +2972,23 @@ mod tests {
                     0,
                 );
         }
-        cordial_knowledge.handle_useful_shards_from(BTreeMap::from([(author, 10)]));
-        cordial_knowledge.cordial_knowledge[author.value()].insert(15, AHashMap::new());
+        cordial_knowledge.handle_useful_shards_from(BTreeMap::from([(author, 1_000)]));
+        if let Some(round) = header_round {
+            cordial_knowledge.cordial_knowledge[author.value()].insert(round, AHashMap::new());
+        }
 
         refresh_requests(&mut cordial_knowledge);
 
         let peer_responsiveness = &cordial_knowledge.context.peer_responsiveness;
+        let first_held_round = asked_round + SHARD_REQUEST_MARGIN_ROUNDS + 1;
         assert!(
             peer_responsiveness
-                .shard_peers_asked_before(author, 15)
+                .shard_peers_asked_before(author, first_held_round - 1)
                 .is_empty()
         );
         assert_eq!(
             peer_responsiveness
-                .shard_peers_asked_before(author, 16)
+                .shard_peers_asked_before(author, first_held_round)
                 .len(),
             4
         );
