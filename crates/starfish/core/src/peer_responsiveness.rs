@@ -155,9 +155,10 @@ const HEADER_SYNC_NEUTRAL_LATENCY_MS: f64 = 500.0;
 const ALPHA_SUCCESS: f64 = 0.3;
 
 /// Time after a payload is complete during which its shards are still timed.
-/// After a reconstruction, a peer selected to push them that sends none by then
-/// is penalized as delivering its shard at the end of this time, unless one of
-/// its block bundles was rejected for local commit lag around then.
+/// After a reconstruction, a peer asked for them early enough, as
+/// [`SHARD_REQUEST_MARGIN_ROUNDS`] sets, that sends none by then is penalized
+/// as delivering its shard at the end of this time, unless one of its block
+/// bundles was rejected for commit lag or solid commit lag around then.
 pub(crate) const SHARD_DELIVERY_WINDOW: Duration = Duration::from_secs(1);
 
 /// Maximum number of an author's rounds a peer picked at random stays selected
@@ -165,10 +166,10 @@ pub(crate) const SHARD_DELIVERY_WINDOW: Duration = Duration::from_secs(1);
 /// being recorded for it.
 const MAX_SHARD_EXPLORATION_ROUNDS: Round = 40;
 
-/// Number of an author's rounds after a peer is first selected to push that
+/// Number of an author's rounds after a peer is first asked to push that
 /// author's shards for which its missed shards are not penalized. The request
 /// takes a bundle to reach the peer and its shard another to come back, while
-/// the peers selected earlier push as soon as they get the block.
+/// the peers asked earlier push as soon as they get the block.
 pub(crate) const SHARD_REQUEST_MARGIN_ROUNDS: Round = 2;
 
 /// First sample seeds the value; later ones are EWMA-blended with weight
@@ -214,7 +215,7 @@ pub(crate) struct PeerResponsiveness {
     shards: Mutex<ShardTracks>,
 }
 
-/// The peers selected to push one author's shards.
+/// The outcome of one selection of the peers to push an author's shards.
 pub(crate) struct ShardPeerSelection {
     pub(crate) peers: Vec<AuthorityIndex>,
     /// Latency the last-ranked selected peer is ranked by: its shard delivery
@@ -243,23 +244,29 @@ struct ShardStat {
 struct ShardTracks {
     /// Indexed `[peer][author]`.
     stats: Vec<Vec<ShardStat>>,
-    /// Peers selected to push each author's shards, indexed by author. Empty
-    /// while shard peer selection is disabled.
+    /// Peers asked to push each author's shards, indexed by author. Nothing is
+    /// recorded while shard peer selection is disabled, when every peer is
+    /// asked.
     asked: Vec<AskedShardPeers>,
     /// Local clock time when each peer's latest block bundle was rejected for
-    /// local commit lag, so its shards never reached the shard reconstructor,
-    /// indexed by peer.
+    /// commit lag or solid commit lag, so its shards never reached the shard
+    /// reconstructor, indexed by peer.
     bundle_rejected_ms: Vec<Option<BlockTimestampMs>>,
+    /// Round of each author's latest payload reconstructed from shards and
+    /// verified, or received in full in the author's own block, indexed by
+    /// author. 0 until one is recorded.
+    payload_rounds: Vec<Round>,
 }
 
-/// The peers selected to push one author's shards.
+/// The peers asked to push one author's shards.
 #[derive(Clone, Default)]
 struct AskedShardPeers {
-    /// Each selected peer and the author's highest known round when it was
-    /// first selected.
+    /// Each asked peer and the author's round, as
+    /// [`PeerResponsiveness::select_shard_peers`] takes it, when it was first
+    /// asked.
     peers: BTreeMap<AuthorityIndex, Round>,
     /// A peer picked at random among the unselected ones and the author's
-    /// highest known round when it was picked. It is ranked in place of the
+    /// round when it was picked. It is ranked in place of the
     /// last-ranked selected peer until a shard delivery or a missed shard is
     /// recorded for it, it ranks among the selected peers on its own, it stops
     /// being a candidate, or [`MAX_SHARD_EXPLORATION_ROUNDS`] pass.
@@ -284,6 +291,7 @@ impl PeerResponsiveness {
                 stats: vec![vec![ShardStat::default(); size]; size],
                 asked: vec![AskedShardPeers::default(); size],
                 bundle_rejected_ms: vec![None; size],
+                payload_rounds: vec![0; size],
             }),
         })
     }
@@ -321,9 +329,9 @@ impl PeerResponsiveness {
         *latency = None;
     }
 
-    /// Selects the peers to push `author`'s shards and remembers them with
-    /// `author_round`, `author`'s highest known round, for the peers newly
-    /// selected.
+    /// Selects the peers to push `author`'s shards and remembers the peers
+    /// newly asked with the author's round: the higher of `author_round` and
+    /// the round [`Self::record_payload_round`] last recorded for `author`.
     ///
     /// Peers whose last shard recorded for `author` was delivered come first,
     /// fastest first, then peers with none recorded, by block-stream latency,
@@ -345,7 +353,17 @@ impl PeerResponsiveness {
     ) -> Option<ShardPeerSelection> {
         let block_latencies = self.streaming_blocks.lock().clone();
         let mut shards = self.shards.lock();
-        let ShardTracks { stats, asked, .. } = &mut *shards;
+        let ShardTracks {
+            stats,
+            asked,
+            payload_rounds,
+            ..
+        } = &mut *shards;
+        let author_round = payload_rounds
+            .get(author.value())
+            .map_or(author_round, |payload_round| {
+                author_round.max(*payload_round)
+            });
         let asked = asked.get_mut(author.value())?;
 
         // Ranked by (group, latency): delivered, then not measured, then missed.
@@ -865,11 +883,12 @@ impl PeerResponsiveness {
         }
     }
 
-    /// Returns the peers selected to push `author`'s shards while `author`'s
-    /// highest known round was more than [`SHARD_REQUEST_MARGIN_ROUNDS`] below
-    /// `round`, so in time to push its block at `round`. Empty while shard
-    /// peer selection is disabled, when every peer is asked.
-    pub(crate) fn shard_peers_asked_before(
+    /// Returns the peers asked to push `author`'s shards early enough to be
+    /// expected to send their shard of its block at `round`: while the author's
+    /// round, as [`Self::select_shard_peers`] takes it, was more than
+    /// [`SHARD_REQUEST_MARGIN_ROUNDS`] below `round`. Empty while shard peer
+    /// selection is disabled.
+    pub(crate) fn shard_peers_expected_to_send(
         &self,
         author: AuthorityIndex,
         round: Round,
@@ -896,8 +915,8 @@ impl PeerResponsiveness {
     /// payload was complete. Each of `missing_peers`, asked for a shard that
     /// sent none, is penalized as delivering it at `window_end_ms`; the penalty
     /// replaces a lower latency instead of being blended into it. A missing
-    /// peer whose block bundle was rejected for local commit lag from
-    /// [`SHARD_DELIVERY_WINDOW`] before the payload was complete onwards is
+    /// peer whose block bundle was rejected for commit lag or solid commit lag
+    /// from [`SHARD_DELIVERY_WINDOW`] before the payload was complete onwards is
     /// not penalized, as its shard may have been rejected with it. Samples are
     /// local times minus `timestamp_ms` and are negative when the author's
     /// clock runs ahead of the local one by more than the delay.
@@ -915,6 +934,7 @@ impl PeerResponsiveness {
             stats,
             asked,
             bundle_rejected_ms,
+            ..
         } = &mut *shards;
         // Not floored: an author clock running ahead of the local one would
         // otherwise make every peer tie at the floor.
@@ -964,10 +984,19 @@ impl PeerResponsiveness {
     }
 
     /// Records that a block bundle from `peer` was rejected at `now_ms` for
-    /// local commit lag, so its shards never reached the shard reconstructor.
+    /// commit lag or solid commit lag, so its shards never reached the shard
+    /// reconstructor.
     pub(crate) fn record_rejected_bundle(&self, peer: AuthorityIndex, now_ms: BlockTimestampMs) {
         if let Some(rejected_ms) = self.shards.lock().bundle_rejected_ms.get_mut(peer.value()) {
             *rejected_ms = Some(now_ms);
+        }
+    }
+
+    /// Records that `author`'s payload at `round` was reconstructed from shards
+    /// and verified, or arrived in full in `author`'s own block.
+    pub(crate) fn record_payload_round(&self, author: AuthorityIndex, round: Round) {
+        if let Some(payload_round) = self.shards.lock().payload_rounds.get_mut(author.value()) {
+            *payload_round = (*payload_round).max(round);
         }
     }
 
@@ -1664,10 +1693,11 @@ mod tests {
         assert_eq!(selection.peers, [2, 3, 4, 1].map(idx));
     }
 
-    /// Peers 1 to 3 are selected at round 10 and peer 5 at round 12; each is
-    /// held only to blocks more than `SHARD_REQUEST_MARGIN_ROUNDS` above.
+    /// Peers 1 to 3 are asked at round 10 and peer 5 at round 12; each is
+    /// expected to send only for blocks more than `SHARD_REQUEST_MARGIN_ROUNDS`
+    /// above.
     #[test]
-    fn shard_peers_asked_before_a_round_exclude_later_ones() {
+    fn shard_peers_expected_to_send_exclude_recently_asked_ones() {
         let (committee, _) = starfish_config::local_committee_and_keys(0, vec![1; 7]);
         let pr = PeerResponsiveness::new(&committee, test_metrics());
         let author = idx(6);
@@ -1681,15 +1711,44 @@ mod tests {
 
         assert_eq!(selection.peers, [5, 1, 2, 3].map(idx));
         assert!(
-            pr.shard_peers_asked_before(author, 10 + SHARD_REQUEST_MARGIN_ROUNDS)
+            pr.shard_peers_expected_to_send(author, 10 + SHARD_REQUEST_MARGIN_ROUNDS)
                 .is_empty()
         );
         assert_eq!(
-            pr.shard_peers_asked_before(author, 11 + SHARD_REQUEST_MARGIN_ROUNDS),
+            pr.shard_peers_expected_to_send(author, 11 + SHARD_REQUEST_MARGIN_ROUNDS),
             [1, 2, 3].map(idx)
         );
         assert_eq!(
-            pr.shard_peers_asked_before(author, 13 + SHARD_REQUEST_MARGIN_ROUNDS),
+            pr.shard_peers_expected_to_send(author, 13 + SHARD_REQUEST_MARGIN_ROUNDS),
+            [1, 2, 3, 5].map(idx)
+        );
+    }
+
+    /// Peers are asked as of the author's latest recorded payload round when it
+    /// is ahead of the round the caller passes, and peers already asked keep
+    /// their round.
+    #[test]
+    fn shard_peers_are_asked_as_of_the_latest_payload_round() {
+        let (committee, _) = starfish_config::local_committee_and_keys(0, vec![1; 7]);
+        let pr = PeerResponsiveness::new(&committee, test_metrics());
+        let author = idx(6);
+        for peer in 1..=5u8 {
+            pr.record_streaming_block_delivery(idx(peer), peer as u64 * 10, 0);
+        }
+        select_shard_peers_seeded(&pr, &committee, author, 10).unwrap();
+        pr.record_payload_round(author, 20);
+        pr.record_payload_round(author, 15);
+        pr.record_shard_deliveries(author, 0, &BTreeMap::from([(idx(5), 10)]), &[], 1_000);
+
+        // Peer 5 is newly asked, as of round 20.
+        select_shard_peers_seeded(&pr, &committee, author, 10).unwrap();
+
+        assert_eq!(
+            pr.shard_peers_expected_to_send(author, 20 + SHARD_REQUEST_MARGIN_ROUNDS),
+            [1, 2, 3].map(idx)
+        );
+        assert_eq!(
+            pr.shard_peers_expected_to_send(author, 21 + SHARD_REQUEST_MARGIN_ROUNDS),
             [1, 2, 3, 5].map(idx)
         );
     }

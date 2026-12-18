@@ -256,9 +256,9 @@ struct ShardDeliveries {
     arrivals: BTreeMap<AuthorityIndex, BlockTimestampMs>,
     /// When the payload became complete.
     completed_at: Instant,
-    /// Peers asked for these shards that are penalized if they send none,
-    /// unless one of their block bundles was rejected for local commit lag
-    /// around then.
+    /// Peers asked for these shards early enough to be penalized if they send
+    /// none, unless one of their block bundles was rejected for commit lag or
+    /// solid commit lag around then.
     asked_peers: Vec<AuthorityIndex>,
     /// Local clock time when the payload became complete.
     completed_ms: BlockTimestampMs,
@@ -641,6 +641,9 @@ impl<C: CoreThreadDispatcher> ShardReconstructor<C> {
                             Ok(verified_transactions) => {
                                 self.reconstructed_transactions.insert(tx_ref, verified_transactions);
                                 self.resolve_slot(tx_ref);
+                                self.context
+                                    .peer_responsiveness
+                                    .record_payload_round(tx_ref.author, tx_ref.round);
                             }
                             Err(_) => {
                                 self.shard_deliveries.remove(&tx_ref);
@@ -834,6 +837,9 @@ impl<C: CoreThreadDispatcher> ShardReconstructor<C> {
                 // accumulator in the slot can ever be needed again — release
                 // them instead of waiting for round eviction.
                 self.resolve_slot(tx_ref);
+                self.context
+                    .peer_responsiveness
+                    .record_payload_round(tx_ref.author, tx_ref.round);
                 return Ok(());
             }
             TransactionMessage::Shard(shard_msg) => shard_msg,
@@ -968,7 +974,7 @@ impl<C: CoreThreadDispatcher> ShardReconstructor<C> {
                 let asked_peers = self
                     .context
                     .peer_responsiveness
-                    .shard_peers_asked_before(tx_ref.author, tx_ref.round);
+                    .shard_peers_expected_to_send(tx_ref.author, tx_ref.round);
                 self.shard_deliveries.insert(
                     tx_ref,
                     ShardDeliveries {
@@ -2739,10 +2745,11 @@ mod tests {
         h.handle.stop().await.unwrap();
     }
 
-    /// Starts a reconstructor for 7 validators where peers 2 to 5 are selected
-    /// at round 4 to push author 1's shards and peer 6 is not. Returns the
-    /// harness, the ref of author 1's payload at the first round they are held
-    /// to, whose header the DAG state holds, and the payload's shards.
+    /// Starts a reconstructor for 7 validators where peers 2 to 5 are asked at
+    /// round 4 to push author 1's shards and peer 6 is not. Returns the
+    /// harness, the ref of author 1's payload at the first round they are
+    /// expected to send for, whose header the DAG state holds, and the
+    /// payload's shards.
     fn shard_delivery_harness() -> (TestHarness, TransactionRef, Vec<Shard>) {
         let (h, header, shards) = shard_delivery_harness_without_header(Parameters::default());
         let tx_ref = header.transaction_ref();
@@ -2970,6 +2977,44 @@ mod tests {
                 "peer {peer}"
             );
         }
+        h.handle.stop().await.unwrap();
+    }
+
+    /// A payload reconstructed from shards, or received in full, raises the
+    /// round that peers newly asked for its author's shards are asked as of.
+    #[rstest]
+    #[case::reconstructed(false)]
+    #[case::received_in_full(true)]
+    #[tokio::test(start_paused = true)]
+    async fn test_received_payload_raises_the_round_peers_are_asked_as_of(#[case] in_full: bool) {
+        let (h, tx_ref, shards) = shard_delivery_harness();
+        let batch = if in_full {
+            vec![TransactionMessage::FullTransaction(tx_ref)]
+        } else {
+            [2, 3, 4]
+                .map(|peer| relayed_shard(tx_ref, &shards, peer))
+                .to_vec()
+        };
+        h.tx.send(batch).await.unwrap();
+        tokio::time::sleep(SHARD_DELIVERY_WINDOW).await;
+
+        let author = tx_ref.author;
+        let peer_responsiveness = &h.context.peer_responsiveness;
+        peer_responsiveness.clear_shard_peers(author);
+        selected_shard_peers(&h.context, author, 0);
+
+        let first_expected_round = tx_ref.round + SHARD_REQUEST_MARGIN_ROUNDS + 1;
+        assert!(
+            peer_responsiveness
+                .shard_peers_expected_to_send(author, first_expected_round - 1)
+                .is_empty()
+        );
+        assert_eq!(
+            peer_responsiveness
+                .shard_peers_expected_to_send(author, first_expected_round)
+                .len(),
+            4
+        );
         h.handle.stop().await.unwrap();
     }
 }

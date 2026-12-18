@@ -801,16 +801,17 @@ impl CordialKnowledge {
                 continue;
             }
 
-            // Not the useful round, which can run far ahead of the author's
-            // headers.
-            let highest_header_round = self.cordial_knowledge[author_index]
+            // The author's highest header round, or the local round while there
+            // is none. Not the useful round, which can run far ahead of the
+            // author's headers.
+            let author_round = self.cordial_knowledge[author_index]
                 .last_key_value()
                 .map_or(latest_own_block_round, |(round, _)| *round);
             let Some(selection) = self.context.peer_responsiveness.select_shard_peers(
                 &self.context.committee,
                 own_index,
                 author,
-                highest_header_round,
+                author_round,
                 &mut self.rng,
             ) else {
                 continue;
@@ -2946,13 +2947,14 @@ mod tests {
 
     /// Peers are asked for an author's shards as of the author's highest
     /// accepted header round, or the local own-block round 10 while there is
-    /// none, so they are held only to the author's blocks above it. The useful
-    /// round, far ahead here, plays no part.
+    /// none, so they are expected to send only for the author's blocks more
+    /// than `SHARD_REQUEST_MARGIN_ROUNDS` above it. The useful round, far ahead
+    /// here, plays no part.
     #[rstest]
     #[case::header_ahead_of_own_round(Some(15), 15)]
     #[case::no_header(None, 10)]
     #[tokio::test]
-    async fn test_shard_peers_are_asked_as_of_the_author_highest_header_round(
+    async fn test_shard_peers_are_asked_as_of_the_header_round_or_the_own_round(
         #[case] header_round: Option<Round>,
         #[case] asked_round: Round,
     ) {
@@ -2980,15 +2982,15 @@ mod tests {
         refresh_requests(&mut cordial_knowledge);
 
         let peer_responsiveness = &cordial_knowledge.context.peer_responsiveness;
-        let first_held_round = asked_round + SHARD_REQUEST_MARGIN_ROUNDS + 1;
+        let first_expected_round = asked_round + SHARD_REQUEST_MARGIN_ROUNDS + 1;
         assert!(
             peer_responsiveness
-                .shard_peers_asked_before(author, first_held_round - 1)
+                .shard_peers_expected_to_send(author, first_expected_round - 1)
                 .is_empty()
         );
         assert_eq!(
             peer_responsiveness
-                .shard_peers_asked_before(author, first_held_round)
+                .shard_peers_expected_to_send(author, first_expected_round)
                 .len(),
             4
         );
