@@ -817,11 +817,10 @@ impl<C: CoreThreadDispatcher> ShardReconstructor<C> {
         let shard_msg = match msg {
             TransactionMessage::FullTransaction(tx_ref) => {
                 self.processed_transactions.insert(tx_ref);
-                // No peer is penalized here for sending none: the local node's
-                // acknowledgement of the full payload stops peers from sending
-                // their shards, which for this payload were not needed. The DAG
-                // state is not checked: the core may already hold this very
-                // block, and the arrival times are real either way.
+                // Shard arrivals are timed even when the core already holds
+                // this block. No peer is penalized for sending none: the local
+                // node's acknowledgement of the full payload stops peers from
+                // sending shards.
                 if let Some(accumulator) = self.shard_accumulators.get(&tx_ref) {
                     self.shard_deliveries.insert(
                         tx_ref,

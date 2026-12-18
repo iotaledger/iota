@@ -801,9 +801,7 @@ impl CordialKnowledge {
                 continue;
             }
 
-            // The author's highest header round, or the local round while there
-            // is none. Not the useful round, which can run far ahead of the
-            // author's headers.
+            // The useful round can run far ahead of the author's headers.
             let author_round = self.cordial_knowledge[author_index]
                 .last_key_value()
                 .map_or(latest_own_block_round, |(round, _)| *round);
