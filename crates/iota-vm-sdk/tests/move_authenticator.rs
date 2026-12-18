@@ -457,6 +457,143 @@ fn check_signing_authentication_does_not_read_a_receiving_reference_to_an_authen
     );
 }
 
+/// `sender_fx`'s transaction, sponsored by the account of `sponsor_fx`, signed
+/// by both accounts' `MoveAuthenticator`s, the sender's first.
+fn sponsored_by(sender_fx: &Fixture, sponsor_fx: &Fixture) -> SenderSignedTransaction {
+    let sponsor_auth = move_authenticator_sig(sponsor_fx);
+    let UserSignature::MoveAuthenticator(sponsor) = &sponsor_auth else {
+        unreachable!("move_authenticator_sig returns a MoveAuthenticator signature");
+    };
+    let mut tx = sender_fx.transaction();
+    let gas = tx.gas_data_mut();
+    gas.objects = vec![];
+    gas.owner = sponsor.address();
+    SenderSignedTransaction::new(tx, vec![move_authenticator_sig(sender_fx), sponsor_auth])
+}
+
+/// Runs the signing check on `signed` at the latest protocol version, with the
+/// P-COOL flow and validator attestation on or off as given and, when given,
+/// `max_auth_gas`. The store holds the objects of `fixtures`. Returns the error
+/// the check failed with.
+fn latest_signing_failure(
+    signed: SenderSignedTransaction,
+    fixtures: &[&Fixture],
+    pcool_flow: bool,
+    validator_attestation: bool,
+    max_auth_gas: Option<u64>,
+) -> iota_types::error::ExecutionError {
+    use iota_vm_sdk::ProtocolConfig;
+
+    let mut store = InMemoryStore::with_framework();
+    for fixture in fixtures {
+        for obj in fixture.objects() {
+            store.insert(obj);
+        }
+    }
+    let _guard = ProtocolConfig::apply_overrides_for_testing(move |_, mut config| {
+        config.set_enable_pcool_flow_for_testing(pcool_flow);
+        config.set_enable_validator_attestation_for_testing(validator_attestation);
+        if let Some(max_auth_gas) = max_auth_gas {
+            config.set_max_auth_gas_for_testing(max_auth_gas);
+        }
+        config
+    });
+    let ctx = ChainContext::new(ProtocolVersion::MAX, Chain::Unknown)
+        .with_reference_gas_price(fixtures[0].reference_gas_price)
+        .with_epoch_id(fixtures[0].epoch_id)
+        .with_epoch_timestamp_ms(fixtures[0].epoch_timestamp_ms);
+    let vm = LocalVm::new(ctx, store).expect("build LocalVm");
+
+    match vm
+        .check_signing_authentication(signed)
+        .expect("the signing check must run the authenticators")
+    {
+        SignatureStatus::Failed(error) => error.source,
+        status => panic!("the signing check must fail, got {status:?}"),
+    }
+}
+
+/// The package of the Move function that aborted with `error`.
+fn aborting_package(error: &iota_types::error::ExecutionError) -> ObjectId {
+    use iota_types::{error::ExecutionErrorKind, execution::unwrap_move_authentication_error};
+
+    match unwrap_move_authentication_error(error.kind()) {
+        ExecutionErrorKind::MoveAbort { location, .. } => location.package,
+        kind => panic!("expected a Move abort, got {kind:?}"),
+    }
+}
+
+/// At the latest protocol version, the signing check runs the
+/// `MoveAuthenticator`s as execution does: with the P-COOL flow, the gas
+/// owner's first, with or without validator attestation, and within
+/// `max_auth_gas`, which the error names when attestation is on.
+#[test]
+fn check_signing_authentication_runs_the_authenticators_as_execution_does() {
+    use iota_types::{error::ExecutionErrorKind, execution::unwrap_move_authentication_error};
+
+    // Both accounts' `authenticate_ed25519` abort on a transaction they did not
+    // sign, each from its own package.
+    let first = load("move_auth_ed25519_invalid.json");
+    let second = load("move_auth_ed25519_valid.json");
+    let fixtures = [&first, &second];
+
+    // Without the P-COOL flow the authenticators run in the order of the
+    // signatures, so the sender's failure is reported.
+    let first_package = aborting_package(&latest_signing_failure(
+        sponsored_by(&first, &second),
+        &fixtures,
+        false,
+        false,
+        None,
+    ));
+    let second_package = aborting_package(&latest_signing_failure(
+        sponsored_by(&second, &first),
+        &fixtures,
+        false,
+        false,
+        None,
+    ));
+    assert_ne!(first_package, second_package);
+
+    for validator_attestation in [false, true] {
+        let failure = latest_signing_failure(
+            sponsored_by(&first, &second),
+            &fixtures,
+            true,
+            validator_attestation,
+            None,
+        );
+        assert_eq!(
+            aborting_package(&failure),
+            second_package,
+            "with attestation {validator_attestation}, the gas owner's failure must be reported"
+        );
+
+        let free_access = load("move_auth_free_access_valid.json");
+        let out_of_gas = latest_signing_failure(
+            free_access.signed(),
+            &[&free_access],
+            true,
+            validator_attestation,
+            Some(1),
+        );
+        assert_eq!(
+            unwrap_move_authentication_error(out_of_gas.kind()),
+            &ExecutionErrorKind::InsufficientGas
+        );
+        let source = out_of_gas
+            .source()
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        assert_eq!(
+            source.contains("max_auth_gas (1)"),
+            validator_attestation,
+            "{source}"
+        );
+    }
+}
+
 /// With the coin deny-list check enabled but no on-chain `DenyList` in the
 /// store, an ordinary `MoveAuthenticator` transaction (no regulated coins) is
 /// unaffected — the check is a no-op over both the transaction and the
