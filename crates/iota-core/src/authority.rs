@@ -3485,6 +3485,11 @@ impl AuthorityState {
     /// argument values (a dev inspect). Both report the per-command return
     /// values in [`SimulateTransactionResult::execution_result`].
     ///
+    /// A dry run also checks the sender against the coin deny list, as
+    /// admission does, and rejects the transaction with
+    /// [`UserInputError::AddressDeniedForCoin`] or
+    /// [`UserInputError::CoinTypeGlobalPause`]; a dev inspect skips that check.
+    ///
     /// Under either `checks`, the simulation fills in whatever gas the
     /// transaction leaves unset, so that a caller with no gas to declare can
     /// leave all of it out: no gas payment mints a mock gas coin, whose ID is
@@ -3647,6 +3652,20 @@ impl AuthorityState {
             false,
             InputCheckRules::from(checks),
         )?;
+
+        // Admission checks the sender against the coin deny list, and execution
+        // does not check the sender against the coins among the inputs, so a
+        // dry run makes the same check as admission. A dev inspect skips this
+        // check along with the input checks of `InputCheckRules::RELAXED_UNSAFE`.
+        if checks.enabled() {
+            check_coin_deny_list_v1(
+                transaction.sender(),
+                checked_input_objects.inner(),
+                &receiving_objects,
+                &Vec::new(),
+                &self.get_object_store(),
+            )?;
+        }
 
         // Create a new executor for the simulation
         let executor = iota_execution::executor(
