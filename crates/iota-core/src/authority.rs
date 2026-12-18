@@ -1459,11 +1459,11 @@ pub struct AuthorityState {
 /// Outputs of the shared transaction validation pipeline used by both
 /// `handle_transaction_validation_checks` and `attest_transaction`.
 struct ValidationOutputs<'a> {
-    per_authenticator_inputs: Vec<(InputObjects, ObjectReadResult)>,
     move_authenticators: Vec<&'a MoveAuthenticator>,
     gas_status: IotaGasStatus,
     tx_checked_input_objects: CheckedInputObjects,
-    per_authenticator_checked_inputs: Vec<(CheckedInputObjects, AuthenticatorFunctionRef)>,
+    per_authenticator_checked_inputs:
+        Vec<(CheckedInputObjects, AuthenticatorFunctionRefForExecution)>,
 }
 
 /// The authority state encapsulates all state, drives execution, and ensures
@@ -1545,7 +1545,6 @@ impl AuthorityState {
             gas_status,
             tx_checked_input_objects,
             per_authenticator_checked_inputs,
-            per_authenticator_inputs: _,
         } = self.run_validation_checks(transaction, epoch_store, deny_config, false)?;
 
         let (_, signer, gas_data) = tx.execution_parts();
@@ -1556,7 +1555,7 @@ impl AuthorityState {
                     .iter()
                     .zip(per_authenticator_checked_inputs.iter())
                     .find(|(move_authenticator, _)| move_authenticator.address() == address)
-                    .map(|(_, (_, auth_fun_ref))| auth_fun_ref.clone())
+                    .map(|(_, (_, function_ref))| function_ref.authenticator_function_ref.clone())
             });
 
         // Filter the authenticators and their checked inputs down to those that must
@@ -1584,18 +1583,13 @@ impl AuthorityState {
             let authenticators = move_authenticators
                 .into_iter()
                 .zip(per_authenticator_checked_inputs)
-                .map(
-                    |(
-                        move_authenticator,
-                        (authenticator_checked_input_objects, authenticator_function_ref),
-                    )| {
-                        (
-                            move_authenticator.to_owned(),
-                            authenticator_function_ref,
-                            authenticator_checked_input_objects,
-                        )
-                    },
-                )
+                .map(|(move_authenticator, (input_objects, function_ref))| {
+                    MoveAuthenticatorForExecution {
+                        authenticator: move_authenticator.to_owned(),
+                        function_ref,
+                        input_objects,
+                    }
+                })
                 .collect();
             self.authenticate_before_consensus(
                 epoch_store,
@@ -1637,11 +1631,7 @@ impl AuthorityState {
         epoch_store: &Arc<AuthorityPerEpochStore>,
         transaction: &VerifiedTransaction,
         gas_status: IotaGasStatus,
-        authenticators: Vec<(
-            MoveAuthenticator,
-            AuthenticatorFunctionRef,
-            CheckedInputObjects,
-        )>,
+        authenticators: Vec<MoveAuthenticatorForExecution>,
         function_refs: (
             Option<AuthenticatorFunctionRef>,
             Option<AuthenticatorFunctionRef>,
@@ -1651,7 +1641,7 @@ impl AuthorityState {
         let (kind, signer, gas_data) = tx.execution_parts();
         let input_objects: Vec<_> = authenticators
             .iter()
-            .map(|(_, _, input_objects)| input_objects)
+            .map(|authenticator| &authenticator.input_objects)
             .collect();
         let aggregated_authenticator_input_objects =
             iota_transaction_checks::aggregate_authenticator_input_objects(&input_objects)?;
@@ -1667,26 +1657,33 @@ impl AuthorityState {
             sponsor_authenticator_function_ref,
         };
 
-        let (_gas_status, result) = epoch_store.executor().authenticate_transaction(
-            self.get_backing_store().as_ref(),
-            epoch_store.protocol_config(),
-            self.metrics.limits_metrics.clone(),
-            epoch_store.get_chain_identifier(),
-            &epoch_store.epoch_start_config().epoch_data().epoch_id(),
-            epoch_store
-                .epoch_start_config()
-                .epoch_data()
-                .epoch_start_timestamp(),
-            gas_data,
-            gas_status,
-            authenticators,
-            aggregated_authenticator_input_objects,
-            kind,
-            signer,
-            transaction.digest().to_owned(),
-            auth_context_data,
-            &mut None,
-        );
+        let backing_store = self.get_backing_store();
+        // The authenticators get their own inputs alone: the transaction's
+        // are read only by the body, which does not run here.
+        let (_gas_status, result) = epoch_store
+            .executor()
+            .authenticate_transaction(
+                backing_store.as_ref(),
+                epoch_store.protocol_config(),
+                self.metrics.limits_metrics.clone(),
+                false, // expensive_checks
+                epoch_store.get_chain_identifier(),
+                &epoch_store.epoch_start_config().epoch_data().epoch_id(),
+                epoch_store
+                    .epoch_start_config()
+                    .epoch_data()
+                    .epoch_start_timestamp(),
+                gas_data,
+                gas_status,
+                MoveAuthenticatorsForExecution::Resolved(authenticators),
+                aggregated_authenticator_input_objects,
+                kind,
+                signer,
+                transaction.digest().to_owned(),
+                auth_context_data,
+                &mut None,
+            )
+            .into_authentication_result();
         result.map_err(|error| {
             self.authentication_failure(
                 tx,
@@ -7425,18 +7422,6 @@ impl AuthorityState {
         // `is_execute_transaction_to_effects` is true (attest_transaction), the
         // gas budget is metered for full execution; otherwise (signing) it only
         // covers authentication.
-        //
-        // Only the attest_transaction path consumes the raw per-authenticator
-        // inputs from `ValidationOutputs` (to recover each
-        // `AuthenticatorFunctionRefForExecution`);
-        // `handle_transaction_validation_checks` discards them. So only clone
-        // for the output when we actually need it, and move the original into
-        // the input check otherwise.
-        let per_authenticator_inputs_for_output = if is_execute_transaction_to_effects {
-            per_authenticator_inputs.clone()
-        } else {
-            Vec::new()
-        };
         let (gas_status, tx_checked_input_objects, per_authenticator_checked_inputs) = self
             .check_transaction_inputs_for_validation(
                 protocol_config,
@@ -7470,7 +7455,7 @@ impl AuthorityState {
                 deny_config,
                 per_authenticator_checked_inputs
                     .iter()
-                    .map(|(_, authenticator_function_ref)| authenticator_function_ref),
+                    .map(|(_, function_ref)| &function_ref.authenticator_function_ref),
                 self.get_backing_package_store().as_ref(),
             )?;
         }
@@ -7492,7 +7477,6 @@ impl AuthorityState {
         )?;
 
         Ok(ValidationOutputs {
-            per_authenticator_inputs: per_authenticator_inputs_for_output,
             move_authenticators,
             gas_status,
             tx_checked_input_objects,
@@ -7592,7 +7576,7 @@ impl AuthorityState {
     ) -> IotaResult<(
         IotaGasStatus,
         CheckedInputObjects,
-        Vec<(CheckedInputObjects, AuthenticatorFunctionRef)>,
+        Vec<(CheckedInputObjects, AuthenticatorFunctionRefForExecution)>,
     )> {
         let authenticator_gas_budget = if move_authenticators.is_empty() {
             0
@@ -7623,10 +7607,7 @@ impl AuthorityState {
                     let signer = move_authenticator.address();
 
                     // Make sure the signer is a Move account.
-                    let AuthenticatorFunctionRefForExecution {
-                        authenticator_function_ref,
-                        ..
-                    } = self.check_move_account_for_validation(
+                    let function_ref = self.check_move_account_for_validation(
                         auth_account_object_id,
                         auth_account_object_seq_number,
                         auth_account_object_digest,
@@ -7641,10 +7622,7 @@ impl AuthorityState {
                             authenticator_input_objects,
                         )?;
 
-                    Ok((
-                        authenticator_checked_input_objects,
-                        authenticator_function_ref,
-                    ))
+                    Ok((authenticator_checked_input_objects, function_ref))
                 },
             )
             .collect::<IotaResult<Vec<_>>>()?;

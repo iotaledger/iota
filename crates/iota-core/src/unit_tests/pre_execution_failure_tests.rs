@@ -24,7 +24,7 @@ use iota_sdk_types::{
 use iota_types::{
     IOTA_FRAMEWORK_PACKAGE_ID,
     account_abstraction::authenticator_function::{
-        MoveAuthenticatorsForExecution, extract_auth_fun_refs,
+        MoveAuthenticatorForExecution, MoveAuthenticatorsForExecution, extract_auth_fun_refs,
     },
     auth_context::AuthContextData,
     crypto::{AccountPrivateKey, get_key_pair},
@@ -37,8 +37,9 @@ use iota_types::{
     object::{OBJECT_START_VERSION, Object},
     programmable_transaction_builder::ProgrammableTransactionBuilder,
     transaction::{
-        CallArg, CheckedInputObjects, TEST_ONLY_GAS_UNIT_FOR_PUBLISH,
-        TEST_ONLY_GAS_UNIT_FOR_TRANSFER, TransactionAPI, TransactionEnvelope,
+        CallArg, CheckedInputObjects, InputObjectKind, InputObjects, ObjectReadResult,
+        ObjectReadResultKind, TEST_ONLY_GAS_UNIT_FOR_PUBLISH, TEST_ONLY_GAS_UNIT_FOR_TRANSFER,
+        TransactionAPI, TransactionEnvelope,
     },
     utils::{to_sender_signed_transaction, to_sender_signed_transaction_with_optional_sponsor},
 };
@@ -1010,7 +1011,7 @@ impl UnresolvedAuthenticatorTransfer {
             auth_context_data,
         } = self.inputs(epoch_store);
 
-        epoch_store.executor().authenticate_transaction_v2(
+        epoch_store.executor().authenticate_transaction(
             self.authority.get_backing_store().as_ref(),
             epoch_store.protocol_config(),
             self.authority.metrics.limits_metrics.clone(),
@@ -1405,6 +1406,9 @@ struct MoveAccountSponsorInputs {
     recipient: Address,
     /// The gas budget of the transfer; ten transfers' worth when not given.
     gas_budget: Option<u64>,
+    /// When given, the transfer names a receiving reference, which no command
+    /// uses, to an object of the sender at this version.
+    receiving_version: Option<Version>,
 }
 
 impl MoveAccountSponsorInputs {
@@ -1416,8 +1420,23 @@ impl MoveAccountSponsorInputs {
             gas_id: ObjectId::random(),
             recipient: get_key_pair::<AccountPrivateKey>().0,
             gas_budget: None,
+            receiving_version: None,
         }
     }
+}
+
+/// The input objects the executor's first step is given when it runs the Move
+/// authenticators of a transfer without its body.
+#[derive(Clone, Copy)]
+enum FirstStepInputs {
+    /// Those of the authenticators alone, as in admission and in the judge's
+    /// re-run.
+    Authenticators,
+    /// Those of the authenticators and of the transaction, as in execution.
+    AuthenticatorsAndTransaction,
+    /// Those of the authenticators and an input that consensus cancelled
+    /// because randomness is unavailable.
+    AuthenticatorsAndCancelledInput,
 }
 
 /// A [`TestChain`] with a transfer from a sender authenticated by a Move
@@ -1453,6 +1472,17 @@ impl MoveAccountSponsorSetup {
             Object::with_id_owner_for_testing(inputs.transfer_id, sender_address),
             Object::with_id_owner_for_testing(inputs.gas_id, sponsor_address),
         ]);
+        let receiving_id = inputs.receiving_version.map(|version| {
+            let id = ObjectId::random();
+            chain
+                .authority
+                .insert_genesis_object(Object::with_id_owner_version_for_testing(
+                    id,
+                    version,
+                    Owner::Address(sender_address),
+                ));
+            id
+        });
 
         let latest = |id: &ObjectId| chain.authority.get_object(id).unwrap().object_ref();
         let rgp = chain.reference_gas_price();
@@ -1460,6 +1490,11 @@ impl MoveAccountSponsorSetup {
         builder
             .transfer_object(inputs.recipient, latest(&inputs.transfer_id))
             .unwrap();
+        if let Some(receiving_id) = receiving_id {
+            builder
+                .input(CallArg::Receiving(latest(&receiving_id)))
+                .unwrap();
+        }
         let tx = Transaction::new_programmable_allow_sponsor(
             sender_address,
             vec![latest(&inputs.gas_id)],
@@ -1524,6 +1559,23 @@ impl MoveAccountSponsorSetup {
     /// on the gas status of admission, so they must pass within
     /// `max_auth_gas`.
     fn authenticators_gas_units(&self, count: usize) -> u64 {
+        let (gas_units, _, result) =
+            self.authenticate_without_body(count, FirstStepInputs::Authenticators);
+
+        result.expect("the authenticators must pass within max_auth_gas");
+        gas_units
+    }
+
+    /// Runs the first `count` of the transfer's Move authenticators without
+    /// its body, with the executor's first step given `inputs`, in the order
+    /// of execution, the gas owner's first, on the gas status of admission.
+    /// Returns the whole gas units they use, the gas status they were metered
+    /// on and their result.
+    fn authenticate_without_body(
+        &self,
+        count: usize,
+        inputs: FirstStepInputs,
+    ) -> (u64, IotaGasStatus, Result<(), ExecutionError>) {
         let authority = &self.chain.authority;
         let epoch_store = authority.epoch_store_for_testing();
         let transaction = epoch_store
@@ -1532,8 +1584,8 @@ impl MoveAccountSponsorSetup {
         let ValidationOutputs {
             move_authenticators,
             gas_status,
+            tx_checked_input_objects,
             per_authenticator_checked_inputs,
-            ..
         } = authority
             .run_validation_checks(
                 &transaction,
@@ -1548,17 +1600,21 @@ impl MoveAccountSponsorSetup {
         let mut authenticators = move_authenticators
             .into_iter()
             .zip(per_authenticator_checked_inputs)
-            .map(|(authenticator, (input_objects, function_ref))| {
-                (authenticator.to_owned(), function_ref, input_objects)
-            })
+            .map(
+                |(authenticator, (input_objects, function_ref))| MoveAuthenticatorForExecution {
+                    authenticator: authenticator.to_owned(),
+                    function_ref,
+                    input_objects,
+                },
+            )
             .collect::<Vec<_>>();
-        authenticators.sort_by_key(|(authenticator, ..)| authenticator.address() != gas_owner);
+        authenticators.sort_by_key(|resolved| resolved.authenticator.address() != gas_owner);
         let (sender_authenticator_function_ref, sponsor_authenticator_function_ref) =
             extract_auth_fun_refs(signer, gas_owner, |address| {
                 authenticators
                     .iter()
-                    .find(|(authenticator, ..)| authenticator.address() == address)
-                    .map(|(_, function_ref, _)| function_ref.clone())
+                    .find(|resolved| resolved.authenticator.address() == address)
+                    .map(|resolved| resolved.function_ref.authenticator_function_ref.clone())
             });
         authenticators.truncate(count);
         let (sender_auth_digest, sponsor_auth_digest) =
@@ -1570,9 +1626,27 @@ impl MoveAccountSponsorSetup {
             sender_authenticator_function_ref,
             sponsor_authenticator_function_ref,
         };
+        let cancelled_input_objects =
+            CheckedInputObjects::new_with_checked_transaction_inputs(InputObjects::new(vec![
+                ObjectReadResult::new(
+                    InputObjectKind::SharedMoveObject {
+                        id: ObjectId::RANDOMNESS_STATE,
+                        initial_shared_version: OBJECT_START_VERSION,
+                        mutable: false,
+                    },
+                    ObjectReadResultKind::CancelledTransactionObject(
+                        Version::RANDOMNESS_UNAVAILABLE,
+                    ),
+                ),
+            ]));
         let input_objects = authenticators
             .iter()
-            .map(|(.., input_objects)| input_objects)
+            .map(|resolved| &resolved.input_objects)
+            .chain(match inputs {
+                FirstStepInputs::Authenticators => None,
+                FirstStepInputs::AuthenticatorsAndTransaction => Some(&tx_checked_input_objects),
+                FirstStepInputs::AuthenticatorsAndCancelledInput => Some(&cancelled_input_objects),
+            })
             .collect::<Vec<_>>();
         let aggregated_input_objects =
             iota_transaction_checks::aggregate_authenticator_input_objects(&input_objects).unwrap();
@@ -1580,29 +1654,35 @@ impl MoveAccountSponsorSetup {
         // down, so the units it loses are the gas used rounded up.
         let gas_left = gas_status.move_gas_status().remaining_gas();
 
-        let (gas_status, result) = epoch_store.executor().authenticate_transaction(
-            authority.get_backing_store().as_ref(),
-            epoch_store.protocol_config(),
-            authority.metrics.limits_metrics.clone(),
-            epoch_store.get_chain_identifier(),
-            &epoch_store.epoch(),
-            epoch_store
-                .epoch_start_config()
-                .epoch_data()
-                .epoch_start_timestamp(),
-            gas_data,
-            gas_status,
-            authenticators,
-            aggregated_input_objects,
-            kind,
-            signer,
-            *transaction.digest(),
-            auth_context_data,
-            &mut None,
-        );
+        let backing_store = authority.get_backing_store();
+        let (gas_status, result) = epoch_store
+            .executor()
+            .authenticate_transaction(
+                backing_store.as_ref(),
+                epoch_store.protocol_config(),
+                authority.metrics.limits_metrics.clone(),
+                false,
+                epoch_store.get_chain_identifier(),
+                &epoch_store.epoch(),
+                epoch_store
+                    .epoch_start_config()
+                    .epoch_data()
+                    .epoch_start_timestamp(),
+                gas_data,
+                gas_status,
+                MoveAuthenticatorsForExecution::Resolved(authenticators),
+                aggregated_input_objects,
+                kind,
+                signer,
+                *transaction.digest(),
+                auth_context_data,
+                &mut None,
+            )
+            .into_authentication_result();
 
-        result.expect("the authenticators must pass within max_auth_gas");
-        u64::from(gas_left) - u64::from(gas_status.move_gas_status().remaining_gas())
+        let gas_units =
+            u64::from(gas_left) - u64::from(gas_status.move_gas_status().remaining_gas());
+        (gas_units, gas_status, result)
     }
 
     /// Runs the admission checks on the sponsored transfer, which run its
@@ -2048,6 +2128,135 @@ async fn authenticators_on_their_own_run_in_the_order_of_execution() {
         failure.contains("sub status 2"),
         "the sponsor's failure must be reported: {failure}"
     );
+}
+
+/// The P-COOL flow alone, without validator attestation, is enough for
+/// admission to run the sponsor's authenticator first and report its failure
+/// when both fail.
+#[tokio::test]
+async fn authenticators_on_their_own_run_in_the_order_of_execution_without_attestation() {
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_enable_validator_attestation_for_testing(false);
+        config
+    });
+    let setup = MoveAccountSponsorSetup::new(
+        &MoveAccountSponsorInputs::random(),
+        TestAccount::Account(TestAuthenticator::Fails),
+        TestAccount::Account(TestAuthenticator::FailsOther),
+        SponsorSignature::Second,
+    )
+    .await;
+    let epoch_store = setup.chain.authority.epoch_store_for_testing();
+    assert!(epoch_store.protocol_config().enable_pcool_flow());
+    assert!(!epoch_store.protocol_config().enable_validator_attestation());
+
+    let failure = setup.failed_admission().await;
+
+    assert!(
+        failure.contains("sub status 2"),
+        "the sponsor's failure must be reported: {failure}"
+    );
+}
+
+/// A transfer of two Move accounts, both of whose authenticators cost several
+/// gas units and the sender's as `sender` says, naming a receiving reference
+/// at [`RECEIVING_VERSION`].
+async fn transfer_with_receiving_reference(sender: TestAuthenticator) -> MoveAccountSponsorSetup {
+    let inputs = MoveAccountSponsorInputs {
+        receiving_version: Some(RECEIVING_VERSION),
+        ..MoveAccountSponsorInputs::random()
+    };
+
+    MoveAccountSponsorSetup::new(
+        &inputs,
+        TestAccount::Account(sender),
+        TestAccount::Account(TestAuthenticator::PassesAfterLoop),
+        SponsorSignature::Second,
+    )
+    .await
+}
+
+/// A version above that of every object a [`TestChain`] holds.
+const RECEIVING_VERSION: Version = Version::from_u64(1_000_000);
+
+/// The Move authenticators use the same gas and give the same result whether
+/// the executor's first step is given their inputs alone, as in admission and
+/// in the judge's re-run, or the transaction's inputs too, as in execution:
+/// only the transaction body reads the transaction's inputs and its receiving
+/// references.
+#[tokio::test]
+async fn authenticators_do_not_depend_on_the_inputs_of_the_transaction_body() {
+    for (sender, passes) in [
+        (TestAuthenticator::PassesAfterLoop, true),
+        (TestAuthenticator::Fails, false),
+    ] {
+        let setup = transfer_with_receiving_reference(sender).await;
+
+        let (units, gas_status, result) =
+            setup.authenticate_without_body(2, FirstStepInputs::Authenticators);
+        let (units_as_in_execution, gas_status_as_in_execution, result_as_in_execution) =
+            setup.authenticate_without_body(2, FirstStepInputs::AuthenticatorsAndTransaction);
+
+        assert_eq!(result.is_ok(), passes, "{result:?}");
+        assert!(units > 0, "the authenticators must use gas");
+        assert_eq!(units, units_as_in_execution);
+        assert_eq!(gas_status.gas_used(), gas_status_as_in_execution.gas_used());
+        assert_eq!(
+            result.map_err(|error| error.kind().clone()),
+            result_as_in_execution.map_err(|error| error.kind().clone())
+        );
+    }
+}
+
+/// When the executor's first step is given a cancelled input, the Move
+/// authenticators do not run, also without the transaction body: the result
+/// is the cancellation, not reported as a failed authentication, and no gas
+/// is used.
+#[tokio::test]
+async fn authenticators_on_their_own_do_not_run_on_a_cancelled_input() {
+    let setup = MoveAccountSponsorSetup::new(
+        &MoveAccountSponsorInputs::random(),
+        TestAccount::Account(TestAuthenticator::PassesAfterLoop),
+        TestAccount::Account(TestAuthenticator::PassesAfterLoop),
+        SponsorSignature::Second,
+    )
+    .await;
+
+    let (units, gas_status, result) =
+        setup.authenticate_without_body(2, FirstStepInputs::AuthenticatorsAndCancelledInput);
+
+    assert_eq!(
+        result
+            .expect_err("a cancelled transaction must fail")
+            .kind(),
+        &ExecutionErrorKind::ExecutionCanceledDueToRandomnessUnavailable
+    );
+    assert_eq!(units, 0);
+    assert_eq!(gas_status.gas_used(), 0);
+}
+
+/// The effects of a transaction write its objects at one version above its
+/// inputs and its receiving references. The transaction body alone reads the
+/// receiving references, and they count for that version whether the Move
+/// authenticators pass, and the body runs, or fail.
+#[tokio::test]
+async fn effects_are_above_the_receiving_references_whether_authentication_passes_or_fails() {
+    for (sender, passes) in [
+        (TestAuthenticator::PassesAfterLoop, true),
+        (TestAuthenticator::Fails, false),
+    ] {
+        let setup = transfer_with_receiving_reference(sender).await;
+
+        let effects = setup.execute();
+
+        assert_eq!(
+            effects.status().is_success(),
+            passes,
+            "{:?}",
+            effects.status()
+        );
+        assert_eq!(effects.lamport_version(), RECEIVING_VERSION.next().unwrap());
+    }
 }
 
 /// Without the P-COOL flow, as on Mainnet and Testnet, authenticators keep

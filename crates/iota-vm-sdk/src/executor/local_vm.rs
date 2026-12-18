@@ -284,7 +284,8 @@ impl LocalVm {
     /// the protocol enables `pre_consensus_sponsor_only_move_authentication` —
     /// via
     /// [`authenticate_transaction`](iota_execution::Executor::authenticate_transaction),
-    /// metered at the signing gas cap (`max_auth_gas`); commits nothing.
+    /// without the transaction body, metered at the signing gas cap
+    /// (`max_auth_gas`); commits nothing.
     ///
     /// Complements [`execute_signed`](Self::execute_signed), which models the
     /// post-consensus path, where the authenticators get the full budget, or at

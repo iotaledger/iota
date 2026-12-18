@@ -94,7 +94,7 @@ mod checked {
     /// budget runs out, and the source of the error returned names
     /// `max_auth_gas`.
     ///
-    /// It is [`authenticate_transaction_v2`] followed by
+    /// It is [`authenticate_transaction`] followed by
     /// [`AuthenticatedTransaction::execute_to_effects`].
     #[instrument(
         name = "tx_authenticate_then_execute_to_effects",
@@ -130,7 +130,7 @@ mod checked {
         // VM
         move_vm: &Arc<MoveVM>,
     ) -> AuthenticateThenExecuteOutput<Mode::ExecutionResults> {
-        authenticate_transaction_v2(
+        authenticate_transaction(
             store,
             protocol_config,
             metrics,
@@ -157,7 +157,7 @@ mod checked {
     }
 
     /// A transaction whose Move authenticators have run, through
-    /// [`authenticate_transaction_v2`], and whose body has not. The body runs
+    /// [`authenticate_transaction`], and whose body has not. The body runs
     /// with [`Self::execute_to_effects`]; dropping the value ends the
     /// transaction without it.
     pub struct AuthenticatedTransaction<'a> {
@@ -187,8 +187,11 @@ mod checked {
     /// authenticators are metered on `gas_status` as there. A transaction that
     /// consensus cancelled runs no authenticator, and its result is the
     /// cancellation.
+    ///
+    /// `authenticator_and_transaction_input_objects` holds the inputs of the
+    /// authenticators, and those of the transaction when its body is to run.
     #[instrument(name = "tx_authenticate", level = "debug", skip_all)]
-    pub fn authenticate_transaction_v2<'a>(
+    pub fn authenticate_transaction<'a>(
         store: &'a dyn BackingStore,
         // Configuration
         protocol_config: &'a ProtocolConfig,
@@ -229,8 +232,6 @@ mod checked {
         };
         // Shared object refs come from both authentication and transaction inputs
         let shared_object_refs = input_objects.filter_shared_objects();
-        // Receiving objects can only come from the transaction inputs
-        let transaction_receiving_objects = transaction_kind.receiving_objects();
         // Transaction dependencies come from both authentication and transaction inputs
         let transaction_dependencies = input_objects.transaction_dependencies();
         // Deleted and cancelled objects come from both authentication and transaction
@@ -239,11 +240,12 @@ mod checked {
         let cancelled_objects = input_objects.get_cancelled_objects();
         let failed_dependency = input_objects.failed_transaction_dependency();
 
-        // Prepare the temporary store.
+        // Prepare the temporary store. It gets the transaction's receiving
+        // references with the body, which alone can receive an object.
         let mut temporary_store = TemporaryStore::new(
             store,
             input_objects,
-            transaction_receiving_objects,
+            vec![],
             transaction_digest,
             protocol_config,
             *epoch_id,
@@ -403,10 +405,25 @@ mod checked {
             self.authentication_result.as_ref().copied()
         }
 
+        /// Ends the transaction without its body, returning the gas status
+        /// the authenticators were metered on and their result. No gas coin
+        /// is charged.
+        pub fn into_authentication_result(self) -> (IotaGasStatus, Result<(), ExecutionError>) {
+            (
+                self.gas_charger.into_gas_status(),
+                self.authentication_result,
+            )
+        }
+
         /// Runs the transaction body, as
         /// [`authenticate_then_execute_transaction_to_effects`] does after the
         /// authenticators, and produces the effects. When the authentication
         /// failed, the body does not run and the effects carry the failure.
+        ///
+        /// # Panics
+        ///
+        /// Panics if a receiving reference of the transaction is at a version
+        /// that is not valid. The input checks of a transaction refuse it.
         #[instrument(
             name = "tx_execute_authenticated_to_effects",
             level = "debug",
@@ -424,7 +441,7 @@ mod checked {
                 enable_expensive_checks,
                 epoch_id,
                 move_vm,
-                temporary_store,
+                mut temporary_store,
                 mut gas_charger,
                 tx_ctx,
                 mutable_inputs,
@@ -438,7 +455,12 @@ mod checked {
                 authentication_result: authentication_execution_result,
                 gas_owner_authorized,
             } = self;
-            // The cancellation check of `authenticate_transaction_v2` took the
+            // Receiving objects can only come from the transaction inputs. The
+            // store gets them before any effects are built, so the effects are
+            // those of a store built with them.
+            temporary_store.set_receiving_objects(transaction_kind.receiving_objects());
+
+            // The cancellation check of `authenticate_transaction` took the
             // cancelled objects, so the transaction execution gets none.
             let cancelled_objects = None;
 
@@ -914,123 +936,6 @@ mod checked {
             vec![],
             Err(error),
         )
-    }
-
-    /// This function checks the authentication of a transaction without
-    /// returning effects. It executes an authenticate function using the
-    /// information of an authenticator. If the execution fails, it returns
-    /// an execution error; otherwise it returns an empty value. The gas
-    /// status the authentication was metered on is returned alongside.
-    ///
-    /// With validator attestation (`enable_validator_attestation`) the
-    /// authenticators are metered as at execution, whatever `gas_status`
-    /// holds: they share at most `max_auth_gas`, and the gas owner's runs
-    /// first.
-    #[instrument(name = "tx_validate", level = "debug", skip_all)]
-    pub fn authenticate_transaction(
-        store: &dyn BackingStore,
-        // Configuration
-        protocol_config: &ProtocolConfig,
-        metrics: Arc<LimitsMetrics>,
-        // Chain
-        chain_identifier: ChainIdentifier,
-        // Epoch
-        epoch_id: &EpochId,
-        epoch_timestamp_ms: u64,
-        // Gas related
-        gas_data: GasPayment,
-        gas_status: IotaGasStatus,
-        // Authentication
-        authenticators: Vec<(
-            MoveAuthenticator,
-            AuthenticatorFunctionRef,
-            CheckedInputObjects,
-        )>,
-        aggregated_authenticator_input_objects: CheckedInputObjects,
-        // Transaction
-        transaction_kind: TransactionKind,
-        transaction_signer: Address,
-        transaction_digest: TransactionDigest,
-        auth_context_data: AuthContextData,
-        // Tracing
-        trace_builder_opt: &mut Option<MoveTraceBuilder>,
-        // VM
-        move_vm: &Arc<MoveVM>,
-    ) -> (
-        IotaGasStatus,
-        Result<<execution_mode::Authentication as ExecutionMode>::ExecutionResults, ExecutionError>,
-    ) {
-        // Prepare the gas charger for authentication execution.
-        let sponsor = resolve_sponsor(&gas_data, &transaction_signer);
-        let gas_price = gas_status.gas_price();
-        let rgp = gas_status.reference_gas_price();
-        let mut gas_charger =
-            GasCharger::new(transaction_digest, vec![], gas_status, protocol_config);
-
-        // Prepare the transaction context, equal for both authentication and
-        // transaction execution, nonce included.
-        let tx_ctx = TxContext::new_from_components(
-            &transaction_signer,
-            &transaction_digest,
-            epoch_id,
-            epoch_timestamp_ms,
-            rgp,
-            gas_price,
-            gas_data.budget,
-            sponsor,
-            chain_identifier,
-            gas_data.nonce(),
-            protocol_config,
-        );
-        let tx_ctx = Rc::new(RefCell::new(tx_ctx));
-
-        let mut temporary_store = TemporaryStore::new(
-            store,
-            aggregated_authenticator_input_objects.into_inner(),
-            vec![],
-            transaction_digest,
-            protocol_config,
-            *epoch_id,
-        );
-
-        // The authenticators share one gas limit, so what each of them finds
-        // left depends on the order they run in.
-        let mut authenticators = authenticators;
-        if protocol_config.enable_validator_attestation() {
-            move_gas_owner_authenticator_first(&mut authenticators, gas_data.owner);
-        }
-
-        // Run each authenticator in sequence; return on first failure.
-        let (authentication_execution_result, ()) =
-            with_max_auth_gas(protocol_config, &mut gas_charger, |gas_charger| {
-                let result = authenticators.into_iter().try_for_each(
-                    |(authenticator, authenticator_function_ref, authenticator_input_objects)| {
-                        match authenticator_function_ref {
-                            AuthenticatorFunctionRef::V1(authenticator_function_ref_v1) => {
-                                authenticate_transaction_inner(
-                                    &mut temporary_store,
-                                    protocol_config,
-                                    metrics.clone(),
-                                    gas_charger,
-                                    authenticator,
-                                    authenticator_function_ref_v1,
-                                    &authenticator_input_objects.into_inner(),
-                                    transaction_kind.clone(),
-                                    transaction_digest,
-                                    auth_context_data.clone(),
-                                    tx_ctx.clone(),
-                                    trace_builder_opt,
-                                    move_vm,
-                                )
-                            }
-                        }
-                    },
-                );
-                (result, ())
-            });
-
-        let result = report_authentication_error(authentication_execution_result, protocol_config);
-        (gas_charger.into_gas_status(), result)
     }
 
     /// Executes a single authenticator against the transaction.
