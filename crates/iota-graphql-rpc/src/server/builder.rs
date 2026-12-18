@@ -819,12 +819,16 @@ async fn get_or_init_server_start_time() -> &'static Instant {
 }
 
 pub mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        sync::{Arc, OnceLock},
+        time::Duration,
+    };
 
     use async_graphql::{
         Request, Response, Variables,
         extensions::{Extension, ExtensionContext, NextExecute},
     };
+    use iota_indexer::test_utils::TestDatabase;
     use iota_sdk_types::Transaction;
     use iota_types::transaction::TransactionAPI;
     use serde_json::json;
@@ -835,23 +839,29 @@ pub mod tests {
         config::{ConnectionConfig, HistoricFallbackOptions, Limits, ServiceConfig, Version},
         context_data::db_data_provider::PgManager,
         extensions::{query_limits_checker::QueryLimitsChecker, timeout::Timeout},
-        test_infra::cluster::Cluster,
+        test_infra::cluster::{Cluster, test_connection_config},
     };
 
     /// Prepares a schema for tests dealing with extensions. Returns a
     /// `ServerBuilder` that can be further extended with `context_data` and
     /// `extension` for testing.
+    ///
+    /// Without a `connection_config`, the schema reads from a database of the
+    /// calling test that has the indexer tables but no data.
     async fn prep_schema(
         connection_config: Option<ConnectionConfig>,
         service_config: Option<ServiceConfig>,
     ) -> ServerBuilder {
-        let connection_config = connection_config.unwrap_or_default();
+        let connection_config = connection_config.unwrap_or_else(empty_db_connection_config);
         let service_config = service_config.unwrap_or_default();
 
         let registry = prometheus_filtered::Registry::new();
         let reader = PgManager::reader_with_config(
             &connection_config.db_url,
-            connection_config.db_pool_size,
+            // Each schema keeps its pool open until the test ends, and tests
+            // that run at the same time prepare many schemas, so a small pool
+            // keeps them under the Postgres connection limit.
+            2,
             service_config.limits.request_timeout_ms.into(),
             IndexerMetrics::new(&registry),
             CancellationToken::new(),
@@ -897,10 +907,25 @@ pub mod tests {
             .context_data(metrics)
     }
 
+    /// Returns the connection config of a database for the calling test that
+    /// has the indexer tables but no data.
+    fn empty_db_connection_config() -> ConnectionConfig {
+        // Tests prepare several schemas and the earlier ones keep their
+        // connections open, so the database is created once per process.
+        static CONNECTION_CONFIG: OnceLock<ConnectionConfig> = OnceLock::new();
+        CONNECTION_CONFIG
+            .get_or_init(|| {
+                let connection_config = test_connection_config();
+                let mut test_db = TestDatabase::new(connection_config.db_url());
+                test_db.recreate();
+                test_db.reset_db();
+                connection_config
+            })
+            .clone()
+    }
+
     fn metrics() -> Metrics {
-        let binding_address: SocketAddr = "0.0.0.0:9185".parse().unwrap();
-        let registry = iota_metrics::start_prometheus_server(binding_address).default_registry();
-        Metrics::new(&registry)
+        Metrics::new(&prometheus_filtered::Registry::new())
     }
 
     fn ip_address() -> SocketAddr {
@@ -943,12 +968,13 @@ pub mod tests {
             timeout: Duration,
             query: &str,
             write_api: OptimisticWriteApi,
+            connection_config: &ConnectionConfig,
         ) -> Response {
             let mut cfg = ServiceConfig::default();
             cfg.limits.request_timeout_ms = timeout.as_millis() as u32;
             cfg.limits.mutation_timeout_ms = timeout.as_millis() as u32;
 
-            let schema = prep_schema(None, Some(cfg))
+            let schema = prep_schema(Some(connection_config.clone()), Some(cfg))
                 .await
                 .context_data(write_api)
                 .extension(Timeout)
@@ -962,6 +988,7 @@ pub mod tests {
 
         let wallet = &cluster.validator_fullnode_handle.wallet;
         let store = &cluster.indexer_store;
+        let connection_config = &cluster.graphql_connection_config;
         let fn_grpc_url = &cluster.validator_fullnode_handle.grpc_url();
         let indexer_metrics = store.get_metrics();
 
@@ -988,13 +1015,13 @@ pub mod tests {
         let timeout = Duration::from_millis(1000);
         let delay = Duration::from_millis(100);
 
-        test_timeout(delay, timeout, query, write_api.clone())
+        test_timeout(delay, timeout, query, write_api.clone(), connection_config)
             .await
             .into_result()
             .expect("should complete successfully");
 
         // Should timeout
-        let errs: Vec<_> = test_timeout(delay, delay, query, write_api.clone())
+        let errs: Vec<_> = test_timeout(delay, delay, query, write_api.clone(), connection_config)
             .await
             .into_result()
             .unwrap_err()
@@ -1037,7 +1064,7 @@ pub mod tests {
             tx_bytes.encoded(),
             signature_base64.encoded()
         );
-        let errs: Vec<_> = test_timeout(delay, delay, &query, write_api.clone())
+        let errs: Vec<_> = test_timeout(delay, delay, &query, write_api.clone(), connection_config)
             .await
             .into_result()
             .unwrap_err()
@@ -1051,8 +1078,12 @@ pub mod tests {
         assert_eq!(errs, vec![exp]);
     }
 
-    pub async fn test_query_depth_limit_impl() {
-        async fn exec_query_depth_limit(depth: u32, query: &str) -> Response {
+    pub async fn test_query_depth_limit_impl(connection_config: ConnectionConfig) {
+        async fn exec_query_depth_limit(
+            connection_config: &ConnectionConfig,
+            depth: u32,
+            query: &str,
+        ) -> Response {
             let service_config = ServiceConfig {
                 limits: Limits {
                     max_query_depth: depth,
@@ -1061,7 +1092,7 @@ pub mod tests {
                 ..Default::default()
             };
 
-            let schema = prep_schema(None, Some(service_config))
+            let schema = prep_schema(Some(connection_config.clone()), Some(service_config))
                 .await
                 .context_data(PayloadSize(100))
                 .extension(QueryLimitsChecker)
@@ -1069,12 +1100,13 @@ pub mod tests {
             schema.execute(query).await
         }
 
-        exec_query_depth_limit(1, "{ chainIdentifier }")
+        exec_query_depth_limit(&connection_config, 1, "{ chainIdentifier }")
             .await
             .into_result()
             .expect("should complete successfully");
 
         exec_query_depth_limit(
+            &connection_config,
             5,
             "{ chainIdentifier protocolConfig { configs { value key }} }",
         )
@@ -1083,7 +1115,7 @@ pub mod tests {
         .expect("should complete successfully");
 
         // Should fail
-        let errs: Vec<_> = exec_query_depth_limit(0, "{ chainIdentifier }")
+        let errs: Vec<_> = exec_query_depth_limit(&connection_config, 0, "{ chainIdentifier }")
             .await
             .into_result()
             .unwrap_err()
@@ -1093,6 +1125,7 @@ pub mod tests {
 
         assert_eq!(errs, vec!["Query nesting is over 0".to_string()]);
         let errs: Vec<_> = exec_query_depth_limit(
+            &connection_config,
             2,
             "{ chainIdentifier protocolConfig { configs { value key }} }",
         )
@@ -1105,8 +1138,12 @@ pub mod tests {
         assert_eq!(errs, vec!["Query nesting is over 2".to_string()]);
     }
 
-    pub async fn test_query_node_limit_impl() {
-        async fn exec_query_node_limit(nodes: u32, query: &str) -> Response {
+    pub async fn test_query_node_limit_impl(connection_config: ConnectionConfig) {
+        async fn exec_query_node_limit(
+            connection_config: &ConnectionConfig,
+            nodes: u32,
+            query: &str,
+        ) -> Response {
             let service_config = ServiceConfig {
                 limits: Limits {
                     max_query_nodes: nodes,
@@ -1115,7 +1152,7 @@ pub mod tests {
                 ..Default::default()
             };
 
-            let schema = prep_schema(None, Some(service_config))
+            let schema = prep_schema(Some(connection_config.clone()), Some(service_config))
                 .await
                 .context_data(PayloadSize(100))
                 .extension(QueryLimitsChecker)
@@ -1123,12 +1160,13 @@ pub mod tests {
             schema.execute(query).await
         }
 
-        exec_query_node_limit(1, "{ chainIdentifier }")
+        exec_query_node_limit(&connection_config, 1, "{ chainIdentifier }")
             .await
             .into_result()
             .expect("should complete successfully");
 
         exec_query_node_limit(
+            &connection_config,
             5,
             "{ chainIdentifier protocolConfig { configs { value key }} }",
         )
@@ -1137,7 +1175,7 @@ pub mod tests {
         .expect("should complete successfully");
 
         // Should fail
-        let err: Vec<_> = exec_query_node_limit(0, "{ chainIdentifier }")
+        let err: Vec<_> = exec_query_node_limit(&connection_config, 0, "{ chainIdentifier }")
             .await
             .into_result()
             .unwrap_err()
@@ -1147,6 +1185,7 @@ pub mod tests {
         assert_eq!(err, vec!["Query has over 0 nodes".to_string()]);
 
         let err: Vec<_> = exec_query_node_limit(
+            &connection_config,
             4,
             "{ chainIdentifier protocolConfig { configs { value key }} }",
         )
@@ -1410,8 +1449,10 @@ pub mod tests {
         );
     }
 
-    pub async fn test_query_complexity_metrics_impl() {
-        let server_builder = prep_schema(None, None).await.context_data(PayloadSize(100));
+    pub async fn test_query_complexity_metrics_impl(connection_config: ConnectionConfig) {
+        let server_builder = prep_schema(Some(connection_config), None)
+            .await
+            .context_data(PayloadSize(100));
         let metrics = server_builder.state.metrics.clone();
         let schema = server_builder
             .extension(QueryLimitsChecker) // QueryLimitsChecker is where we actually set the metrics
@@ -1445,13 +1486,11 @@ pub mod tests {
         assert_eq!(req_metrics.query_depth.get_sample_sum(), 1. + 3.);
     }
 
-    pub async fn test_health_check_impl() {
-        let server_builder = prep_schema(None, None).await;
+    pub async fn test_health_check_impl(cluster: &Cluster) {
         let url = format!(
-            "http://{}:{}/health",
-            server_builder.state.connection.host, server_builder.state.connection.port
+            "http://{}/health",
+            cluster.graphql_connection_config.server_address()
         );
-        server_builder.build_schema();
 
         let _ = rustls::crypto::ring::default_provider().install_default();
         let resp = reqwest::get(&url).await.unwrap();

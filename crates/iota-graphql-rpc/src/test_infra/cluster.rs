@@ -2,8 +2,15 @@
 // Modifications Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    hash::{DefaultHasher, Hash, Hasher},
+    net::SocketAddr,
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
+use iota_config::local_ip_utils::get_available_port;
 use iota_graphql_rpc_client::simple_client::SimpleClient;
 use iota_indexer::{
     config::RetentionConfig,
@@ -33,6 +40,55 @@ const GAS_OBJECT_COUNT: usize = 3;
 
 pub const DEFAULT_INTERNAL_DATA_SOURCE_PORT: u16 = 3000;
 
+/// Longest database name Postgres keeps; it cuts longer names short.
+const MAX_DB_NAME_LEN: usize = 63;
+
+/// Returns a connection config for the calling test: a Postgres database of its
+/// own, named after the test, and free local ports for the GraphQL server and
+/// its metrics. Tests that use it can run at the same time.
+///
+/// The database is not created here: an indexer started with a reset of the
+/// database creates it.
+///
+/// # Panics
+///
+/// Panics if not called on the test's own thread, which the Rust test harness
+/// names after the test.
+pub fn test_connection_config() -> ConnectionConfig {
+    let test_name = std::thread::current()
+        .name()
+        .expect("called on the test's own thread, which the test harness names after the test")
+        .to_owned();
+    ConnectionConfig::ci_integration_test_cfg_with_db_name(
+        test_db_name(&test_name),
+        get_available_port("127.0.0.1"),
+        get_available_port("127.0.0.1"),
+    )
+}
+
+/// Turns a test path such as `tests::test_epoch_data` into a valid Postgres
+/// database name, unique for each test path.
+fn test_db_name(test_name: &str) -> String {
+    let sanitized: String = test_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let db_name = format!("graphql_rpc_{sanitized}");
+    if db_name.len() <= MAX_DB_NAME_LEN {
+        return db_name;
+    }
+    let mut hasher = DefaultHasher::new();
+    test_name.hash(&mut hasher);
+    let suffix = format!("_{:016x}", hasher.finish());
+    format!("{}{suffix}", &db_name[..MAX_DB_NAME_LEN - suffix.len()])
+}
+
 pub struct ExecutorCluster {
     pub indexer_store: PgIndexerStore,
     pub indexer_join_handle: JoinHandle<Result<(), IndexerError>>,
@@ -48,6 +104,7 @@ pub struct Cluster {
     pub indexer_join_handle: JoinHandle<Result<(), IndexerError>>,
     pub graphql_server_join_handle: JoinHandle<()>,
     pub graphql_client: SimpleClient,
+    pub graphql_connection_config: ConnectionConfig,
     pub cancellation_token: CancellationToken,
 }
 
@@ -103,6 +160,7 @@ pub async fn start_cluster(
         indexer_join_handle: pg_handle,
         graphql_server_join_handle: graphql_server_handle,
         graphql_client: client,
+        graphql_connection_config,
         cancellation_token,
     }
 }

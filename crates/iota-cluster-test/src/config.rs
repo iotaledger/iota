@@ -38,6 +38,9 @@ pub struct ClusterTestOpt {
     /// URL for the indexer RPC server
     #[arg(long)]
     pub graphql_address: Option<String>,
+    /// Port of the GraphQL server's metrics endpoint
+    #[arg(long)]
+    pub graphql_prom_port: Option<u16>,
 }
 
 // This is not actually dead, but rust thinks it is because it is only used in
@@ -73,6 +76,7 @@ impl ClusterTestOpt {
             pg_address: None,
             config_dir: None,
             graphql_address: None,
+            graphql_prom_port: None,
         }
     }
 }

@@ -10,42 +10,16 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 # Retry failing tests once in order to not block builds on flaky tests
 retries = 1
 
-# Tests in one group never run at the same time, but they run next to tests
-# outside the group.
-[test-groups]
-# Tests that use the `iota_indexer` Postgres database or always bind the same
-# ports: GraphQL and the source validation service on 8000 with metrics on
-# 9184-9185, and `iota-localnet start` on 9000, 9184-9186 and 9200+. Two at
-# once fail with "address in use" or reset each other's database.
-shared-ports-and-db = { max-threads = 1 }
-
 [[profile.default.overrides]]
-test-group = "shared-ports-and-db"
-filter = '''
-(package(iota-graphql-rpc) and (binary(e2e_tests) or (test(test_query_cost)) or binary(examples_validation_tests)))
-or (package(iota-cluster-test) and (test(test_iota_cluster)))
-or (package(iota-localnet) and (test(test_start) or test(start_works_with_a_committee_of_two)))
-or (package(iota-source-validation-service) and (test(test_api_route) or test(test_metrics_route)))
-'''
-
-[[profile.default.overrides]]
-# A slow test that fails on a busy runner, so it runs alone and starts last
-# (see the traffic-control tests below), with only 1 retry (like the default)
-# but a longer timeout.
-threads-required = "num-test-threads"
-priority = -100
+# A slow test, with only 1 retry (like the default) but a longer timeout.
 slow-timeout = { period = "120s", terminate-after = 5 }
 filter = '''
 (package(iota-cluster-test) and test(cluster_test))
 '''
 
 [[profile.default.overrides]]
-# Slow tests that fail on a busy runner, so they run alone, with only 1 retry
-# (like the default) but a longer timeout. They start last, so the runner
-# doesn't have to empty for them in the middle of the run.
-threads-required = "num-test-threads"
+# Slow tests, with only 1 retry (like the default) but a longer timeout.
 slow-timeout = { period = "120s", terminate-after = 5 }
-priority = -100
 filter = '''
 (package(iota-cost) and test(test_good_snapshot))
 or (package(iota-faucet) and test(test_insufficient_balance_will_retry_success))
@@ -54,12 +28,9 @@ or (package(iota-faucet) and test(test_insufficient_balance_will_retry_success))
 # Flaky tests get more retries but the default timeout.
 # We should aim to fix the flakiness in these tests, and keep this list empty.
 [[profile.default.overrides]]
-# Fail on a busy runner (the traffic-control tests check 2-3 s time limits),
-# so they run alone. They start last, so the runner doesn't have to empty for
-# them in the middle of the run.
-threads-required = "num-test-threads"
+# Fail now and then on a busy runner (the traffic-control tests check 2-3 s
+# time limits).
 retries = 4
-priority = -100
 filter = '''
 (package(iota-e2e-tests) and (test(test_validator_traffic_control_error_blocked) or test(test_fullnode_traffic_control_spam_blocked) or test(test_fullnode_traffic_control_error_blocked)))
 or (package(iota-grpc-server) and binary(traffic_control))
@@ -68,10 +39,7 @@ or (package(iota-network-stack) and test(ip6))
 '''
 
 [[profile.default.overrides]]
-# #[sim_test] tests that fail on a busy runner, so each keeps 8 threads to
-# itself. The `ci` profile gives them 1 thread, because there they pass at
-# once (IOTA_SKIP_SIMTESTS).
-threads-required = 8
+# A #[sim_test] test that fails now and then on a busy runner.
 retries = 4
 slow-timeout = { period = "120s", terminate-after = 5 }
 filter = '''
@@ -79,8 +47,7 @@ filter = '''
 '''
 
 [[profile.default.overrides]]
-# Flaky #[sim_test] tests that keep 8 threads to themselves; see above.
-threads-required = 8
+# Flaky #[sim_test] tests.
 retries = 4
 filter = '''
 (package(iota) and (test(test_faucet_batch) or test(test_faucet_batch_concurrent_requests)))
@@ -89,9 +56,7 @@ or (package(iota-e2e-tests) and (test(test_full_node_sync_flood_determinism) or 
 
 [[profile.default.overrides]]
 # A slow, flaky #[sim_test] test that runs its simulation twice and compares
-# the results. It keeps 8 threads to itself, so a busy runner slows it down
-# less, and starts first, so it doesn't finish last.
-threads-required = 8
+# the results. It starts first, so it doesn't finish last.
 retries = 4
 priority = 100
 filter = '''
@@ -118,18 +83,8 @@ status-level = "skip"
 # To get all the tests that fail, run scripts/ci_tests/rust_tests.sh locally.
 fail-fast = true
 
-[[profile.ci.overrides]]
-# The #[sim_test] tests that keep threads to themselves in `profile.default`
-# pass at once here (IOTA_SKIP_SIMTESTS), so they need only 1 thread.
-threads-required = 1
-filter = '''
-(package(iota-network) and test(test_byzantine_peer_handling))
-or (package(iota) and (test(test_faucet_batch) or test(test_faucet_batch_concurrent_requests)))
-or (package(iota-e2e-tests) and (test(test_reconfig_with_committee_change_stress_determinism) or test(test_full_node_sync_flood_determinism) or test(test_passive_reconfig_determinism) or test(test_hash_collections) or test(test_net_determinism) or test(test_apy)))
-'''
-
-# The merge-queue simulator run: same settings as `ci`, but the tests above
-# keep their threads, and one test gets a longer timeout (below).
+# The merge-queue simulator run: same settings as `ci`, but one test gets a
+# longer timeout (below).
 [profile.ci-simtest]
 status-level = "skip"
 fail-fast = true

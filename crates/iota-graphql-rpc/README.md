@@ -184,7 +184,7 @@ To do so, follow the [Indexer database setup](../iota-indexer/README.md#database
 Then, run the following command:
 
 ```sh
-cargo nextest run -p iota-graphql-rpc --features pg_integration --no-fail-fast --test-threads 1
+cargo nextest run -p iota-graphql-rpc --features pg_integration --no-fail-fast
 ```
 
 To check for compatibility with json-rpc
