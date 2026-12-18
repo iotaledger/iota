@@ -3648,6 +3648,20 @@ impl AuthorityState {
             InputCheckRules::from(checks),
         )?;
 
+        // Admission checks the sender against the coin deny list, and execution
+        // does not check the sender against the coins among the inputs, so a
+        // dry run makes the same check as admission. A dev inspect skips this
+        // check along with the input checks of `InputCheckRules::RELAXED_UNSAFE`.
+        if checks.enabled() {
+            check_coin_deny_list_v1(
+                transaction.sender(),
+                checked_input_objects.inner(),
+                &receiving_objects,
+                &Vec::new(),
+                &self.get_object_store(),
+            )?;
+        }
+
         // Create a new executor for the simulation
         let executor = iota_execution::executor(
             protocol_config,
