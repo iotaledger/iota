@@ -35,6 +35,7 @@ use crate::{
     },
     context::Context,
     cordial_knowledge::{CordialKnowledgeMessage, EvictionRounds},
+    core::EPOCH_START_ROUNDS_TO_LOG,
     error::ConsensusResult,
     leader_scoring::ReputationScores,
     misbehavior_store::{MisbehaviorCounts, MisbehaviorStore},
@@ -802,6 +803,10 @@ impl DagState {
         #[cfg(feature = "dag-visualizer")]
         let clock_before = self.threshold_clock.get_round();
         if self.threshold_clock.add_block_header(block_ref) {
+            let clock_round = self.threshold_clock.get_round();
+            if clock_round <= EPOCH_START_ROUNDS_TO_LOG {
+                info!("Threshold clock reached round {clock_round}");
+            }
             // Quorum latency is `now - proposal_timestamp`, so it only makes sense
             // for live network ingress. Recovery and commit/fast sync replay stored
             // headers whose old timestamps would record `now - old_proposal_ts`.
