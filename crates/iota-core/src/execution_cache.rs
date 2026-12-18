@@ -924,6 +924,31 @@ pub trait TransactionCacheRead: Send + Sync {
             .expect("storage access failed")
     }
 
+    /// [`Self::try_multi_get_executed_effects_digests()`] for transactions
+    /// that cannot have been executed before `epoch`, such as those scheduled
+    /// in it. A store may answer from the records of `epoch` and later epochs
+    /// alone. It may also remember the digests it does not find there as not
+    /// executed, for later reads of any epoch, so a transaction executed
+    /// before `epoch` must not be passed.
+    fn try_multi_get_executed_effects_digests_since_epoch(
+        &self,
+        _epoch: EpochId,
+        digests: &[TransactionDigest],
+    ) -> IotaResult<Vec<Option<TransactionEffectsDigest>>> {
+        self.try_multi_get_executed_effects_digests(digests)
+    }
+
+    /// Non-fallible version of
+    /// [`Self::try_multi_get_executed_effects_digests_since_epoch()`].
+    fn multi_get_executed_effects_digests_since_epoch(
+        &self,
+        epoch: EpochId,
+        digests: &[TransactionDigest],
+    ) -> Vec<Option<TransactionEffectsDigest>> {
+        self.try_multi_get_executed_effects_digests_since_epoch(epoch, digests)
+            .expect("storage access failed")
+    }
+
     fn try_is_tx_already_executed(&self, digest: &TransactionDigest) -> IotaResult<bool> {
         self.try_multi_get_executed_effects_digests(&[*digest])
             .map(|mut digests| {
@@ -937,6 +962,34 @@ pub trait TransactionCacheRead: Send + Sync {
     /// Non-fallible version of `try_is_tx_already_executed`.
     fn is_tx_already_executed(&self, digest: &TransactionDigest) -> bool {
         self.try_is_tx_already_executed(digest)
+            .expect("storage access failed")
+    }
+
+    /// [`Self::try_is_tx_already_executed()`] for a transaction that cannot
+    /// have been executed before `epoch`; see
+    /// [`Self::try_multi_get_executed_effects_digests_since_epoch()`].
+    fn try_is_tx_already_executed_since_epoch(
+        &self,
+        epoch: EpochId,
+        digest: &TransactionDigest,
+    ) -> IotaResult<bool> {
+        self.try_multi_get_executed_effects_digests_since_epoch(epoch, &[*digest])
+            .map(|mut digests| {
+                digests
+                    .pop()
+                    .expect("multi-get must return correct number of items")
+                    .is_some()
+            })
+    }
+
+    /// Non-fallible version of
+    /// [`Self::try_is_tx_already_executed_since_epoch()`].
+    fn is_tx_already_executed_since_epoch(
+        &self,
+        epoch: EpochId,
+        digest: &TransactionDigest,
+    ) -> bool {
+        self.try_is_tx_already_executed_since_epoch(epoch, digest)
             .expect("storage access failed")
     }
 
@@ -991,6 +1044,25 @@ pub trait TransactionCacheRead: Send + Sync {
     fn get_executed_effects(&self, digest: &TransactionDigest) -> Option<TransactionEffects> {
         self.try_get_executed_effects(digest)
             .expect("storage access failed")
+    }
+
+    /// [`Self::try_get_executed_effects()`] for a transaction that cannot have
+    /// been executed before `epoch`; see
+    /// [`Self::try_multi_get_executed_effects_digests_since_epoch()`].
+    fn try_get_executed_effects_since_epoch(
+        &self,
+        epoch: EpochId,
+        digest: &TransactionDigest,
+    ) -> IotaResult<Option<TransactionEffects>> {
+        let effects_digest = self
+            .try_multi_get_executed_effects_digests_since_epoch(epoch, &[*digest])?
+            .pop()
+            .expect("multi-get must return correct number of items");
+
+        match effects_digest {
+            Some(effects_digest) => self.try_get_effects(&effects_digest),
+            None => Ok(None),
+        }
     }
 
     fn try_multi_get_effects(

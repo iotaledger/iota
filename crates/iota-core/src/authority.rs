@@ -2402,7 +2402,7 @@ impl AuthorityState {
         // same transaction, so check if the effects have already been written.
         if let Some(effects) = self
             .get_transaction_cache_reader()
-            .try_get_executed_effects(tx_digest)?
+            .try_get_executed_effects_since_epoch(transaction.epoch(), tx_digest)?
         {
             if let Some(expected_effects_digest_inner) = execution_env.expected_effects_digest {
                 assert_eq!(

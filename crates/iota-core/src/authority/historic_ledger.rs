@@ -310,9 +310,24 @@ impl HistoricLedger {
     {
         #[cfg(test)]
         self.count_walk();
+
+        Self::multi_find_in(self.buckets.iter(true), keys, table)
+    }
+
+    /// [`Self::multi_find()`] over `buckets` alone, which must be newest
+    /// first.
+    fn multi_find_in<K, V>(
+        buckets: Vec<Arc<HistoricLedgerBucket>>,
+        keys: &[K],
+        table: impl Fn(&HistoricLedgerBucket) -> &TaggedDBMap<K, V>,
+    ) -> IotaResult<Vec<FoundIn<V>>>
+    where
+        K: Serialize + DeserializeOwned,
+        V: Serialize + DeserializeOwned,
+    {
         let mut found: Vec<FoundIn<V>> = keys.iter().map(|_| None).collect();
         let mut pending: Vec<usize> = (0..keys.len()).collect();
-        for bucket in self.buckets.iter(true) {
+        for bucket in buckets {
             if pending.is_empty() {
                 break;
             }
@@ -393,6 +408,66 @@ impl HistoricLedger {
         digests: &[TransactionDigest],
     ) -> IotaResult<Vec<Option<TransactionEffectsDigest>>> {
         self.multi_get_in_epoch(epoch, digests, |bucket| &bucket.executed_effects)
+    }
+
+    /// [`Self::multi_get_executed_effects_digests()`] for transactions that
+    /// cannot have been executed before `epoch`, read from the buckets of
+    /// `epoch` and later epochs alone, normally only `epoch`'s bucket.
+    ///
+    /// # Panics
+    ///
+    /// In debug builds, if one of `digests` was executed in a retained epoch
+    /// before `epoch`. Release builds report such a transaction as not
+    /// executed.
+    pub fn multi_get_executed_effects_digests_since_epoch(
+        &self,
+        epoch: EpochId,
+        digests: &[TransactionDigest],
+    ) -> IotaResult<Vec<Option<TransactionEffectsDigest>>> {
+        let found = Self::multi_find_in(self.buckets.iter_since(epoch), digests, |bucket| {
+            &bucket.executed_effects
+        })?;
+        #[cfg(debug_assertions)]
+        self.assert_not_executed_before(epoch, digests, &found)?;
+
+        Ok(found
+            .into_iter()
+            .map(|found| found.map(|(_, effects_digest)| effects_digest))
+            .collect())
+    }
+
+    /// Panics if one of `digests` that `found` misses is in the bucket of an
+    /// epoch before `epoch`.
+    #[cfg(debug_assertions)]
+    fn assert_not_executed_before(
+        &self,
+        epoch: EpochId,
+        digests: &[TransactionDigest],
+        found: &[FoundIn<TransactionEffectsDigest>],
+    ) -> IotaResult<()> {
+        let missed: Vec<TransactionDigest> = digests
+            .iter()
+            .zip(found)
+            .filter(|(_, found)| found.is_none())
+            .map(|(digest, _)| *digest)
+            .collect();
+        for (bucket_epoch, bucket) in self.buckets.iter_with_epoch(false) {
+            if missed.is_empty() || bucket_epoch >= epoch {
+                break;
+            }
+            // Empty for a dropped bucket.
+            let executed = absent_if_dropped(bucket.executed_effects.multi_get(&missed))
+                .map_err(|e| IotaError::Storage(e.to_string()))?;
+            for (digest, executed) in missed.iter().zip(executed) {
+                assert!(
+                    executed.is_none(),
+                    "transaction {digest} is checked as one of epoch {epoch}, but was \
+                     executed in epoch {bucket_epoch}"
+                );
+            }
+        }
+
+        Ok(())
     }
 
     /// The attestation records of `digests` read from `epoch`'s bucket alone,
