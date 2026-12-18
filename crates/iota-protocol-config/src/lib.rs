@@ -347,6 +347,8 @@ pub const PROTOCOL_VERSION_IIP8: u64 = 20;
 // Version 44: When the judge's re-run of a failed Move authentication passes,
 //             the gas owner also pays for the re-run, and the checkpoint
 //             certifies its units, in devnet and testnet.
+//             Allow random beacon DKG to complete after its timeout on
+//             mainnet.
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
 
@@ -4518,6 +4520,10 @@ impl ProtocolConfig {
                         // for it too.
                         cfg.feature_flags.charge_gas_owner_for_judge_rerun = true;
                     }
+
+                    // Keep random beacon DKG running after its timeout round, so
+                    // randomness is enabled again mid-epoch if DKG completes late.
+                    cfg.feature_flags.allow_dkg_completion_after_timeout = true;
                 }
                 // Use this template when making changes:
                 //
