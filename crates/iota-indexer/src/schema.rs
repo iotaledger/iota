@@ -322,14 +322,6 @@ diesel::table! {
 }
 
 diesel::table! {
-    pruner_cp_watermark (checkpoint_sequence_number) {
-        checkpoint_sequence_number -> Int8,
-        min_tx_sequence_number -> Int8,
-        max_tx_sequence_number -> Int8,
-    }
-}
-
-diesel::table! {
     smart_account_keys (object_id) {
         object_id -> Bytea,
         object_version -> Int8,
@@ -490,7 +482,6 @@ macro_rules! for_all_tables {
             optimistic_transactions,
             packages,
             protocol_configs,
-            pruner_cp_watermark,
             smart_account_keys,
             transactions,
             tx_calls_fun,

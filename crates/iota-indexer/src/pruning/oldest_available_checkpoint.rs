@@ -59,7 +59,7 @@ impl OldestAvailableCheckpoint {
             reader,
             &[
                 CommitterTables::Transactions,
-                CommitterTables::PrunerCpWatermark,
+                CommitterTables::Checkpoints,
                 CommitterTables::TxGlobalOrder,
             ],
             true,

@@ -229,7 +229,7 @@ impl TransactionBlockFilter {
         if self.only_at_checkpoint().is_some() {
             return OldestAvailableCheckpoint::for_tables(
                 &db.inner,
-                &[Transactions, PrunerCpWatermark, TxGlobalOrder],
+                &[Transactions, Checkpoints, TxGlobalOrder],
                 true,
             );
         }
@@ -248,9 +248,9 @@ impl TransactionBlockFilter {
             );
         }
         // The general query reads the lookup tables of its subqueries,
-        // `transactions` for the contents, and `pruner_cp_watermark` to map
-        // its checkpoint range to transactions.
-        let mut tables = vec![Transactions, PrunerCpWatermark];
+        // `transactions` for the contents, and `checkpoints` to map its
+        // checkpoint range to transactions.
+        let mut tables = vec![Transactions, Checkpoints];
         tables.extend(subquery_tables(self));
         OldestAvailableCheckpoint::for_tables(&db.inner, &tables, false)
     }
