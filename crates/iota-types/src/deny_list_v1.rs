@@ -307,8 +307,10 @@ fn check_new_regulated_coin_owners(
 /// of `object_store` also reads as `None`, so as not denied, which suits only
 /// a decision local to the validator, such as pre-consensus admission. A read
 /// that every validator must agree on goes through
-/// [`coin_deny_list_v1_denial()`], which returns those errors, or
-/// [`check_coin_deny_list_v1_during_execution()`], which panics on them.
+/// [`coin_deny_list_v1_denial()`], which returns those errors, or through
+/// [`check_coin_deny_list_v1_during_execution()`] or
+/// [`check_coin_deny_list_v1_for_sender_during_execution()`], which panic on
+/// them.
 #[instrument(level = "trace", skip_all)]
 pub fn get_per_type_coin_deny_list_v1(
     coin_type: &String,
