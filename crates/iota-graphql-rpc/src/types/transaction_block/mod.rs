@@ -21,7 +21,7 @@ use iota_indexer::{
     ingestion::common::CommitterTables,
     models::transactions::{OptimisticTransaction, StoredTransaction},
     pruning::oldest_available_checkpoint::OldestAvailableCheckpoint,
-    read::TransactionRead,
+    read::{ResponseBudget, TransactionRead},
     schema::{checkpoints, transactions},
     types::IndexedBalanceChange,
 };
@@ -662,6 +662,7 @@ impl TransactionBlock {
                 tx_seq_range,
                 page.limit() + 2,
                 !page.is_from_front(),
+                &mut ResponseBudget::unlimited(),
             )
             .await
             .map_err(Error::from)?;
@@ -740,6 +741,7 @@ impl TransactionBlock {
                 cursor,
                 page.limit() + 2,
                 !page.is_from_front(),
+                &mut ResponseBudget::unlimited(),
             )
             .await
             .map_err(Error::from)?;
@@ -792,7 +794,7 @@ impl TransactionBlock {
 
         let mut results: Vec<StoredTransaction> = db
             .inner
-            .multi_get_transactions_with_fallback(&digests)
+            .multi_get_transactions_with_fallback(&digests, &mut ResponseBudget::unlimited())
             .await
             .map_err(Error::from)?
             .into_iter()
@@ -923,7 +925,7 @@ impl Loader<DigestKey> for Db {
 
         let by_digest: BTreeMap<Vec<u8>, TransactionRead> = self
             .inner
-            .multi_get_transactions_with_fallback(&digests)
+            .multi_get_transactions_with_fallback(&digests, &mut ResponseBudget::unlimited())
             .await
             .map_err(|e| Error::Internal(format!("Failed to fetch transactions: {e}")))?
             .into_iter()

@@ -18,6 +18,8 @@ use iota_sdk_types::{
 use move_core_types::annotated_value::{MoveDatatypeLayout, MoveTypeLayout};
 #[cfg(feature = "shared_test_runtime")]
 use serde::Deserialize;
+use serde::Serialize;
+use serde_with::{Bytes, serde_as};
 
 use crate::{
     errors::IndexerError,
@@ -57,34 +59,48 @@ impl From<&IndexedTransaction> for TxGlobalOrder {
     }
 }
 
-#[derive(Clone, Debug, Queryable, Insertable, QueryableByName, Selectable)]
+#[serde_as]
+#[derive(Clone, Debug, Queryable, Insertable, QueryableByName, Selectable, Serialize)]
 #[diesel(table_name = transactions)]
 #[cfg_attr(feature = "shared_test_runtime", derive(Deserialize))]
 pub struct StoredTransaction {
     /// The index of the transaction in the global ordering that starts
     /// from genesis.
     pub tx_sequence_number: i64,
+    #[serde_as(serialize_as = "Bytes")]
     pub transaction_digest: Vec<u8>,
+    #[serde_as(serialize_as = "Bytes")]
     pub raw_transaction: Vec<u8>,
+    #[serde_as(serialize_as = "Bytes")]
     pub raw_effects: Vec<u8>,
     pub checkpoint_sequence_number: i64,
     pub timestamp_ms: i64,
+    #[serde_as(serialize_as = "Vec<Option<Bytes>>")]
     pub object_changes: Vec<Option<Vec<u8>>>,
+    #[serde_as(serialize_as = "Vec<Option<Bytes>>")]
     pub balance_changes: Vec<Option<Vec<u8>>>,
+    #[serde_as(serialize_as = "Vec<Option<Bytes>>")]
     pub events: Vec<Option<Vec<u8>>>,
     pub transaction_kind: i16,
     pub success_command_count: i16,
 }
 
-#[derive(Clone, Debug, Queryable, Insertable, QueryableByName, Selectable)]
+#[serde_as]
+#[derive(Clone, Debug, Queryable, Insertable, QueryableByName, Selectable, Serialize)]
 #[diesel(table_name = optimistic_transactions)]
 pub struct OptimisticTransaction {
     pub optimistic_sequence_number: i64,
+    #[serde_as(serialize_as = "Bytes")]
     pub transaction_digest: Vec<u8>,
+    #[serde_as(serialize_as = "Bytes")]
     pub raw_transaction: Vec<u8>,
+    #[serde_as(serialize_as = "Bytes")]
     pub raw_effects: Vec<u8>,
+    #[serde_as(serialize_as = "Vec<Option<Bytes>>")]
     pub object_changes: Vec<Option<Vec<u8>>>,
+    #[serde_as(serialize_as = "Vec<Option<Bytes>>")]
     pub balance_changes: Vec<Option<Vec<u8>>>,
+    #[serde_as(serialize_as = "Vec<Option<Bytes>>")]
     pub events: Vec<Option<Vec<u8>>>,
     pub transaction_kind: i16,
     pub success_command_count: i16,

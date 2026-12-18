@@ -16,16 +16,18 @@ use async_trait::async_trait;
 use cached::{Cached, SizedCache};
 use diesel::{
     BoolExpressionMethods, BoxableExpression, ExpressionMethods, JoinOnDsl,
-    NullableExpressionMethods, OptionalExtension, PgConnection, QueryDsl, QueryableByName,
-    RunQueryDsl, SelectableHelper, TextExpressionMethods,
+    NullableExpressionMethods, OptionalExtension, PgConnection, QueryDsl, QueryResult,
+    QueryableByName, RunQueryDsl, SelectableHelper, TextExpressionMethods,
     dsl::not,
-    pg::Pg,
+    pg::{Pg, PgRowByRowLoadingMode},
+    query_dsl::LoadQuery,
     r2d2::ConnectionManager,
     sql_query,
     sql_types::{BigInt, Bool, Bytea, Nullable},
 };
 use fastcrypto::encoding::{Encoding, Hex};
 use futures::FutureExt;
+use iota_json_rpc::axum_router::MAX_RESPONSE_SIZE;
 use iota_json_rpc_types::{
     AddressMetrics, Balance, CheckpointId, Coin as IotaCoin, DisplayFieldsResponse, EpochInfo,
     EventFilter, IotaCoinMetadata, IotaEvent, IotaMoveValue, IotaObjectDataFilter,
@@ -102,6 +104,111 @@ use crate::{
 
 pub const TX_SEQUENCE_NUMBER_STR: &str = "tx_sequence_number";
 pub const EVENT_SEQUENCE_NUMBER_STR: &str = "event_sequence_number";
+
+/// Number of times a response is in memory while the `jsonrpsee` server serializes it. The
+/// transactions returned by the indexer stay in memory until the server has written all of them
+/// into the JSON string it sends to the client, and that string takes roughly the same memory.
+const RESPONSE_COPIES_IN_MEMORY: usize = 2;
+
+/// Maximum bytes a single transactions request may load and convert, so peak memory stays within
+/// the RPC limit.
+const MAX_RESPONSE_BUDGET: usize = MAX_RESPONSE_SIZE as usize / RESPONSE_COPIES_IN_MEMORY;
+
+/// Tracks the bytes a single request has used against its maximum.
+///
+/// The budget of a request is made of the rows loaded from storage, such as
+/// [`StoredTransaction`], and the values converted from them that the indexer returns, such as
+/// [`IotaTransactionBlockResponse`]. Both take memory, so both must be counted. The rows are
+/// counted by their BCS size and the returned values by the size of their JSON string.
+#[derive(Clone, Copy, Debug)]
+pub struct ResponseBudget {
+    /// Bytes counted so far.
+    used: usize,
+    /// The most bytes the request may use.
+    max: usize,
+}
+
+impl ResponseBudget {
+    fn new(max: usize) -> Self {
+        Self { used: 0, max }
+    }
+
+    /// Returns a budget that never runs out.
+    pub fn unlimited() -> Self {
+        Self::new(usize::MAX)
+    }
+
+    /// Adds `bytes` to the budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError::ResponseTooBig`] when the total exceeds the maximum.
+    fn add(&mut self, bytes: usize) -> IndexerResult<()> {
+        self.used = self
+            .used
+            .checked_add(bytes)
+            .filter(|used| *used <= self.max)
+            .ok_or(IndexerError::ResponseTooBig(self.max))?;
+        Ok(())
+    }
+
+    /// Adds the BCS size of `rows` to the budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError::ResponseTooBig`] when the total exceeds the maximum.
+    fn add_rows(&mut self, rows: &impl serde::Serialize) -> IndexerResult<()> {
+        self.add(bcs::serialized_size(rows)?)
+    }
+
+    /// Adds the size of `value` as JSON text to the budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError::ResponseTooBig`] when the total exceeds the maximum.
+    fn add_json(&mut self, value: &impl serde::Serialize) -> IndexerResult<()> {
+        serde_json::to_writer(&mut *self, value).map_err(|e| {
+            if e.is_io() {
+                IndexerError::ResponseTooBig(self.max)
+            } else {
+                IndexerError::Serde(e.to_string())
+            }
+        })
+    }
+}
+
+impl std::io::Write for ResponseBudget {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.add(buf.len())
+            .map_err(|_| std::io::Error::other("the response budget ran out"))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Loads the rows of `query` one at a time and adds the size of each to `budget`.
+fn load_within_budget<'conn, 'query: 'conn, Q, T>(
+    query: Q,
+    conn: &'conn mut PgConnection,
+    mut budget: ResponseBudget,
+) -> QueryResult<IndexerResult<(Vec<T>, ResponseBudget)>>
+where
+    Q: LoadQuery<'query, PgConnection, T, PgRowByRowLoadingMode> + 'conn,
+    T: serde::Serialize + 'conn,
+{
+    let mut rows = vec![];
+    for row in query.load_iter::<T, PgRowByRowLoadingMode>(conn)? {
+        let row = row?;
+        if let Err(e) = budget.add_rows(&row) {
+            return Ok(Err(e));
+        }
+        rows.push(row);
+    }
+    Ok(Ok((rows, budget)))
+}
 
 /// Result of checking input object dependencies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1028,11 +1135,12 @@ impl IndexerReader {
     pub(crate) async fn multi_get_transactions(
         &self,
         digests: &[TransactionDigest],
+        budget: &mut ResponseBudget,
     ) -> IndexerResult<Vec<TransactionRead>> {
         let digest_bytes: Vec<Vec<u8>> = digests.iter().map(|d| d.bytes().to_vec()).collect();
         let mut found: Vec<TransactionRead> = self
             .db()
-            .get_checkpointed_transactions(digest_bytes)
+            .get_checkpointed_transactions(digest_bytes, budget)
             .await?
             .into_iter()
             .map(TransactionRead::Checkpointed)
@@ -1041,7 +1149,11 @@ impl IndexerReader {
         let missing = Self::check_for_missing_tx_digests(digests, &found);
         if !missing.is_empty() {
             let missing_bytes: Vec<Vec<u8>> = missing.iter().map(|d| d.bytes().to_vec()).collect();
-            for opt in self.db().get_optimistic_transactions(missing_bytes).await? {
+            for opt in self
+                .db()
+                .get_optimistic_transactions(missing_bytes, budget)
+                .await?
+            {
                 found.push(TransactionRead::Optimistic(opt));
             }
         }
@@ -1055,8 +1167,9 @@ impl IndexerReader {
     pub async fn multi_get_transactions_with_fallback(
         &self,
         digests: &[TransactionDigest],
+        budget: &mut ResponseBudget,
     ) -> IndexerResult<Vec<TransactionRead>> {
-        let mut found = self.multi_get_transactions(digests).await?;
+        let mut found = self.multi_get_transactions(digests, budget).await?;
 
         if found.len() == digests.len() {
             return Ok(found);
@@ -1067,6 +1180,7 @@ impl IndexerReader {
 
         let missing = Self::check_for_missing_tx_digests(digests, &found);
         for stored in fallback.transactions(&missing).await?.into_iter().flatten() {
+            budget.add_rows(&stored)?;
             found.push(TransactionRead::Checkpointed(stored));
         }
         Ok(found)
@@ -1085,32 +1199,22 @@ impl IndexerReader {
             .collect()
     }
 
-    /// This method tries to transform [`StoredTransaction`] values
-    /// into transaction blocks, without any other modification.
+    /// Transforms [`StoredTransaction`] values into transaction blocks one at a
+    /// time and adds the size of the JSON text of each to `budget`.
     pub(crate) async fn stored_transaction_to_transaction_block(
         &self,
         stored_txes: Vec<StoredTransaction>,
         options: iota_json_rpc_types::IotaTransactionBlockResponseOptions,
+        budget: &mut ResponseBudget,
     ) -> IndexerResult<Vec<IotaTransactionBlockResponse>> {
-        let mut tx_block_responses_futures = vec![];
+        let mut tx_blocks = Vec::with_capacity(stored_txes.len());
         for stored_tx in stored_txes {
-            let options_clone = options.clone();
-            let package_resolver = self.package_resolver.clone();
-            tx_block_responses_futures.push(tokio::task::spawn(async move {
-                stored_tx
-                    .try_into_iota_transaction_block_response(options_clone, &package_resolver)
-                    .await
-            }));
+            let tx_block = stored_tx
+                .try_into_iota_transaction_block_response(options.clone(), &self.package_resolver)
+                .await?;
+            budget.add_json(&tx_block)?;
+            tx_blocks.push(tx_block);
         }
-
-        let tx_blocks = futures::future::join_all(tx_block_responses_futures)
-            .await
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()
-            .tap_err(|e| tracing::error!("failed to join all tx block futures: {e}"))?
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()
-            .tap_err(|e| tracing::error!("failed to collect tx block futures: {e}"))?;
         Ok(tx_blocks)
     }
 
@@ -1360,27 +1464,36 @@ impl IndexerReader {
         limit: usize,
         is_descending: bool,
         options: iota_json_rpc_types::IotaTransactionBlockResponseOptions,
+        budget: &mut ResponseBudget,
     ) -> IndexerResult<(Vec<IotaTransactionBlockResponse>, CheckpointSequenceNumber)> {
         let oldest_available_cp =
             OldestAvailableCheckpoint::transactions_by_checkpoint(self).into();
 
         let db_res = self
             .db()
-            .query_transactions_by_checkpoint_seq(checkpoint_seq, cursor, limit, is_descending)
+            .query_transactions_by_checkpoint_seq(
+                checkpoint_seq,
+                cursor,
+                limit,
+                is_descending,
+                budget,
+            )
             .await;
         let stored_txs =
             if let (Err(IndexerError::DataPruned { message: err, .. }), Some(kv_reader)) =
                 (db_res.as_ref(), self.fallback_reader())
             {
-                kv_reader
+                let rows = kv_reader
                     .checkpoint_transactions(cursor, checkpoint_seq, limit, is_descending)
                     .await
-                    .context(&format!("fallback triggered by {err}"))?
+                    .context(&format!("fallback triggered by {err}"))?;
+                budget.add_rows(&rows)?;
+                rows
             } else {
                 db_res?
             };
         let transactions = self
-            .stored_transaction_to_transaction_block(stored_txs, options)
+            .stored_transaction_to_transaction_block(stored_txs, options, budget)
             .await?;
 
         Ok((transactions, oldest_available_cp))
@@ -1396,6 +1509,7 @@ impl IndexerReader {
         tx_seq_range: (Bound<u64>, Bound<u64>),
         limit: usize,
         is_descending: bool,
+        budget: &mut ResponseBudget,
     ) -> IndexerResult<Vec<StoredTransaction>> {
         let db_res = self
             .db()
@@ -1404,12 +1518,13 @@ impl IndexerReader {
                 tx_seq_range,
                 limit,
                 is_descending,
+                budget,
             )
             .await;
         if let (Err(IndexerError::DataPruned { message: err, .. }), Some(kv_reader)) =
             (db_res.as_ref(), self.fallback_reader())
         {
-            return kv_reader
+            let rows = kv_reader
                 .checkpoint_transactions_in_seq_range(
                     checkpoint_seq,
                     tx_seq_range,
@@ -1417,7 +1532,9 @@ impl IndexerReader {
                     is_descending,
                 )
                 .await
-                .context(&format!("fallback triggered by {err}"));
+                .context(&format!("fallback triggered by {err}"))?;
+            budget.add_rows(&rows)?;
+            return Ok(rows);
         }
         db_res
     }
@@ -1430,6 +1547,7 @@ impl IndexerReader {
         cursor_tx_seq: Option<u64>,
         limit: usize,
         is_descending: bool,
+        budget: &mut ResponseBudget,
     ) -> IndexerResult<Vec<StoredTransaction>> {
         let watermark = OldestAvailableCheckpoint::transactions_by_address(self).db_tx();
 
@@ -1440,17 +1558,25 @@ impl IndexerReader {
             .zip(self.fallback_reader())
             .filter(|(c, _)| (*c as i64) < watermark)
         {
-            return Ok(kv_reader
+            let rows = kv_reader
                 .transactions_by_address(address, Some(cursor_tx_seq), limit, !is_descending)
                 .await?
                 .into_iter()
                 .flatten()
-                .collect());
+                .collect::<Vec<_>>();
+            budget.add_rows(&rows)?;
+            return Ok(rows);
         };
 
         let db_res = self
             .db()
-            .query_transactions_by_affected_addresses(address, cursor_tx_seq, limit, is_descending)
+            .query_transactions_by_affected_addresses(
+                address,
+                cursor_tx_seq,
+                limit,
+                is_descending,
+                budget,
+            )
             .await;
 
         let Some(kv_reader) = self.fallback_reader() else {
@@ -1478,7 +1604,9 @@ impl IndexerReader {
                 .transactions_by_address(address, kv_cursor, limit - rows.len(), !is_descending)
                 .await?
                 .into_iter()
-                .flatten();
+                .flatten()
+                .collect::<Vec<_>>();
+            budget.add_rows(&kv_rows)?;
             rows.extend(kv_rows);
         }
 
@@ -1494,6 +1622,7 @@ impl IndexerReader {
         limit: usize,
         is_descending: bool,
         options: iota_json_rpc_types::IotaTransactionBlockResponseOptions,
+        budget: &mut ResponseBudget,
     ) -> IndexerResult<(Vec<IotaTransactionBlockResponse>, CheckpointSequenceNumber)> {
         let oldest_available = OldestAvailableCheckpoint::transactions_by_address(self);
 
@@ -1538,11 +1667,12 @@ impl IndexerReader {
                 cursor_tx_seq,
                 limit,
                 is_descending,
+                budget,
             )
             .await?;
 
         let transactions = self
-            .stored_transaction_to_transaction_block(rows, options)
+            .stored_transaction_to_transaction_block(rows, options, budget)
             .await?;
 
         Ok((transactions, oldest_available.into()))
@@ -1556,6 +1686,8 @@ impl IndexerReader {
         limit: usize,
         is_descending: bool,
     ) -> IndexerResult<(Vec<IotaTransactionBlockResponse>, CheckpointSequenceNumber)> {
+        let mut budget = ResponseBudget::new(MAX_RESPONSE_BUDGET);
+
         if let Some(TransactionFilterKind::V1(TransactionFilter::Checkpoint(seq)))
         | Some(TransactionFilterKind::V2(TransactionFilterV2::Checkpoint(seq))) = filter
         {
@@ -1566,6 +1698,7 @@ impl IndexerReader {
                     limit,
                     is_descending,
                     options,
+                    &mut budget,
                 )
                 .await;
         };
@@ -1580,6 +1713,7 @@ impl IndexerReader {
                     limit,
                     is_descending,
                     options,
+                    &mut budget,
                 )
                 .await;
         };
@@ -1784,6 +1918,7 @@ impl IndexerReader {
                 tx_sequence_numbers,
                 options,
                 Some(is_descending),
+                &mut budget,
             )
             .await?;
 
@@ -1795,13 +1930,14 @@ impl IndexerReader {
         digests: &[TransactionDigest],
         options: iota_json_rpc_types::IotaTransactionBlockResponseOptions,
     ) -> Result<Vec<iota_json_rpc_types::IotaTransactionBlockResponse>, IndexerError> {
+        let mut budget = ResponseBudget::new(MAX_RESPONSE_BUDGET);
         let stored_txes: Vec<StoredTransaction> = self
-            .multi_get_transactions_with_fallback(digests)
+            .multi_get_transactions_with_fallback(digests, &mut budget)
             .await?
             .into_iter()
             .map(StoredTransaction::from)
             .collect();
-        self.stored_transaction_to_transaction_block(stored_txes, options)
+        self.stored_transaction_to_transaction_block(stored_txes, options, &mut budget)
             .await
     }
 
@@ -1815,10 +1951,19 @@ impl IndexerReader {
         digest: TransactionDigest,
         options: iota_json_rpc_types::IotaTransactionBlockResponseOptions,
     ) -> IndexerResult<Option<IotaTransactionBlockResponse>> {
-        let stored_tx = match self.db().get_single_transaction(digest).await? {
+        let mut budget = ResponseBudget::new(MAX_RESPONSE_BUDGET);
+        let stored_tx = match self
+            .db()
+            .get_single_transaction(digest, &mut budget)
+            .await?
+        {
             Some(tx) => Some(tx),
             None => match self.fallback_reader() {
-                Some(fallback) => fallback.transactions(&[digest]).await?.pop().flatten(),
+                Some(fallback) => {
+                    let stored_tx = fallback.transactions(&[digest]).await?.pop().flatten();
+                    budget.add_rows(&stored_tx)?;
+                    stored_tx
+                }
                 None => {
                     // Missing data means that it may have been pruned.
                     // Unless pruning is disabled, then we can return `None`
@@ -1839,7 +1984,7 @@ impl IndexerReader {
         };
 
         Ok(Some(
-            self.stored_transaction_to_transaction_block(vec![stored_tx], options)
+            self.stored_transaction_to_transaction_block(vec![stored_tx], options, &mut budget)
                 .await?
                 .pop()
                 .expect("there should be exactly one response"),
@@ -1852,10 +1997,15 @@ impl IndexerReader {
         options: iota_json_rpc_types::IotaTransactionBlockResponseOptions,
         // Some(true) for desc, Some(false) for asc, None for undefined order
         is_descending: Option<bool>,
+        budget: &mut ResponseBudget,
     ) -> Result<Vec<iota_json_rpc_types::IotaTransactionBlockResponse>, IndexerError> {
         let stored_txes: Vec<StoredTransaction> = self
             .db()
-            .get_transactions_by_sequence_numbers(tx_sequence_numbers.clone(), is_descending)
+            .get_transactions_by_sequence_numbers(
+                tx_sequence_numbers.clone(),
+                is_descending,
+                budget,
+            )
             .await?;
 
         let fetched_transactions = match self
@@ -1880,7 +2030,9 @@ impl IndexerReader {
                     .transactions(&missing_digests)
                     .await?
                     .into_iter()
-                    .flatten();
+                    .flatten()
+                    .collect::<Vec<_>>();
+                budget.add_rows(&historical)?;
 
                 let mut merged: Vec<StoredTransaction> =
                     stored_txes.into_iter().chain(historical).collect();
@@ -1896,7 +2048,7 @@ impl IndexerReader {
             None => stored_txes,
         };
 
-        self.stored_transaction_to_transaction_block(fetched_transactions, options)
+        self.stored_transaction_to_transaction_block(fetched_transactions, options, budget)
             .await
     }
 
@@ -2998,6 +3150,7 @@ impl<'a> DBReader<'a> {
         cursor: Option<TransactionDigest>,
         limit: usize,
         is_descending: bool,
+        budget: &mut ResponseBudget,
     ) -> IndexerResult<Vec<StoredTransaction>> {
         let tx_seq_range = match cursor {
             Some(cursor) => {
@@ -3020,6 +3173,7 @@ impl<'a> DBReader<'a> {
             tx_seq_range,
             limit,
             is_descending,
+            budget,
         )
         .await
     }
@@ -3032,6 +3186,7 @@ impl<'a> DBReader<'a> {
         tx_seq_range: (Bound<u64>, Bound<u64>),
         limit: usize,
         is_descending: bool,
+        budget: &mut ResponseBudget,
     ) -> IndexerResult<Vec<StoredTransaction>> {
         OldestAvailableCheckpoint::transactions_by_checkpoint(self.main_reader)
             .ensure_db_serves_checkpoint(checkpoint_seq)?;
@@ -3080,9 +3235,12 @@ impl<'a> DBReader<'a> {
             query = query.order(transactions::dsl::tx_sequence_number.asc());
         }
         let pool = self.main_reader.get_pool();
-        run_query_async!(&pool, move |conn| query
-            .limit(limit as i64)
-            .load::<StoredTransaction>(conn))
+        let budget_copy = *budget;
+        let (rows, budget_copy) = run_query_async!(&pool, move |conn| {
+            load_within_budget(query.limit(limit as i64), conn, budget_copy)
+        })??;
+        *budget = budget_copy;
+        Ok(rows)
     }
 
     async fn query_events_by_tx_digest(
@@ -3480,28 +3638,37 @@ impl<'a> DBReader<'a> {
     async fn get_optimistic_transactions_with_cp_info(
         &self,
         digests: Vec<Vec<u8>>,
+        budget: &mut ResponseBudget,
     ) -> IndexerResult<Vec<(OptimisticTransaction, Option<i64>)>> {
         let pool = self.main_reader.get_pool();
-        run_query_async!(&pool, |conn| {
-            optimistic_transactions::table
-                .inner_join(
-                    tx_global_order::table.on(optimistic_transactions::optimistic_sequence_number
-                        .eq(tx_global_order::optimistic_sequence_number)),
-                )
-                // we filter the `tx_global_order` table because it is indexed by digest,
-                // optimistic_transactions table is not
-                .filter(tx_global_order::tx_digest.eq_any(digests))
-                .select((
-                    OptimisticTransaction::as_select(),
-                    tx_global_order::tx_sequence_number,
-                ))
-                .load::<(OptimisticTransaction, Option<i64>)>(conn)
-        })
+        let budget_copy = *budget;
+        let (rows, budget_copy) = run_query_async!(&pool, |conn| {
+            load_within_budget(
+                optimistic_transactions::table
+                    .inner_join(
+                        tx_global_order::table
+                            .on(optimistic_transactions::optimistic_sequence_number
+                                .eq(tx_global_order::optimistic_sequence_number)),
+                    )
+                    // we filter the `tx_global_order` table because it is indexed by digest,
+                    // optimistic_transactions table is not
+                    .filter(tx_global_order::tx_digest.eq_any(digests))
+                    .select((
+                        OptimisticTransaction::as_select(),
+                        tx_global_order::tx_sequence_number,
+                    )),
+                conn,
+                budget_copy,
+            )
+        })??;
+        *budget = budget_copy;
+        Ok(rows)
     }
 
     async fn get_checkpointed_transactions(
         &self,
         digests: Vec<Vec<u8>>,
+        budget: &mut ResponseBudget,
     ) -> IndexerResult<Vec<StoredTransaction>> {
         // Get min available transaction to filter out pruned data
         let min_available_tx = self
@@ -3511,7 +3678,8 @@ impl<'a> DBReader<'a> {
             .unwrap_or(0);
 
         let pool = self.main_reader.get_pool();
-        run_query_async!(&pool, |conn| {
+        let budget_copy = *budget;
+        let (rows, budget_copy) = run_query_async!(&pool, |conn| {
             // using two-step query to allow partition pruning during execution.
             let tx_sequence_numbers = tx_global_order::table
                 .filter(tx_global_order::tx_digest.eq_any(&digests))
@@ -3520,47 +3688,63 @@ impl<'a> DBReader<'a> {
                 .load::<i64>(conn)?;
 
             if tx_sequence_numbers.is_empty() {
-                return Ok(vec![]);
+                return Ok(Ok((vec![], budget_copy)));
             }
 
-            transactions::table
-                .filter(transactions::tx_sequence_number.eq_any(tx_sequence_numbers))
-                // Filter out pruned transactions
-                .filter(transactions::tx_sequence_number.ge(min_available_tx))
-                .select(StoredTransaction::as_select())
-                .load::<StoredTransaction>(conn)
-        })
+            load_within_budget(
+                transactions::table
+                    .filter(transactions::tx_sequence_number.eq_any(tx_sequence_numbers))
+                    // Filter out pruned transactions
+                    .filter(transactions::tx_sequence_number.ge(min_available_tx))
+                    .select(StoredTransaction::as_select()),
+                conn,
+                budget_copy,
+            )
+        })??;
+        *budget = budget_copy;
+        Ok(rows)
     }
 
     async fn get_optimistic_transactions(
         &self,
         digests: Vec<Vec<u8>>,
+        budget: &mut ResponseBudget,
     ) -> Result<Vec<OptimisticTransaction>, IndexerError> {
         let pool = self.main_reader.get_pool();
-        run_query_async!(&pool, |conn| {
-            optimistic_transactions::table
-                .inner_join(
-                    tx_global_order::table.on(optimistic_transactions::optimistic_sequence_number
-                        .eq(tx_global_order::optimistic_sequence_number)),
-                )
-                // we filter the `tx_global_order` table because it is indexed by digest,
-                // optimistic_transactions table is not
-                .filter(tx_global_order::tx_digest.eq_any(digests))
-                .select(OptimisticTransaction::as_select())
-                .load::<OptimisticTransaction>(conn)
-        })
+        let budget_copy = *budget;
+        let (rows, budget_copy) = run_query_async!(&pool, |conn| {
+            load_within_budget(
+                optimistic_transactions::table
+                    .inner_join(
+                        tx_global_order::table
+                            .on(optimistic_transactions::optimistic_sequence_number
+                                .eq(tx_global_order::optimistic_sequence_number)),
+                    )
+                    // we filter the `tx_global_order` table because it is indexed by digest,
+                    // optimistic_transactions table is not
+                    .filter(tx_global_order::tx_digest.eq_any(digests))
+                    .select(OptimisticTransaction::as_select()),
+                conn,
+                budget_copy,
+            )
+        })??;
+        *budget = budget_copy;
+        Ok(rows)
     }
 
     async fn get_single_transaction(
         &self,
         digest: TransactionDigest,
+        budget: &mut ResponseBudget,
     ) -> IndexerResult<Option<StoredTransaction>> {
         let digests = vec![digest.bytes().to_vec()];
+        // The two reads run together, so each one gets its own copy of the budget.
+        let (mut optimistic_budget, mut checkpointed_budget) = (*budget, *budget);
         let optimistic_tx_future = self
-            .get_optimistic_transactions_with_cp_info(digests.clone())
+            .get_optimistic_transactions_with_cp_info(digests.clone(), &mut optimistic_budget)
             .map(|result| result.map(|mut txs| txs.pop()));
         let checkpointed_tx_future = self
-            .get_checkpointed_transactions(digests.clone())
+            .get_checkpointed_transactions(digests.clone(), &mut checkpointed_budget)
             .map(|result| result.map(|mut txs| txs.pop()));
 
         tokio::pin!(optimistic_tx_future, checkpointed_tx_future);
@@ -3585,6 +3769,7 @@ impl<'a> DBReader<'a> {
                 }
         };
 
+        budget.add_rows(&result)?;
         Ok(result)
     }
 
@@ -3674,6 +3859,7 @@ impl<'a> DBReader<'a> {
         &self,
         tx_sequence_numbers: I,
         is_descending: impl Into<Option<bool>>,
+        budget: &mut ResponseBudget,
     ) -> IndexerResult<Vec<StoredTransaction>>
     where
         I: IntoIterator<Item = i64> + Send,
@@ -3692,7 +3878,12 @@ impl<'a> DBReader<'a> {
             None => (),
         }
         let pool = self.main_reader.get_pool();
-        run_query_async!(&pool, |conn| query.load::<StoredTransaction>(conn))
+        let budget_copy = *budget;
+        let (rows, budget_copy) = run_query_async!(&pool, |conn| {
+            load_within_budget(query, conn, budget_copy)
+        })??;
+        *budget = budget_copy;
+        Ok(rows)
     }
 
     /// Returns a list of [`StoredTransaction`]s that have a given address as
@@ -3715,6 +3906,7 @@ impl<'a> DBReader<'a> {
         cursor_tx_seq: Option<u64>,
         limit: usize,
         is_descending: bool,
+        budget: &mut ResponseBudget,
     ) -> IndexerResult<Vec<StoredTransaction>> {
         let oldest_available = OldestAvailableCheckpoint::transactions_by_address(self.main_reader);
         let min_available_tx = oldest_available.db_tx();
@@ -3789,6 +3981,7 @@ impl<'a> DBReader<'a> {
                 .into_iter()
                 .map(|tsn| tsn.tx_sequence_number),
             is_descending,
+            budget,
         )
         .await
     }
@@ -3803,9 +3996,40 @@ pub(crate) enum TransactionFilterKind {
 mod tests {
     use std::num::NonZeroUsize;
 
-    use iota_json_rpc_types::{Checkpoint, IotaTransactionKind};
+    use iota_json_rpc_types::{
+        Checkpoint, IotaEvent, IotaTransactionBlockEvents, IotaTransactionBlockResponse,
+        IotaTransactionKind,
+    };
 
-    use super::{IndexerReader, escape_like, system_tx_kind_condition};
+    use super::{IndexerReader, ResponseBudget, escape_like, system_tx_kind_condition};
+    use crate::errors::IndexerError;
+
+    #[test]
+    fn budget_fails_one_byte_over_the_max() {
+        let tx_block = IotaTransactionBlockResponse {
+            raw_transaction: vec![1, 2, 3],
+            events: Some(IotaTransactionBlockEvents {
+                data: vec![IotaEvent::random_for_testing()],
+            }),
+            ..Default::default()
+        };
+        let json_size = serde_json::to_string(&tx_block).unwrap().len();
+
+        let mut budget = ResponseBudget::new(10 + json_size);
+        budget.add(10).unwrap();
+        budget.add_json(&tx_block).unwrap();
+        assert!(matches!(
+            budget.add(1),
+            Err(IndexerError::ResponseTooBig(max)) if max == 10 + json_size
+        ));
+
+        let mut budget = ResponseBudget::new(10 + json_size - 1);
+        budget.add(10).unwrap();
+        assert!(matches!(
+            budget.add_json(&tx_block),
+            Err(IndexerError::ResponseTooBig(_))
+        ));
+    }
 
     #[test]
     fn escape_like_escapes_wildcards() {
