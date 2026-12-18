@@ -436,7 +436,7 @@ where
 {
     let setting: Option<Setting<V>> = absent_if_missing(get_dynamic_field_from_store(
         object_store,
-        *config.id.object_id(),
+        *config.id(),
         &setting_name,
     ))?;
     Ok(setting.and_then(|setting| setting.read_value(cur_epoch).cloned()))

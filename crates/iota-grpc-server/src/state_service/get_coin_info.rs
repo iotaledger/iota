@@ -141,11 +141,11 @@ pub(crate) fn get_coin_info(
                     // `deny_cap_object`.
                     response.regulated_metadata = Some(
                         RegulatedCoinMetadata::default()
-                            .with_id(object_id_proto(&regulated.id.id.bytes))
+                            .with_id(object_id_proto(regulated.id()))
                             .with_coin_metadata_object(object_id_proto(
-                                &regulated.coin_metadata_object.bytes,
+                                regulated.coin_metadata_object(),
                             ))
-                            .with_deny_cap_object(object_id_proto(&regulated.deny_cap_object.bytes))
+                            .with_deny_cap_object(object_id_proto(regulated.deny_cap_object()))
                             .with_coin_regulated_state(CoinRegulatedState::Regulated),
                     );
                 }

@@ -824,7 +824,7 @@ async fn get_validator_summary_from_validator_wrapper(
         .deserialize::<Field<Address, Validator>>()?;
 
     let object_id = iota_types::dynamic_field::derive_dynamic_field_id(
-        *validator.value.inner.id.object_id(),
+        *validator.value.inner.id(),
         &TypeTag::U64,
         &bcs::to_bytes(&1u64)?,
     )?;

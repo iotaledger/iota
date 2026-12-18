@@ -12589,7 +12589,7 @@ async fn deny_entry_added_and_removed_above_the_horizon_gets_one_verdict_on_ever
         matches!(
             get_dynamic_field_object_from_store(
                 &changed.authority.get_object_store(),
-                *config.id.object_id(),
+                *config.id(),
                 &AddressKey(coin.other),
             ),
             Err(IotaError::DynamicFieldNotExists { .. })
