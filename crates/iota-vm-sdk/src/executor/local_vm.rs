@@ -38,7 +38,7 @@ use crate::{
             SignatureStatus,
         },
     },
-    store::{Store, StoreBackend},
+    store::{Store, StoreBackend, run_keeping_failed_lookup},
 };
 
 /// The local Move VM executor. Owns a [`Store`] and the execution engine for a
@@ -153,28 +153,22 @@ impl LocalVm {
         opts: ExecuteOptions,
     ) -> Result<ExecutionResult, VmSdkError> {
         let env = ExecutionEnv::new(self, &opts.debug)?;
-        let prepared = {
-            let backend = StoreBackend::keeping_failed_lookup(self.store.as_ref());
-            let prepared = prepare_transaction(
+        let prepared = run_keeping_failed_lookup(self.store.as_ref(), |backend| {
+            prepare_transaction(
                 &env,
-                &backend,
+                backend,
                 tx,
                 opts.mode,
                 &opts.deny_config,
                 &[],
                 &[],
                 opts.check_coin_deny_list,
-            );
-
-            backend.return_failed_lookup_or(prepared)?
-        };
+            )
+        })?;
         let mut trace_builder = env.trace_enabled().then(MoveTraceBuilder::new);
-        let (sim, transaction) = {
-            let backend = StoreBackend::keeping_failed_lookup(self.store.as_ref());
-            let run = execute_prepared(&env, &backend, prepared, opts.mode, &mut trace_builder);
-
-            backend.return_failed_lookup_or(run)?
-        };
+        let (sim, transaction) = run_keeping_failed_lookup(self.store.as_ref(), |backend| {
+            execute_prepared(&env, backend, prepared, opts.mode, &mut trace_builder)
+        })?;
         let artifacts = env.collect_artifacts(trace_builder.map(ExecutionTrace::from_builder))?;
         self.finish(
             sim,
@@ -242,50 +236,46 @@ impl LocalVm {
             !move_authenticators.is_empty(),
         )?;
 
-        let prepared = {
-            let backend = StoreBackend::keeping_failed_lookup(self.store.as_ref());
-            let prepared = prepare_transaction(
+        let prepared = run_keeping_failed_lookup(self.store.as_ref(), |backend| {
+            prepare_transaction(
                 &env,
-                &backend,
+                backend,
                 transaction,
                 opts.mode,
                 &opts.deny_config,
                 &tx_signatures,
                 &move_authenticators,
                 opts.check_coin_deny_list,
-            );
-
-            backend.return_failed_lookup_or(prepared)?
-        };
+            )
+        })?;
         let mut trace_builder = env.trace_enabled().then(MoveTraceBuilder::new);
-        let (sim, executed, signature_status) = {
-            let backend = StoreBackend::keeping_failed_lookup(self.store.as_ref());
-            let run = if move_authenticators.is_empty() {
-                // Standard schemes were verified cryptographically above; the
-                // run's outcome cannot retroactively invalidate them.
-                execute_prepared(&env, &backend, prepared, opts.mode, &mut trace_builder)
-                    .map(|(sim, executed)| (sim, executed, SignatureStatus::Verified))
-            } else {
-                execute_with_move_authenticators(
-                    &env,
-                    &backend,
-                    prepared,
-                    move_authenticators,
-                    auth_digests,
-                    opts.check_coin_deny_list,
-                    &mut trace_builder,
-                )
-                .map(|(sim, authenticator_outcome, executed)| {
-                    (
+        let (sim, executed, signature_status) =
+            run_keeping_failed_lookup(self.store.as_ref(), |backend| {
+                if move_authenticators.is_empty() {
+                    // Standard schemes were verified cryptographically above; the
+                    // run's outcome cannot retroactively invalidate them.
+                    let (sim, executed) =
+                        execute_prepared(&env, backend, prepared, opts.mode, &mut trace_builder)?;
+
+                    Ok((sim, executed, SignatureStatus::Verified))
+                } else {
+                    let (sim, authenticator_outcome, executed) = execute_with_move_authenticators(
+                        &env,
+                        backend,
+                        prepared,
+                        move_authenticators,
+                        auth_digests,
+                        opts.check_coin_deny_list,
+                        &mut trace_builder,
+                    )?;
+
+                    Ok((
                         sim,
                         executed,
                         SignatureStatus::from_authentication(authenticator_outcome),
-                    )
-                })
-            };
-
-            backend.return_failed_lookup_or(run)?
-        };
+                    ))
+                }
+            })?;
         let artifacts = env.collect_artifacts(trace_builder.map(ExecutionTrace::from_builder))?;
 
         self.finish(sim, executed, opts.mode, signature_status, artifacts)
@@ -344,45 +334,37 @@ impl LocalVm {
         let transaction = signed.into_signed_transaction().transaction;
 
         let env = ExecutionEnv::new(self, &DebugConfig::default())?;
-        let backend = StoreBackend::new(self.store.as_ref());
 
-        // Resolve all authenticators so the auth context carries both the
-        // sender's and the sponsor's function refs, matching the node, then run
-        // only the pre-consensus subset.
-        let prepared_auths =
-            prepare_authenticators(&backend, move_authenticators, &env.protocol_config)?;
-        let auth_context_data =
-            build_auth_context_data(&transaction, &prepared_auths, auth_digests)?;
-        let to_run: Vec<_> = prepared_auths
-            .into_iter()
-            .filter(|(a, _, _)| pre_consensus_addresses.contains(&a.address()))
-            .collect();
+        let authenticator_outcome = run_keeping_failed_lookup(self.store.as_ref(), |backend| {
+            // Resolve all authenticators so the auth context carries both the
+            // sender's and the sponsor's function refs, matching the node, then
+            // run only the pre-consensus subset.
+            let prepared_auths =
+                prepare_authenticators(backend, move_authenticators, &env.protocol_config)?;
+            let auth_context_data =
+                build_auth_context_data(&transaction, &prepared_auths, auth_digests)?;
+            let to_run: Vec<_> = prepared_auths
+                .into_iter()
+                .filter(|(a, _, _)| pre_consensus_addresses.contains(&a.address()))
+                .collect();
 
-        let gas_status = IotaGasStatus::new(
-            self.protocol_config.max_auth_gas(),
-            transaction.gas_price(),
-            self.reference_gas_price,
-            &self.protocol_config,
-        )
-        .map_err(|e| ValidationError::new("signing gas status", e))?;
+            let gas_status = IotaGasStatus::new(
+                self.protocol_config.max_auth_gas(),
+                transaction.gas_price(),
+                self.reference_gas_price,
+                &self.protocol_config,
+            )
+            .map_err(|e| ValidationError::new("signing gas status", e))?;
 
-        let authenticator_outcome = {
-            // The execution engine reports a failed lookup as a failed
-            // authenticator, so `authenticate_only()` gets a backend that keeps
-            // the error instead. `prepare_authenticators()` returns the error
-            // itself.
-            let engine_backend = StoreBackend::keeping_failed_lookup(self.store.as_ref());
-            let authenticator_outcome = authenticate_only(
+            authenticate_only(
                 &env,
-                &engine_backend,
+                backend,
                 &transaction,
                 &to_run,
                 gas_status,
                 auth_context_data,
-            );
-
-            engine_backend.return_failed_lookup_or(authenticator_outcome)?
-        };
+            )
+        })?;
 
         Ok(SignatureStatus::from_authentication(authenticator_outcome))
     }

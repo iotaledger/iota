@@ -151,8 +151,8 @@ impl Store for InMemoryStore {
 /// follows from its blanket impl.
 ///
 /// A backend from [`Self::new()`] returns the error of a lookup that fails in
-/// the store. A backend from [`Self::keeping_failed_lookup()`] reads the object
-/// as absent instead, and keeps the error.
+/// the store. The backend that [`run_keeping_failed_lookup()`] creates reads
+/// the object as absent instead, and keeps the error.
 pub(crate) struct StoreBackend<'a> {
     inner: &'a dyn Store,
     on_failed_lookup: OnFailedLookup,
@@ -162,8 +162,7 @@ pub(crate) struct StoreBackend<'a> {
 enum OnFailedLookup {
     /// The error is returned to the code that made the lookup.
     Return,
-    /// The object reads as absent, and the first error is kept. Once an error
-    /// is kept, every object reads as absent without a lookup in the store.
+    /// The object reads as absent, and the first error is kept.
     ReadAsAbsent(RefCell<Option<StoreError>>),
 }
 
@@ -177,35 +176,11 @@ impl<'a> StoreBackend<'a> {
         }
     }
 
-    /// Creates a backend that reads the object of a lookup that fails in
-    /// `inner` as absent, and keeps the first such error. The caller must pass
-    /// the result of the code that used the backend to
-    /// [`Self::return_failed_lookup_or()`], or the error is lost.
-    ///
-    /// Pass it to code from the node, such as the execution engine. That code
-    /// treats a failed lookup as a failure of the node's own database: for
-    /// example, [`check_coin_deny_list_v1_during_execution()`] panics on it, a
-    /// failed read of a dynamic field fails the transaction, and
-    /// [`check_coin_deny_list_v1()`] reads the coin as not denied. A store that
-    /// fetches objects from a node also fails a lookup when the fetch fails.
-    ///
-    /// [`check_coin_deny_list_v1_during_execution()`]: iota_types::deny_list_v1::check_coin_deny_list_v1_during_execution
-    /// [`check_coin_deny_list_v1()`]: iota_types::deny_list_v1::check_coin_deny_list_v1
-    pub(crate) fn keeping_failed_lookup(inner: &'a dyn Store) -> Self {
-        Self {
-            inner,
-            on_failed_lookup: OnFailedLookup::ReadAsAbsent(RefCell::new(None)),
-        }
-    }
-
     /// Returns the first error this backend kept, as [`VmSdkError::Store`],
     /// and `result` if it kept none. A kept error comes before `result`, since
     /// the code that returned `result` read the object as absent. A backend
     /// from [`Self::new()`] keeps no error.
-    pub(crate) fn return_failed_lookup_or<T>(
-        self,
-        result: Result<T, VmSdkError>,
-    ) -> Result<T, VmSdkError> {
+    fn return_failed_lookup_or<T>(self, result: Result<T, VmSdkError>) -> Result<T, VmSdkError> {
         match self.on_failed_lookup {
             OnFailedLookup::ReadAsAbsent(kept_error) => match kept_error.into_inner() {
                 Some(error) => Err(error.into()),
@@ -215,10 +190,9 @@ impl<'a> StoreBackend<'a> {
         }
     }
 
-    /// Looks up an object in the store with `lookup`. A backend from
-    /// [`Self::keeping_failed_lookup()`] reads a failed lookup as absent and
-    /// keeps its error; once it keeps one, it returns [`None`] without running
-    /// `lookup`.
+    /// Looks up an object in the store with `lookup`. The backend that
+    /// [`run_keeping_failed_lookup()`] creates reads a failed lookup as absent,
+    /// and keeps the error of the first one.
     fn look_up(
         &self,
         lookup: impl FnOnce(&dyn Store) -> Result<Option<Object>, StoreError>,
@@ -226,20 +200,42 @@ impl<'a> StoreBackend<'a> {
         match &self.on_failed_lookup {
             OnFailedLookup::Return => lookup(self.inner),
             OnFailedLookup::ReadAsAbsent(kept_error) => {
-                // The kept error decides the result, so later lookups do not
-                // ask the store.
-                if kept_error.borrow().is_some() {
-                    return Ok(None);
-                }
-
                 Ok(lookup(self.inner).unwrap_or_else(|error| {
-                    *kept_error.borrow_mut() = Some(error);
+                    kept_error.borrow_mut().get_or_insert(error);
 
                     None
                 }))
             }
         }
     }
+}
+
+/// Runs `run` with a backend that reads the object of a lookup that fails in
+/// `store` as absent, and keeps the first such error. Returns that error as
+/// [`VmSdkError::Store`], and the result of `run` if no lookup fails. The
+/// error comes before the result of `run`, since `run` read the object as
+/// absent.
+///
+/// Use it for code from the node, such as the execution engine. That code
+/// treats a failed lookup as a failure of the node's own database: for
+/// example, [`check_coin_deny_list_v1_during_execution()`] panics on it, a
+/// failed read of a dynamic field fails the transaction, and
+/// [`check_coin_deny_list_v1()`] reads the coin as not denied. A store that
+/// fetches objects from a node also fails a lookup when the fetch fails.
+///
+/// [`check_coin_deny_list_v1_during_execution()`]: iota_types::deny_list_v1::check_coin_deny_list_v1_during_execution
+/// [`check_coin_deny_list_v1()`]: iota_types::deny_list_v1::check_coin_deny_list_v1
+pub(crate) fn run_keeping_failed_lookup<T>(
+    store: &dyn Store,
+    run: impl FnOnce(&StoreBackend<'_>) -> Result<T, VmSdkError>,
+) -> Result<T, VmSdkError> {
+    let backend = StoreBackend {
+        inner: store,
+        on_failed_lookup: OnFailedLookup::ReadAsAbsent(RefCell::new(None)),
+    };
+    let result = run(&backend);
+
+    backend.return_failed_lookup_or(result)
 }
 
 impl ObjectStore for StoreBackend<'_> {
@@ -311,13 +307,13 @@ mod tests {
         storage::{ChildObjectResolver, ObjectStore},
     };
 
-    use super::{InMemoryStore, Store, StoreBackend};
+    use super::{InMemoryStore, Store, StoreBackend, run_keeping_failed_lookup};
     use crate::error::{StoreError, VmSdkError};
 
     /// The returned error is the first one, so it names the object of the
     /// first failed lookup.
     #[test]
-    fn lookups_after_failed_lookup_skip_store() {
+    fn lookups_after_failed_lookup_reach_store() {
         /// A store whose every lookup fails, as when its node cannot be
         /// reached, and that counts the lookups.
         #[derive(Default)]
@@ -354,23 +350,23 @@ mod tests {
         }
 
         let store = UnreachableNodeStore::default();
-        let backend = StoreBackend::keeping_failed_lookup(&store);
         let first = ObjectId::random();
 
-        assert_eq!(backend.try_get_object(&first).unwrap(), None);
-        assert_eq!(
-            backend
-                .read_child_object(&ObjectId::random(), &ObjectId::random(), Version::from(1))
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            store.lookups.get(),
-            1,
-            "only the first lookup reaches the store"
-        );
-        let Err(VmSdkError::Store(error)) = backend.return_failed_lookup_or(Ok(())) else {
-            panic!("the backend must return the error it kept");
+        let result = run_keeping_failed_lookup(&store, |backend| {
+            assert_eq!(backend.try_get_object(&first).unwrap(), None);
+            assert_eq!(
+                backend
+                    .read_child_object(&ObjectId::random(), &ObjectId::random(), Version::from(1))
+                    .unwrap(),
+                None
+            );
+
+            Ok(())
+        });
+
+        assert_eq!(store.lookups.get(), 2, "every lookup reaches the store");
+        let Err(VmSdkError::Store(error)) = result else {
+            panic!("the error of the first failed lookup must be returned");
         };
         assert_eq!(error.context, format!("fetch object {first}"));
     }
