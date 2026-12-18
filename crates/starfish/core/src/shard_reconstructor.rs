@@ -22,8 +22,9 @@ use tracing::{debug, error, warn};
 use crate::{
     Round, Transaction,
     block_header::{
-        BlockHeaderDigest, CommitmentVerifiedTransactions, GENESIS_ROUND, Shard, ShardWithProof,
-        ShardWithProofAPI, Slot, TransactionsCommitment, VerifiedBlock,
+        BlockHeaderAPI, BlockHeaderDigest, BlockTimestampMs, CommitmentVerifiedTransactions,
+        GENESIS_ROUND, Shard, ShardWithProof, ShardWithProofAPI, Slot, TransactionsCommitment,
+        VerifiedBlock,
     },
     block_verifier::BlockVerifier,
     context::Context,
@@ -33,6 +34,7 @@ use crate::{
     encoder::{ShardEncoder, create_encoder},
     error::{ConsensusError, ConsensusResult},
     misbehavior_store::MisbehaviorStore,
+    peer_responsiveness::SHARD_DELIVERY_WINDOW,
     task::spawn_blocking,
     transaction_ref::TransactionRef,
 };
@@ -109,11 +111,18 @@ pub struct ShardAccumulator {
     collected_shards: Vec<Option<Shard>>,
     /// Number of collected data shards
     number_shards: usize,
+    /// Arrival time of each collected shard, indexed like `collected_shards`.
+    arrival_times_ms: Vec<Option<BlockTimestampMs>>,
 }
 
 impl ShardAccumulator {
-    /// Create a new accumulator initialized with the first shard
-    fn new_with_shard(msg: ShardMessage, total_length: usize) -> Self {
+    /// Create a new accumulator initialized with the first shard, which
+    /// arrived at `arrival_ms`
+    fn new_with_shard(
+        msg: ShardMessage,
+        total_length: usize,
+        arrival_ms: BlockTimestampMs,
+    ) -> Self {
         let ShardMessage {
             transaction_ref,
             block_digest,
@@ -122,21 +131,25 @@ impl ShardAccumulator {
         } = msg;
         let mut collected_shards = vec![None; total_length];
         collected_shards[shard_index] = Some(shard);
+        let mut arrival_times_ms = vec![None; total_length];
+        arrival_times_ms[shard_index] = Some(arrival_ms);
         Self {
             transaction_ref,
             block_digest,
             collected_shards,
             number_shards: 1,
+            arrival_times_ms,
         }
     }
 
-    /// Update the accumulator with a new shard
-    fn update_with_shard(&mut self, msg: ShardMessage) {
+    /// Update the accumulator with a new shard, which arrived at `arrival_ms`
+    fn update_with_shard(&mut self, msg: ShardMessage, arrival_ms: BlockTimestampMs) {
         let ShardMessage {
             shard, shard_index, ..
         } = msg;
         if self.collected_shards[shard_index].is_none() {
             self.collected_shards[shard_index] = Some(shard);
+            self.arrival_times_ms[shard_index] = Some(arrival_ms);
             self.number_shards += 1;
         }
     }
@@ -214,12 +227,41 @@ impl ShardAccumulator {
         self.collected_shards[shard_index].is_some()
     }
 
-    /// Remove the shard collected at the given index, if any.
+    /// Remove the shard collected at the given index, if any, with its arrival
+    /// time: a removed shard does not help reconstruct the payload.
     fn remove_shard_at_index(&mut self, shard_index: usize) {
         if self.collected_shards[shard_index].take().is_some() {
+            self.arrival_times_ms[shard_index] = None;
             self.number_shards -= 1;
         }
     }
+
+    /// Arrival time of each collected shard, keyed by the peer that relayed
+    /// it.
+    fn arrivals(&self, committee: &Committee) -> BTreeMap<AuthorityIndex, BlockTimestampMs> {
+        self.arrival_times_ms
+            .iter()
+            .enumerate()
+            .filter_map(|(index, arrival_ms)| {
+                Some((committee.to_authority_index(index)?, (*arrival_ms)?))
+            })
+            .collect()
+    }
+}
+
+/// Arrival times of one payload's shards, recorded until
+/// [`SHARD_DELIVERY_WINDOW`] after the payload became complete.
+struct ShardDeliveries {
+    /// Arrival time of each relaying peer's shard.
+    arrivals: BTreeMap<AuthorityIndex, BlockTimestampMs>,
+    /// When the payload became complete.
+    completed_at: Instant,
+    /// Peers asked for these shards early enough to be penalized if they send
+    /// none, unless one of their block bundles was rejected for commit lag or
+    /// solid commit lag around then.
+    asked_peers: Vec<AuthorityIndex>,
+    /// Local clock time when the payload became complete.
+    completed_ms: BlockTimestampMs,
 }
 
 /// Attributes a reconstructed payload that failed the transaction validity
@@ -452,6 +494,9 @@ pub struct ShardReconstructor<C: CoreThreadDispatcher> {
     /// Maximum number of shards from one relaying authority retained across
     /// all accumulators.
     shard_budget_per_authority: usize,
+    /// Shard arrivals of complete payloads, reported to peer responsiveness
+    /// once [`SHARD_DELIVERY_WINDOW`] has passed and the header is known.
+    shard_deliveries: BTreeMap<TransactionRef, ShardDeliveries>,
 }
 
 impl<C: CoreThreadDispatcher> ShardReconstructor<C> {
@@ -492,6 +537,7 @@ impl<C: CoreThreadDispatcher> ShardReconstructor<C> {
             retained_shards_by_authority: vec![BTreeSet::new(); total_length],
             resolved_slots: BTreeSet::new(),
             shard_budget_per_authority,
+            shard_deliveries: BTreeMap::new(),
         };
 
         (reconstructor, transaction_message_sender)
@@ -591,9 +637,17 @@ impl<C: CoreThreadDispatcher> ShardReconstructor<C> {
                         };
                         self.processed_transactions.insert(tx_ref);
                         self.reconstruction_queue.remove(&tx_ref);
-                        if let Ok(verified_transactions) = result {
-                            self.reconstructed_transactions.insert(tx_ref, verified_transactions);
-                            self.resolve_slot(tx_ref);
+                        match result {
+                            Ok(verified_transactions) => {
+                                self.reconstructed_transactions.insert(tx_ref, verified_transactions);
+                                self.resolve_slot(tx_ref);
+                                self.context
+                                    .peer_responsiveness
+                                    .record_payload_round(tx_ref.author, tx_ref.round);
+                            }
+                            Err(_) => {
+                                self.shard_deliveries.remove(&tx_ref);
+                            }
                         }
                     }
 
@@ -611,6 +665,7 @@ impl<C: CoreThreadDispatcher> ShardReconstructor<C> {
 
                  () = &mut eviction_timeout => {
 
+                    self.report_shard_deliveries();
                     // Clean accumulators and processed transaction from memory
                     self.evict_memory();
 
@@ -670,6 +725,7 @@ impl<C: CoreThreadDispatcher> ShardReconstructor<C> {
         for retained in &mut self.retained_shards_by_authority {
             *retained = retained.split_off(&lower_bound);
         }
+        self.shard_deliveries = self.shard_deliveries.split_off(&lower_bound);
     }
 
     fn get_transactions_with_headers_in_dag_state(
@@ -750,6 +806,9 @@ impl<C: CoreThreadDispatcher> ShardReconstructor<C> {
             || self.reconstruction_queue.contains(&tx_ref)
             || tx_ref.round < self.transaction_gc_round
         {
+            if let TransactionMessage::Shard(shard_msg) = &msg {
+                self.record_late_shard_arrival(tx_ref, shard_msg.shard_index);
+            }
             return Ok(());
         }
 
@@ -758,14 +817,33 @@ impl<C: CoreThreadDispatcher> ShardReconstructor<C> {
         let shard_msg = match msg {
             TransactionMessage::FullTransaction(tx_ref) => {
                 self.processed_transactions.insert(tx_ref);
+                // Shard arrivals are timed even when the core already holds
+                // this block. No peer is penalized for sending none: the local
+                // node's acknowledgement of the full payload stops peers from
+                // sending shards.
+                if let Some(accumulator) = self.shard_accumulators.get(&tx_ref) {
+                    self.shard_deliveries.insert(
+                        tx_ref,
+                        ShardDeliveries {
+                            arrivals: accumulator.arrivals(&self.context.committee),
+                            completed_at: Instant::now(),
+                            asked_peers: Vec::new(),
+                            completed_ms: self.context.clock.timestamp_utc_ms(),
+                        },
+                    );
+                }
                 // The full payload arrived through the direct path, so no
                 // accumulator in the slot can ever be needed again — release
                 // them instead of waiting for round eviction.
                 self.resolve_slot(tx_ref);
+                self.context
+                    .peer_responsiveness
+                    .record_payload_round(tx_ref.author, tx_ref.round);
                 return Ok(());
             }
             TransactionMessage::Shard(shard_msg) => shard_msg,
         };
+        let arrival_ms = self.context.clock.timestamp_utc_ms();
 
         // The slot's genuine payload is already known, so this shard
         // can only re-grow an accumulator the resolution purged.
@@ -865,15 +943,19 @@ impl<C: CoreThreadDispatcher> ShardReconstructor<C> {
         }
         match self.shard_accumulators.entry(tx_ref) {
             Entry::Vacant(v) => {
-                v.insert(ShardAccumulator::new_with_shard(shard_msg, total_length));
+                v.insert(ShardAccumulator::new_with_shard(
+                    shard_msg,
+                    total_length,
+                    arrival_ms,
+                ));
             }
             Entry::Occupied(mut o) => {
-                o.get_mut().update_with_shard(shard_msg);
+                o.get_mut().update_with_shard(shard_msg, arrival_ms);
             }
         }
 
         // Check if we can reconstruct the block now and enqueue it if so
-        Self::enqueue_if_ready(
+        let enqueued_arrivals = Self::enqueue_if_ready(
             &mut self.shard_accumulators,
             &mut self.reconstruction_queue,
             &self.ready_to_reconstruct_sender,
@@ -883,12 +965,33 @@ impl<C: CoreThreadDispatcher> ShardReconstructor<C> {
             &mut self.retained_shards_by_authority,
         )
         .await?;
+        if let Some(arrivals) = enqueued_arrivals {
+            // A payload the DAG state already holds came another way, such as
+            // a fetch, and says nothing about how the peers deliver shards.
+            let payload_held = self.dag_state.read().contains_transactions(vec![tx_ref])[0];
+            if !payload_held {
+                let asked_peers = self
+                    .context
+                    .peer_responsiveness
+                    .shard_peers_expected_to_send(tx_ref.author, tx_ref.round);
+                self.shard_deliveries.insert(
+                    tx_ref,
+                    ShardDeliveries {
+                        arrivals,
+                        completed_at: Instant::now(),
+                        asked_peers,
+                        completed_ms: self.context.clock.timestamp_utc_ms(),
+                    },
+                );
+            }
+        }
 
         Ok(())
     }
 
     /// If the accumulator for the given key is ready to reconstruct, remove it
-    /// from the map and enqueue it for reconstruction
+    /// from the map and enqueue it for reconstruction. Returns the arrival time
+    /// of each enqueued shard, keyed by the peer that relayed it.
     async fn enqueue_if_ready(
         accumulators: &mut BTreeMap<TransactionRef, ShardAccumulator>,
         reconstruction_queue: &mut BTreeSet<TransactionRef>,
@@ -897,7 +1000,7 @@ impl<C: CoreThreadDispatcher> ShardReconstructor<C> {
         committee: &Committee,
         tx_ref: &TransactionRef,
         retained_shards_by_authority: &mut [BTreeSet<TransactionRef>],
-    ) -> ConsensusResult<()> {
+    ) -> ConsensusResult<Option<BTreeMap<AuthorityIndex, BlockTimestampMs>>> {
         if let Some(acc) = accumulators.get(tx_ref) {
             if acc.is_ready_to_reconstruct(info_length, committee) {
                 // take ownership out of map
@@ -907,14 +1010,16 @@ impl<C: CoreThreadDispatcher> ShardReconstructor<C> {
                 for shard_index in acc.collected_shard_indices() {
                     retained_shards_by_authority[shard_index].remove(tx_ref);
                 }
+                let arrivals = acc.arrivals(committee);
                 sender
                     .send(acc)
                     .await
                     .map_err(|_| ConsensusError::AccumulatorSenderClosed)?;
                 reconstruction_queue.insert(*tx_ref);
+                return Ok(Some(arrivals));
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// At the authority's shard budget, evicts its oldest (lowest-round)
@@ -977,6 +1082,69 @@ impl<C: CoreThreadDispatcher> ShardReconstructor<C> {
             }
         }
     }
+
+    /// Records the arrival of the shard relayed at `shard_index` for a payload
+    /// that became complete less than [`SHARD_DELIVERY_WINDOW`] ago.
+    fn record_late_shard_arrival(&mut self, tx_ref: TransactionRef, shard_index: usize) {
+        let Some(deliveries) = self.shard_deliveries.get_mut(&tx_ref) else {
+            return;
+        };
+        if deliveries.completed_at.elapsed() >= SHARD_DELIVERY_WINDOW {
+            return;
+        }
+        let Some(peer) = self.context.committee.to_authority_index(shard_index) else {
+            return;
+        };
+        let arrival_ms = self.context.clock.timestamp_utc_ms();
+        deliveries.arrivals.entry(peer).or_insert(arrival_ms);
+    }
+
+    /// Reports to peer responsiveness the shard deliveries of payloads complete
+    /// for at least [`SHARD_DELIVERY_WINDOW`] whose header the DAG state holds.
+    /// The others stay until their header arrives or they are evicted.
+    fn report_shard_deliveries(&mut self) {
+        let closed: Vec<TransactionRef> = self
+            .shard_deliveries
+            .iter()
+            .filter(|(_, deliveries)| deliveries.completed_at.elapsed() >= SHARD_DELIVERY_WINDOW)
+            .map(|(tx_ref, _)| *tx_ref)
+            .collect();
+        if closed.is_empty() {
+            return;
+        }
+        let timestamps: Vec<Option<BlockTimestampMs>> = {
+            let dag_state = self.dag_state.read();
+            closed
+                .iter()
+                .map(|tx_ref| {
+                    let block_ref = *dag_state.resolve_block_refs(tx_ref).first()?;
+                    let header = dag_state.get_verified_block_headers(&[block_ref]).pop()??;
+                    Some(header.timestamp_ms())
+                })
+                .collect()
+        };
+        for (tx_ref, timestamp_ms) in closed.into_iter().zip(timestamps) {
+            let Some(timestamp_ms) = timestamp_ms else {
+                continue;
+            };
+            let Some(deliveries) = self.shard_deliveries.remove(&tx_ref) else {
+                continue;
+            };
+            let missing_peers: Vec<AuthorityIndex> = deliveries
+                .asked_peers
+                .iter()
+                .filter(|peer| !deliveries.arrivals.contains_key(peer))
+                .copied()
+                .collect();
+            self.context.peer_responsiveness.record_shard_deliveries(
+                tx_ref.author,
+                timestamp_ms,
+                &deliveries.arrivals,
+                &missing_peers,
+                deliveries.completed_ms + SHARD_DELIVERY_WINDOW.as_millis() as BlockTimestampMs,
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -988,7 +1156,8 @@ mod tests {
     };
 
     use parking_lot::RwLock;
-    use rand::{rng, seq::SliceRandom};
+    use rand::{SeedableRng, rng, rngs::StdRng, seq::SliceRandom};
+    use rstest::rstest;
     use starfish_config::{AuthorityIndex, Parameters};
     use tokio::sync::{Mutex, mpsc::Sender};
 
@@ -1007,6 +1176,7 @@ mod tests {
         dag_state::{DagState, DataSource},
         encoder::{ShardEncoder, create_encoder},
         misbehavior_store::MisbehaviorCounts,
+        peer_responsiveness::{SHARD_DELIVERY_WINDOW, SHARD_REQUEST_MARGIN_ROUNDS},
         shard_reconstructor::{
             ShardMessage, ShardReconstructor, ShardReconstructorHandle, TransactionMessage,
         },
@@ -2571,6 +2741,279 @@ mod tests {
             info_length as u64,
         );
 
+        h.handle.stop().await.unwrap();
+    }
+
+    /// Starts a reconstructor for 7 validators where peers 2 to 5 are asked at
+    /// round 4 to push author 1's shards and peer 6 is not. Returns the
+    /// harness, the ref of author 1's payload at the first round they are
+    /// expected to send for, whose header the DAG state holds, and the
+    /// payload's shards.
+    fn shard_delivery_harness() -> (TestHarness, TransactionRef, Vec<Shard>) {
+        let (h, header, shards) = shard_delivery_harness_without_header(Parameters::default());
+        let tx_ref = header.transaction_ref();
+        h.dag_state
+            .write()
+            .accept_block_header(header, DataSource::BlockBundleStream);
+        (h, tx_ref, shards)
+    }
+
+    /// Like `shard_delivery_harness`, but with `parameters`, and returns the
+    /// header instead of accepting it.
+    fn shard_delivery_harness_without_header(
+        parameters: Parameters,
+    ) -> (TestHarness, VerifiedBlockHeader, Vec<Shard>) {
+        let (context, _) = Context::new_for_test(7);
+        let h = TestHarness::new_with_block_verifier(
+            Arc::new(context.with_parameters(parameters)),
+            Arc::new(NoopBlockVerifier),
+        );
+        let context = h.context.clone();
+        let author = AuthorityIndex::new_for_test(1);
+        for peer in 2..=6u8 {
+            context.peer_responsiveness.record_streaming_block_delivery(
+                AuthorityIndex::new_for_test(peer),
+                peer as u64 * 10,
+                0,
+            );
+        }
+        let asked_round = 4;
+        assert_eq!(
+            selected_shard_peers(&context, author, asked_round),
+            [2, 3, 4, 5]
+        );
+
+        let mut encoder = create_encoder(&context);
+        let (commitment, shards) = encode_payload_for_slot(&context, &mut encoder, 1);
+        let header = VerifiedBlockHeader::new_for_test(
+            TestBlockHeader::new(asked_round + SHARD_REQUEST_MARGIN_ROUNDS + 1, 1)
+                .set_commitment(commitment)
+                .set_timestamp_ms(context.clock.timestamp_utc_ms())
+                .build(),
+        );
+        (h, header, shards)
+    }
+
+    fn selected_shard_peers(context: &Context, author: AuthorityIndex, round: Round) -> Vec<u8> {
+        context
+            .peer_responsiveness
+            .select_shard_peers(
+                &context.committee,
+                context.own_index,
+                author,
+                round,
+                &mut StdRng::seed_from_u64(0),
+            )
+            .unwrap()
+            .peers
+            .into_iter()
+            .map(|peer| peer.value() as u8)
+            .collect()
+    }
+
+    fn relayed_shard(tx_ref: TransactionRef, shards: &[Shard], peer: usize) -> TransactionMessage {
+        TransactionMessage::Shard(ShardMessage {
+            transaction_ref: tx_ref,
+            block_digest: None,
+            shard: shards[peer].clone(),
+            shard_index: peer,
+        })
+    }
+
+    /// `peer`'s shard delivery latency for `author` and whether its last shard
+    /// was missed.
+    fn shard_delivery(context: &Context, peer: u8, author: AuthorityIndex) -> (Option<f64>, bool) {
+        context
+            .peer_responsiveness
+            .shard_delivery(AuthorityIndex::new_for_test(peer), author)
+    }
+
+    /// Whether `peer`'s last shard of `author`'s blocks was recorded as
+    /// delivered.
+    fn delivered(context: &Context, peer: u8, author: AuthorityIndex) -> bool {
+        matches!(shard_delivery(context, peer, author), (Some(_), false))
+    }
+
+    /// Peers 2 to 4 complete the payload when its header is stamped. Selected
+    /// peer 5 then sends its shard after `peer_5_delay`, or never, and is timed
+    /// only within the delivery window; otherwise it is penalized as
+    /// delivering at the window end. The header arrives after the window, so
+    /// the deliveries wait for it. Peer 6 was not asked and stays unmeasured.
+    #[rstest]
+    #[case::shard_within_the_window_is_timed(
+        Some(SHARD_DELIVERY_WINDOW / 2),
+        (Some(500.0), false)
+    )]
+    #[case::shard_just_before_the_window_end_is_timed(
+        Some(SHARD_DELIVERY_WINDOW - Duration::from_millis(1)),
+        (Some(999.0), false)
+    )]
+    #[case::shard_at_the_window_end_is_missed(Some(SHARD_DELIVERY_WINDOW), (Some(1_000.0), true))]
+    #[case::shard_never_sent_is_missed(None, (Some(1_000.0), true))]
+    #[tokio::test(start_paused = true)]
+    async fn test_reconstructed_payload_times_late_shards_and_penalizes_missed_ones(
+        #[case] peer_5_delay: Option<Duration>,
+        #[case] peer_5_delivery: (Option<f64>, bool),
+    ) {
+        let (h, header, shards) = shard_delivery_harness_without_header(Parameters::default());
+        let tx_ref = header.transaction_ref();
+        let author = tx_ref.author;
+        let batch = [2, 3, 4].map(|peer| relayed_shard(tx_ref, &shards, peer));
+        h.tx.send(batch.to_vec()).await.unwrap();
+        if let Some(delay) = peer_5_delay {
+            tokio::time::sleep(delay).await;
+            h.tx.send(vec![relayed_shard(tx_ref, &shards, 5)])
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(2 * SHARD_DELIVERY_WINDOW).await;
+        assert_eq!(shard_delivery(&h.context, 2, author), (None, false));
+
+        h.dag_state
+            .write()
+            .accept_block_header(header, DataSource::BlockBundleStream);
+        tokio::time::sleep(2 * SHARD_DELIVERY_WINDOW).await;
+
+        for peer in 2..=4 {
+            assert_eq!(
+                shard_delivery(&h.context, peer, author),
+                (Some(0.0), false),
+                "peer {peer}"
+            );
+        }
+        assert_eq!(shard_delivery(&h.context, 5, author), peer_5_delivery);
+        assert_eq!(shard_delivery(&h.context, 6, author), (None, false));
+        h.handle.stop().await.unwrap();
+    }
+
+    /// A selected peer whose shard was evicted for its budget before the
+    /// payload was reconstructed did not help reconstruct it, and is penalized
+    /// as missing.
+    #[tokio::test(start_paused = true)]
+    async fn test_shard_evicted_for_the_peer_budget_is_missed() {
+        let (h, header, shards) = shard_delivery_harness_without_header(Parameters {
+            shard_budget_per_authority: 1,
+            ..Default::default()
+        });
+        let tx_ref = header.transaction_ref();
+        h.dag_state
+            .write()
+            .accept_block_header(header, DataSource::BlockBundleStream);
+        let mut encoder = create_encoder(&h.context);
+        // Peer 5's shard of a later slot evicts its shard of this payload.
+        let batch = vec![
+            relayed_shard(tx_ref, &shards, 2),
+            relayed_shard(tx_ref, &shards, 5),
+            shard_for_slot(&h.context, &mut encoder, tx_ref.round + 1, 3, 2, 5),
+            relayed_shard(tx_ref, &shards, 3),
+            relayed_shard(tx_ref, &shards, 4),
+        ];
+        h.tx.send(batch).await.unwrap();
+
+        tokio::time::sleep(3 * SHARD_DELIVERY_WINDOW).await;
+
+        assert_eq!(
+            h.context
+                .metrics
+                .node_metrics
+                .shard_reconstructor_dropped_shards
+                .with_label_values(&["peer_budget_evicted"])
+                .get(),
+            1
+        );
+        assert_eq!(
+            shard_delivery(&h.context, 5, tx_ref.author),
+            (Some(1_000.0), true)
+        );
+        h.handle.stop().await.unwrap();
+    }
+
+    /// When the full payload arrives before enough shards, the shards that
+    /// came are timed and the selected peers that sent none are not
+    /// penalized.
+    #[tokio::test(start_paused = true)]
+    async fn test_full_payload_first_penalizes_no_peer() {
+        let (h, tx_ref, shards) = shard_delivery_harness();
+        let mut batch = vec![
+            relayed_shard(tx_ref, &shards, 2),
+            relayed_shard(tx_ref, &shards, 3),
+        ];
+        batch.push(TransactionMessage::FullTransaction(tx_ref));
+        h.tx.send(batch).await.unwrap();
+
+        tokio::time::sleep(3 * SHARD_DELIVERY_WINDOW).await;
+
+        let author = tx_ref.author;
+        for peer in [2, 3] {
+            assert!(delivered(&h.context, peer, author), "peer {peer}");
+        }
+        for peer in [4, 5] {
+            assert_eq!(shard_delivery(&h.context, peer, author), (None, false));
+        }
+        h.handle.stop().await.unwrap();
+    }
+
+    /// A payload the DAG state already holds when its shards complete it, as
+    /// after a fetch, records no shard delivery.
+    #[tokio::test(start_paused = true)]
+    async fn test_payload_held_before_reconstruction_records_no_delivery() {
+        let (h, tx_ref, shards) = shard_delivery_harness();
+        let transactions = vec![Transaction::new(vec![1; 16])];
+        let serialized = Transaction::serialize(&transactions).unwrap();
+        h.dag_state.write().add_transactions(
+            CommitmentVerifiedTransactions::new(transactions, tx_ref, None, serialized),
+            DataSource::TransactionSynchronizer,
+        );
+        let batch = [2, 3, 4].map(|peer| relayed_shard(tx_ref, &shards, peer));
+        h.tx.send(batch.to_vec()).await.unwrap();
+
+        tokio::time::sleep(3 * SHARD_DELIVERY_WINDOW).await;
+
+        for peer in 2..=5 {
+            assert_eq!(
+                shard_delivery(&h.context, peer, tx_ref.author),
+                (None, false),
+                "peer {peer}"
+            );
+        }
+        h.handle.stop().await.unwrap();
+    }
+
+    /// A payload reconstructed from shards, or received in full, raises the
+    /// round that peers newly asked for its author's shards are asked as of.
+    #[rstest]
+    #[case::reconstructed(false)]
+    #[case::received_in_full(true)]
+    #[tokio::test(start_paused = true)]
+    async fn test_received_payload_raises_the_round_peers_are_asked_as_of(#[case] in_full: bool) {
+        let (h, tx_ref, shards) = shard_delivery_harness();
+        let batch = if in_full {
+            vec![TransactionMessage::FullTransaction(tx_ref)]
+        } else {
+            [2, 3, 4]
+                .map(|peer| relayed_shard(tx_ref, &shards, peer))
+                .to_vec()
+        };
+        h.tx.send(batch).await.unwrap();
+        tokio::time::sleep(SHARD_DELIVERY_WINDOW).await;
+
+        let author = tx_ref.author;
+        let peer_responsiveness = &h.context.peer_responsiveness;
+        peer_responsiveness.clear_shard_peers(author);
+        selected_shard_peers(&h.context, author, 0);
+
+        let first_expected_round = tx_ref.round + SHARD_REQUEST_MARGIN_ROUNDS + 1;
+        assert!(
+            peer_responsiveness
+                .shard_peers_expected_to_send(author, first_expected_round - 1)
+                .is_empty()
+        );
+        assert_eq!(
+            peer_responsiveness
+                .shard_peers_expected_to_send(author, first_expected_round)
+                .len(),
+            4
+        );
         h.handle.stop().await.unwrap();
     }
 }

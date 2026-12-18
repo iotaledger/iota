@@ -768,9 +768,9 @@ impl CordialKnowledge {
         missing_author.selected_peers.insert(peer);
     }
 
-    /// Refresh which authors each peer is asked to push shards of: only the
-    /// fastest peers that together provide enough shards and stake for
-    /// reconstruction, or every peer when selection is disabled.
+    /// Refresh which authors each peer is asked to push shards of: the peers
+    /// `PeerResponsiveness::select_shard_peers` selects, or every peer when
+    /// selection is disabled.
     fn append_useful_shards_from_peer_msgs(
         &mut self,
         vec_connection_knowledge_msgs_batch: &mut [Vec<ConnectionKnowledgeMessage>],
@@ -783,31 +783,39 @@ impl CordialKnowledge {
 
         for author_index in 0..self.last_useful_shards_from_peer_round.len() {
             let author = AuthorityIndex::from(author_index as u8);
-            let Some(round) = self.last_useful_shards_from_peer_round[author_index] else {
+            let Some(useful_round) = self.last_useful_shards_from_peer_round[author_index] else {
                 continue;
             };
-            if round.saturating_add(MAX_ROUND_GAP_FOR_USEFUL_PARTS) < latest_own_block_round {
+            if useful_round.saturating_add(MAX_ROUND_GAP_FOR_USEFUL_PARTS) < latest_own_block_round
+            {
+                self.context.peer_responsiveness.clear_shard_peers(author);
                 continue;
             }
 
             if !selection_enabled {
                 for (peer_index, authors) in next_requested_shard_authors.iter_mut().enumerate() {
                     if peer_index != own_index.value() {
-                        authors.insert(author, round);
+                        authors.insert(author, useful_round);
                     }
                 }
                 continue;
             }
 
+            // The useful round can run far ahead of the author's headers.
+            let author_round = self.cordial_knowledge[author_index]
+                .last_key_value()
+                .map_or(latest_own_block_round, |(round, _)| *round);
             let Some(selection) = self.context.peer_responsiveness.select_shard_peers(
                 &self.context.committee,
                 own_index,
                 author,
+                author_round,
+                &mut self.rng,
             ) else {
                 continue;
             };
             for peer in &selection.peers {
-                next_requested_shard_authors[*peer].insert(author, round);
+                next_requested_shard_authors[*peer].insert(author, useful_round);
             }
             latest_selection = Some(selection);
         }
@@ -1586,6 +1594,7 @@ mod tests {
         },
         context::Context,
         dag_state::{DagState, DataSource},
+        peer_responsiveness::SHARD_REQUEST_MARGIN_ROUNDS,
         storage::mem_store::MemStore,
         test_dag_builder::DagBuilder,
         test_dag_parser::parse_dag,
@@ -1875,16 +1884,15 @@ mod tests {
 
         let batch = refresh_requests(&mut cordial_knowledge);
 
-        for msgs in &batch[1..=3] {
+        for msgs in &batch[1..=4] {
             assert_eq!(asked_shard_authors(msgs), Some(BTreeSet::from([author])));
         }
-        assert!(batch[4].is_empty());
         assert!(batch[5].is_empty());
         let metrics = &cordial_knowledge.context.metrics.node_metrics;
-        assert_eq!(metrics.cordial_knowledge_selected_shard_peers.get(), 3);
+        assert_eq!(metrics.cordial_knowledge_selected_shard_peers.get(), 4);
         assert_eq!(
             metrics.cordial_knowledge_shard_selection_latency_ms.get(),
-            30.0
+            40.0
         );
     }
 
@@ -1953,7 +1961,7 @@ mod tests {
         cordial_knowledge.latest_own_block_round = 10 + MAX_ROUND_GAP_FOR_USEFUL_PARTS + 1;
         let batch = refresh_requests(&mut cordial_knowledge);
 
-        for msgs in &batch[1..=3] {
+        for msgs in &batch[1..=4] {
             assert_eq!(asked_shard_authors(msgs), Some(BTreeSet::new()));
         }
         assert_eq!(
@@ -2933,5 +2941,56 @@ mod tests {
                 vec![(leader_round - 1, ordinary_b)]
             );
         }
+    }
+
+    /// Peers are asked for an author's shards as of the author's highest
+    /// accepted header round, or the local own-block round 10 while there is
+    /// none, so they are expected to send only for the author's blocks more
+    /// than `SHARD_REQUEST_MARGIN_ROUNDS` above it. The useful round, far ahead
+    /// here, plays no part.
+    #[rstest]
+    #[case::header_ahead_of_own_round(Some(15), 15)]
+    #[case::no_header(None, 10)]
+    #[tokio::test]
+    async fn test_shard_peers_are_asked_as_of_the_header_round_or_the_own_round(
+        #[case] header_round: Option<Round>,
+        #[case] asked_round: Round,
+    ) {
+        let (mut cordial_knowledge, _connection_knowledges) =
+            cordial_knowledge_for_test(7, |parameters| {
+                parameters.enable_shard_peer_selection = true
+            });
+        let author = AuthorityIndex::new_for_test(6);
+        cordial_knowledge.latest_own_block_round = 10;
+        for peer in 1..=5u8 {
+            cordial_knowledge
+                .context
+                .peer_responsiveness
+                .record_streaming_block_delivery(
+                    AuthorityIndex::new_for_test(peer),
+                    peer as u64 * 10,
+                    0,
+                );
+        }
+        cordial_knowledge.handle_useful_shards_from(BTreeMap::from([(author, 1_000)]));
+        if let Some(round) = header_round {
+            cordial_knowledge.cordial_knowledge[author.value()].insert(round, AHashMap::new());
+        }
+
+        refresh_requests(&mut cordial_knowledge);
+
+        let peer_responsiveness = &cordial_knowledge.context.peer_responsiveness;
+        let first_expected_round = asked_round + SHARD_REQUEST_MARGIN_ROUNDS + 1;
+        assert!(
+            peer_responsiveness
+                .shard_peers_expected_to_send(author, first_expected_round - 1)
+                .is_empty()
+        );
+        assert_eq!(
+            peer_responsiveness
+                .shard_peers_expected_to_send(author, first_expected_round)
+                .len(),
+            4
+        );
     }
 }

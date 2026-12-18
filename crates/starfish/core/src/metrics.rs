@@ -826,7 +826,7 @@ impl NodeMetrics {
             ).unwrap(),
             cordial_knowledge_shard_selection_latency_ms: register_gauge_with_registry!(
                 "cordial_knowledge_shard_selection_latency_ms",
-                "Block-stream latency (ms) of the slowest peer in the latest shard peer selection",
+                "Latency (ms) the last-ranked peer in the latest shard peer selection is ranked by: its shard delivery latency, negative when the author's clock runs ahead by more than the delay, or its block-stream latency while it has none",
                 registry;
                 MetricLevel::Warn,
             ).unwrap(),
