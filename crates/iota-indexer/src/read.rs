@@ -1498,6 +1498,7 @@ impl IndexerReader {
         tx_seq_range: (Bound<u64>, Bound<u64>),
         limit: usize,
         is_descending: bool,
+        budget: &mut ResponseBudget,
     ) -> IndexerResult<Vec<StoredTransaction>> {
         let db_res = self
             .db()
@@ -1506,13 +1507,13 @@ impl IndexerReader {
                 tx_seq_range,
                 limit,
                 is_descending,
-                &mut ResponseBudget::unlimited(),
+                budget,
             )
             .await;
         if let (Err(IndexerError::DataPruned { message: err, .. }), Some(kv_reader)) =
             (db_res.as_ref(), self.fallback_reader())
         {
-            return kv_reader
+            let rows = kv_reader
                 .checkpoint_transactions_in_seq_range(
                     checkpoint_seq,
                     tx_seq_range,
@@ -1520,7 +1521,9 @@ impl IndexerReader {
                     is_descending,
                 )
                 .await
-                .context(&format!("fallback triggered by {err}"));
+                .context(&format!("fallback triggered by {err}"))?;
+            budget.add_rows(&rows)?;
+            return Ok(rows);
         }
         db_res
     }

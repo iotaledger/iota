@@ -662,6 +662,7 @@ impl TransactionBlock {
                 tx_seq_range,
                 page.limit() + 2,
                 !page.is_from_front(),
+                &mut ResponseBudget::unlimited(),
             )
             .await
             .map_err(Error::from)?;
