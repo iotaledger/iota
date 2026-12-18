@@ -217,50 +217,38 @@ mod tests {
 
     use crate::{
         Transaction, block_header::Shard, context::Context, decoder::create_decoder,
-        encoder::create_encoder,
+        encoder::create_encoder, error::ConsensusError,
     };
 
     #[tokio::test]
     async fn decode_should_fail_cases() {
-        let (context, _) = Context::new_for_test(4); // info=2, parity=2
+        let (context, _) = Context::new_for_test(4);
         let context = Arc::new(context);
+        let info_length = context.committee.info_length();
+        let parity_length = context.committee.parity_length();
         let mut encoder = create_encoder(&context);
         let mut decoder = create_decoder(&context);
 
         let transactions = Transaction::random_transactions(3, 64);
         let serialized = Transaction::serialize(&transactions).expect("serialization should work");
-
         let shards = encoder
-            .encode_serialized_data(&serialized, context.committee.info_length(), 2)
+            .encode_serialized_data(&serialized, info_length, parity_length)
             .expect("encode should succeed");
 
-        // Case 1: too few shards (< info_length)
-        let shards_collection: Vec<Option<Shard>> = vec![Some(shards[0].clone()), None, None, None];
-        assert!(
-            decoder
-                .decode_shards(context.committee.info_length(), 2, shards_collection)
-                .is_err()
-        );
+        // Fewer than info_length shards. Which shards are missing does not
+        // matter: the count is checked first.
+        let too_few = vec![Some(shards[0].clone()), None, None, None];
+        assert!(matches!(
+            decoder.decode_shards(info_length, parity_length, too_few),
+            Err(ConsensusError::InsufficientShardsInDecoder(1, 2))
+        ));
 
-        // Case 2: corrupted shard length
-        let mut shards_collection: Vec<Option<Shard>> =
-            shards.clone().into_iter().map(Some).collect();
-        shards_collection[1] = Some(vec![1, 2, 3]); // wrong size
-        assert!(
-            decoder
-                .decode_shards(context.committee.info_length(), 2, shards_collection)
-                .is_err()
-        );
-
-        // Case 3: missing too many shards (drop 3 shards, parity=2)
-        let mut shards_collection: Vec<Option<Shard>> = shards.into_iter().map(Some).collect();
-        shards_collection[0] = None;
-        shards_collection[1] = None;
-        shards_collection[2] = None;
-        assert!(
-            decoder
-                .decode_shards(context.committee.info_length(), 2, shards_collection)
-                .is_err()
-        );
+        // A shard whose length differs from the others.
+        let mut wrong_size: Vec<Option<Shard>> = shards.into_iter().map(Some).collect();
+        wrong_size[1] = Some(vec![1, 2, 3]);
+        assert!(matches!(
+            decoder.decode_shards(info_length, parity_length, wrong_size),
+            Err(ConsensusError::AddShardFailed(_))
+        ));
     }
 }

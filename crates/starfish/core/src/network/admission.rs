@@ -554,13 +554,16 @@ mod tests {
             transaction: GroupSlots::new(4, 0, 0),
             commit_fetch: GroupSlots::new(4, 0, 0),
         };
-        for _ in 0..1000 {
+        // An unlimited admission holds no slot, so one request per group
+        // shows what every later one gets.
+        for group in [
+            RpcGroup::Subscribe,
+            RpcGroup::HeaderFetch,
+            RpcGroup::TransactionFetch,
+            RpcGroup::CommitFetch,
+        ] {
             assert!(matches!(
-                admission.try_admit(RpcGroup::HeaderFetch, peer(0)),
-                Admission::Unlimited
-            ));
-            assert!(matches!(
-                admission.try_admit(RpcGroup::CommitFetch, peer(0)),
+                admission.try_admit(group, peer(0)),
                 Admission::Unlimited
             ));
         }
@@ -581,29 +584,12 @@ mod tests {
             admission.try_admit(RpcGroup::HeaderFetch, peer(1)),
             Admission::Rejected(AdmissionLimit::Peer)
         ));
+        // Another peer has its own cap.
+        let other = expect_admitted(admission.try_admit(RpcGroup::HeaderFetch, peer(2)));
         // Dropping one request's slots frees exactly one slot.
         drop(p0);
         let p2 = expect_admitted(admission.try_admit(RpcGroup::HeaderFetch, peer(1)));
-        drop((p1, p2));
-    }
-
-    #[tokio::test]
-    async fn peers_are_isolated() {
-        let admission = AdmissionControl {
-            subscribe: None,
-            header: GroupSlots::new(4, 1, 0),
-            transaction: None,
-            commit_fetch: None,
-        };
-        let held = expect_admitted(admission.try_admit(RpcGroup::HeaderFetch, peer(0)));
-        // Peer 0 is saturated...
-        assert!(matches!(
-            admission.try_admit(RpcGroup::HeaderFetch, peer(0)),
-            Admission::Rejected(AdmissionLimit::Peer)
-        ));
-        // ...but peer 1 has its own cap.
-        let _other = expect_admitted(admission.try_admit(RpcGroup::HeaderFetch, peer(1)));
-        drop(held);
+        drop((p1, p2, other));
     }
 
     #[tokio::test]
@@ -834,33 +820,23 @@ mod tests {
 
     #[test]
     fn request_paths_map_to_their_group() {
-        let group =
-            |method: &str| RpcGroup::from_path(&format!("{CONSENSUS_SERVICE_PATH_PREFIX}{method}"));
-
-        assert!(matches!(
-            group("SubscribeBlockBundles"),
-            Some(RpcGroup::Subscribe)
-        ));
-        assert!(matches!(
-            group("FetchBlockHeaders"),
-            Some(RpcGroup::HeaderFetch)
-        ));
-        assert!(matches!(
-            group("FetchLatestBlockHeaders"),
-            Some(RpcGroup::HeaderFetch)
-        ));
-        assert!(matches!(
-            group("FetchTransactions"),
-            Some(RpcGroup::TransactionFetch)
-        ));
-        assert!(matches!(group("FetchCommits"), Some(RpcGroup::CommitFetch)));
-        assert!(matches!(
-            group("FetchCommitsAndTransactions"),
-            Some(RpcGroup::CommitFetch)
-        ));
-
-        assert!(group("GetLatestRounds").is_none());
-        assert!(group("Unknown").is_none());
+        for (method, group) in [
+            ("SubscribeBlockBundles", Some("subscribe")),
+            ("FetchBlockHeaders", Some("header_fetch")),
+            ("FetchLatestBlockHeaders", Some("header_fetch")),
+            ("FetchTransactions", Some("transaction_fetch")),
+            ("FetchCommits", Some("commit_fetch")),
+            ("FetchCommitsAndTransactions", Some("commit_fetch")),
+            ("GetLatestRounds", None),
+            ("Unknown", None),
+        ] {
+            let path = format!("{CONSENSUS_SERVICE_PATH_PREFIX}{method}");
+            assert_eq!(
+                RpcGroup::from_path(&path).map(RpcGroup::as_str),
+                group,
+                "{method}"
+            );
+        }
         assert!(RpcGroup::from_path("/other.Service/FetchCommits").is_none());
         assert!(RpcGroup::from_path("FetchCommits").is_none());
     }

@@ -96,7 +96,9 @@ use super::{
     shared_object_congestion_tracker::{
         ExecutionTime, SequencingResult, SharedObjectCongestionTracker,
     },
-    transaction_deferral::{DeferralKey, DeferralReason, transaction_deferral_within_limit},
+    transaction_deferral::{
+        CongestionReason, DeferralKey, DeferralReason, transaction_deferral_within_limit,
+    },
 };
 use crate::{
     authority::{
@@ -276,7 +278,8 @@ impl CongestionControlParameters {
                 .max_accumulated_txn_cost_per_object_in_mysticeti_commit_as_option(),
             max_congestion_limit_overshoot_per_commit: protocol_config
                 .max_congestion_limit_overshoot_per_commit_as_option(),
-            max_concurrent_execution_workers: protocol_config.concurrent_execution_workers(),
+            max_concurrent_execution_workers: protocol_config
+                .max_concurrent_execution_workers_as_option(),
             max_gas_price: protocol_config.max_gas_price(),
             use_congestion_limit_overshoot_in_gas_price_feedback_mechanism: protocol_config
                 .congestion_limit_overshoot_in_gas_price_feedback_mechanism(),
@@ -529,18 +532,29 @@ pub(crate) enum SchedulingResult {
 /// certificates. The renaming is safe and backward-compatible since this is a
 /// fully internal type.
 pub enum CancelConsensusTransactionReason {
-    /// Transaction was cancelled due to congestion: either on objects it
-    /// touches, or on the execution-worker pool.
-    Congested {
-        /// IDs of the congested objects the transaction touches. Empty when
-        /// the execution-worker pool, rather than any object, was congested
-        /// and the transaction has no shared inputs.
+    /// Transaction was cancelled due to congestion on shared objects it
+    /// touches.
+    SharedObjectCongestion {
+        /// IDs of the congested objects, never empty.
         congested_objects: Vec<ObjectId>,
 
         /// Optional suggested gas price from the gas price feedback
         /// mechanism.
         suggested_gas_price: Option<u64>,
     },
+
+    /// Transaction was cancelled due to congestion on the execution-worker
+    /// pool. No object is the cause.
+    ExecutionWorkerCongestion {
+        /// Suggested gas price from the gas price feedback mechanism, which
+        /// execution-worker congestion control requires.
+        suggested_gas_price: Option<u64>,
+    },
+
+    /// Transaction was cancelled because the transaction named by its
+    /// transaction dependency input was still pending. No object is the
+    /// cause, and no gas price would have changed it.
+    PendingTransactionDependency,
 
     /// Transaction was cancelled due to randomness unavailable.
     DkgFailed,
@@ -1082,11 +1096,13 @@ pub struct AuthorityEpochTables {
 
     /// The commit whose roots include the transaction, for every root of the
     /// epoch with a digest, system transactions included, when the epoch
-    /// enables transaction dependencies. Written when the
-    /// commit's output flushes and never deleted within the epoch, so
+    /// enables transaction dependencies or accepts claims under the execution
+    /// worker limit. Written when the commit's output flushes and never
+    /// deleted within the epoch, so
     /// post-consensus validation of a later commit places a transaction
-    /// dependency at its commit however far the flush or local execution has
-    /// got. Held in the quarantine overlay before the flush.
+    /// dependency, or the claim holding the lock on an address, at its commit
+    /// however far the flush or local execution has got. Held in the
+    /// quarantine overlay before the flush.
     pub(crate) root_commits: DBMap<TransactionDigest, CommitIndex>,
 
     /// Map stores pending transactions that this authority submitted to
@@ -3657,10 +3673,7 @@ impl AuthorityPerEpochStore {
                 self.count_dependency_deferral(&deferral_key, authority_metrics);
                 let result = SchedulingResult::Defer(
                     deferral_key,
-                    DeferralReason::Congestion {
-                        congested_objects: Vec::new(),
-                        for_dependency: true,
-                    },
+                    DeferralReason::Congestion(CongestionReason::PendingTransactionDependency),
                 );
                 tracing::Span::current()
                     .record("scheduling_result", tracing::field::debug(&result));
@@ -3684,13 +3697,15 @@ impl AuthorityPerEpochStore {
                 commit_round,
             ) {
                 SequencingResult::Defer(deferral_key, congested_objects) => {
-                    SchedulingResult::Defer(
-                        deferral_key,
-                        DeferralReason::Congestion {
-                            congested_objects,
-                            for_dependency: false,
-                        },
-                    )
+                    // The tracker names no object when the transaction fits
+                    // its shared objects and only the execution workers are
+                    // full.
+                    let reason = if congested_objects.is_empty() {
+                        CongestionReason::ExecutionWorkerCongestion
+                    } else {
+                        CongestionReason::SharedObjectCongestion { congested_objects }
+                    };
+                    SchedulingResult::Defer(deferral_key, DeferralReason::Congestion(reason))
                 }
                 SequencingResult::DeferForDependency(deferral_key, dependency) => {
                     debug!(
@@ -3701,10 +3716,7 @@ impl AuthorityPerEpochStore {
                     self.count_dependency_deferral(&deferral_key, authority_metrics);
                     SchedulingResult::Defer(
                         deferral_key,
-                        DeferralReason::Congestion {
-                            congested_objects: Vec::new(),
-                            for_dependency: true,
-                        },
+                        DeferralReason::Congestion(CongestionReason::PendingTransactionDependency),
                     )
                 }
                 SequencingResult::Schedule(start_time) => SchedulingResult::Schedule(start_time),
@@ -3886,7 +3898,8 @@ impl AuthorityPerEpochStore {
     }
 
     /// The final drop this validator recorded for `digest` at a commit, if
-    /// any. Validator-local: admission uses it to reject a dependent early.
+    /// any. Validator-local: admission uses it to refuse a copy of the
+    /// transaction and to reject a dependent early.
     pub(crate) fn recorded_dropped_transaction(
         &self,
         digest: &TransactionDigest,
@@ -5880,13 +5893,19 @@ impl AuthorityPerEpochStore {
 
             // The handler object state assigns the commit to exactly the
             // roots written to its pending checkpoints, and `root_commits`
-            // records the same roots when transaction dependencies are enabled.
+            // records the same roots when transaction dependencies are
+            // enabled, or when an address can be claimed again after a failed
+            // claim: both are decided from the commit and outcome of a root.
             if self.pcool_bookkeeping_enabled {
                 let mut commit_roots = non_randomness_roots.clone();
                 if should_write_random_checkpoint {
                     commit_roots.extend(randomness_roots.iter().copied());
                 }
-                if self.protocol_config.enable_transaction_dependencies() {
+                if self.protocol_config.enable_transaction_dependencies()
+                    || self
+                        .protocol_config
+                        .allow_claim_account_after_failed_claim()
+                {
                     output.set_root_transactions(
                         commit_roots
                             .iter()
@@ -6173,23 +6192,22 @@ impl AuthorityPerEpochStore {
         let mut shared_input_next_version = HashMap::new();
         for txn in transactions.iter() {
             let key = txn.key();
-            match key.as_digest().and_then(|d| cancelled_txns.get(d)) {
-                Some(CancelConsensusTransactionReason::Congested { .. })
-                | Some(CancelConsensusTransactionReason::DkgFailed) => {
-                    let version_assignments = SharedObjVerManager::assign_versions_for_transaction(
-                        self,
-                        txn,
-                        &mut shared_input_next_version,
-                        cancelled_txns,
-                        self.protocol_config
-                            .congestion_control_gas_price_feedback_mechanism(),
-                    );
-                    cancelled_transactions.push(CanceledTransaction {
-                        digest: *key.unwrap_digest(),
-                        version_assignments,
-                    });
-                }
-                None => {}
+            if key
+                .as_digest()
+                .is_some_and(|digest| cancelled_txns.contains_key(digest))
+            {
+                let version_assignments = SharedObjVerManager::assign_versions_for_transaction(
+                    self,
+                    txn,
+                    &mut shared_input_next_version,
+                    cancelled_txns,
+                    self.protocol_config
+                        .congestion_control_gas_price_feedback_mechanism(),
+                );
+                cancelled_transactions.push(CanceledTransaction {
+                    digest: *key.unwrap_digest(),
+                    version_assignments,
+                });
             }
         }
 
@@ -6675,8 +6693,8 @@ impl AuthorityPerEpochStore {
             .consensus_handler_deferred_transactions
             .inc_by(total_deferred_txns as u64);
         authority_metrics
-            .consensus_handler_cancelled_transactions
-            .inc_by(cancelled_txns.len() as u64);
+            .consensus_handler_commit_deferred_transactions
+            .set(total_deferred_txns as i64);
         authority_metrics
             .consensus_handler_max_object_costs
             .with_label_values(&["regular_commit"])
@@ -6700,6 +6718,7 @@ impl AuthorityPerEpochStore {
         // Record accumulated debts from this consensus commit following sequencing.
         // This output will be written to consensus quarantine so the debts can be
         // loaded in the future consensus commit rounds where the objects are involved.
+        let mut execution_worker_debt: ExecutionTime = 0;
         if let Some(max_execution_duration_per_commit) = shared_object_congestion_tracker
             .congestion_control_parameters()
             .max_execution_duration_per_commit()
@@ -6710,6 +6729,14 @@ impl AuthorityPerEpochStore {
             if let Some(debt) = shared_object_congestion_tracker
                 .accumulated_worker_debt(max_execution_duration_per_commit)
             {
+                execution_worker_debt = debt
+                    .iter()
+                    .map(|(start_time, end_time, worker_count)| {
+                        end_time
+                            .saturating_sub(*start_time)
+                            .saturating_mul(u64::from(*worker_count))
+                    })
+                    .fold(0, ExecutionTime::saturating_add);
                 output.set_congestion_control_worker_debt(debt);
             }
             if self.protocol_config.enable_transaction_dependencies() {
@@ -6734,6 +6761,9 @@ impl AuthorityPerEpochStore {
                 );
             }
         }
+        authority_metrics
+            .consensus_handler_execution_worker_debt
+            .set(execution_worker_debt as i64);
 
         // With `allow_dkg_completion_after_timeout` off, advance the DKG state
         // machine on every commit while it is still pending, even when no new
@@ -7376,20 +7406,30 @@ impl AuthorityPerEpochStore {
                             suggested_gas_price: None,
                         }
                     }
-                    DeferralReason::Congestion {
-                        congested_objects,
-                        for_dependency,
-                    } => {
+                    DeferralReason::Congestion(reason) => {
+                        let reason_label = reason.metric_label();
                         authority_metrics
                             .consensus_handler_congested_transactions
+                            .with_label_values(&[reason_label])
                             .inc();
 
+                        let for_dependency =
+                            matches!(reason, CongestionReason::PendingTransactionDependency);
                         let within_limit = transaction_deferral_within_limit(
                             &deferral_key,
                             self.protocol_config()
                                 .max_deferral_rounds_for_congestion_control(),
                         );
-                        let suggested_gas_price = if for_dependency && within_limit {
+                        // A cancellation reported as a wait for the transaction
+                        // dependency carries no suggested gas price.
+                        let cancelled_for_dependency = for_dependency
+                            && !within_limit
+                            && self
+                                .protocol_config
+                                .report_pending_transaction_dependency_error();
+                        let suggested_gas_price = if cancelled_for_dependency {
+                            None
+                        } else if for_dependency && within_limit {
                             // The transaction waits for its dependency, not for its own
                             // objects, so this deferral records no price of its own. It
                             // keeps the one an earlier deferral recorded, if any.
@@ -7435,38 +7475,77 @@ impl AuthorityPerEpochStore {
                             }
                         } else {
                             // Cancel the transaction that has been deferred for too long.
-                            //
-                            // A deferral caused by execution-worker congestion, or by a wait
-                            // for the transaction dependency, reports no congested objects.
-                            // Cancellation is signalled through assigned versions on the
-                            // transaction's shared inputs, so treat all of them as congested;
-                            // the suggested gas price is what matters to the client either
-                            // way. A transaction without shared inputs is handled in version
-                            // assignment via its gas object instead.
-                            let congested_objects = if congested_objects.is_empty() {
-                                verified_executable_tx
-                                    .shared_input_objects()
-                                    .iter()
-                                    .map(|obj| obj.object_id)
-                                    .collect()
-                            } else {
-                                congested_objects
-                            };
+                            authority_metrics
+                                .consensus_handler_cancelled_transactions
+                                .with_label_values(&[reason_label])
+                                .inc();
                             debug!(
                                 "Cancelling verified executable transaction {:?} with deferral \
-                                    key {deferral_key:?} due to congestion on objects \
-                                    {congested_objects:?}: actual gas price: {}, suggested gas \
-                                    price: {suggested_gas_price:?}",
+                                    key {deferral_key:?} due to {reason:?}: actual gas price: {}, \
+                                    suggested gas price: {suggested_gas_price:?}",
                                 verified_executable_tx.digest(),
                                 verified_executable_tx.transaction().gas_price(),
                             );
 
+                            let cancellation = match reason {
+                                CongestionReason::SharedObjectCongestion { congested_objects } => {
+                                    CancelConsensusTransactionReason::SharedObjectCongestion {
+                                        congested_objects,
+                                        suggested_gas_price,
+                                    }
+                                }
+                                CongestionReason::ExecutionWorkerCongestion => {
+                                    CancelConsensusTransactionReason::ExecutionWorkerCongestion {
+                                        suggested_gas_price,
+                                    }
+                                }
+                                CongestionReason::PendingTransactionDependency
+                                    if cancelled_for_dependency =>
+                                {
+                                    CancelConsensusTransactionReason::PendingTransactionDependency
+                                }
+                                // Without `report_pending_transaction_dependency_error`, a
+                                // wait for the transaction dependency is reported as
+                                // congestion: of all the shared inputs, or of the execution
+                                // workers for a transaction without shared inputs.
+                                CongestionReason::PendingTransactionDependency => {
+                                    let shared_inputs: Vec<_> = verified_executable_tx
+                                        .shared_input_objects()
+                                        .iter()
+                                        .map(|obj| obj.object_id)
+                                        .collect();
+                                    if shared_inputs.is_empty() {
+                                        CancelConsensusTransactionReason::ExecutionWorkerCongestion {
+                                            suggested_gas_price,
+                                        }
+                                    } else {
+                                        CancelConsensusTransactionReason::SharedObjectCongestion {
+                                            congested_objects: shared_inputs,
+                                            suggested_gas_price,
+                                        }
+                                    }
+                                }
+                            };
+                            // A suggested gas price is reported with congestion only.
+                            if let CancelConsensusTransactionReason::SharedObjectCongestion {
+                                suggested_gas_price: Some(suggested_gas_price),
+                                ..
+                            }
+                            | CancelConsensusTransactionReason::ExecutionWorkerCongestion {
+                                suggested_gas_price: Some(suggested_gas_price),
+                            } = &cancellation
+                            {
+                                authority_metrics
+                                    .consensus_handler_suggested_gas_price_increase
+                                    .with_label_values(&[reason_label])
+                                    .observe(suggested_gas_price.saturating_sub(
+                                        verified_executable_tx.transaction().gas_price(),
+                                    ) as f64);
+                            }
+
                             ConsensusTransactionResult::Cancelled((
                                 verified_executable_tx,
-                                CancelConsensusTransactionReason::Congested {
-                                    congested_objects,
-                                    suggested_gas_price,
-                                },
+                                cancellation,
                             ))
                         }
                     }
@@ -7481,6 +7560,10 @@ impl AuthorityPerEpochStore {
                             DKG failed",
                         verified_executable_tx.digest(),
                     );
+                    authority_metrics
+                        .consensus_handler_cancelled_transactions
+                        .with_label_values(&["randomness_unavailable"])
+                        .inc();
 
                     return Ok(ConsensusTransactionResult::Cancelled((
                         verified_executable_tx,
@@ -7904,6 +7987,25 @@ impl AuthorityPerEpochStore {
         self.consensus_quarantine
             .read()
             .load_stored_object_debts_for_testing(for_randomness, object_ids)
+    }
+
+    /// The execution-worker debt row in the epoch tables, with the round
+    /// that recorded it. Debt of commits still in the quarantine is not
+    /// there.
+    #[cfg(test)]
+    pub(crate) fn stored_worker_debt_for_testing(
+        &self,
+    ) -> IotaResult<
+        Option<(
+            CommitRound,
+            crate::authority::shared_object_congestion_tracker::WorkerDebtSlots,
+        )>,
+    > {
+        Ok(self
+            .tables()?
+            .congestion_control_worker_debt
+            .get(&SINGLETON_KEY)?
+            .map(CongestionWorkerDebt::into_v1))
     }
 
     #[cfg(test)]

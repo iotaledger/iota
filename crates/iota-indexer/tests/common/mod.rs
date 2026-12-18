@@ -5,6 +5,7 @@ pub mod backward_history;
 pub mod object_versions;
 
 use std::{
+    fmt,
     future::Future,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -33,12 +34,16 @@ use iota_indexer::{
     db::{ConnectionPoolConfig, DbUrl, new_connection_pool},
     errors::IndexerError,
     indexer::Indexer,
+    ingestion::OperationalLevel,
     metrics::IndexerMetrics,
     models::checkpoints::StoredCheckpoint,
     read_only_blocking,
     schema::{checkpoints, optimistic_transactions},
     store::{PgIndexerStore, diesel_macro::spawn_blocking_task, indexer_store::IndexerStore},
-    test_utils::{DBInitHook, IndexerTypeConfig, create_pg_store, db_url, start_test_indexer},
+    test_utils::{
+        DBInitHook, IndexerTypeConfig, create_pg_store, db_url, start_test_indexer,
+        start_test_indexer_on_level,
+    },
 };
 use iota_json_rpc_api::{
     CoinReadApiClient, ExtendedApiClient, QUERY_MAX_RESULT_LIMIT, ReadApiClient,
@@ -68,7 +73,6 @@ use tokio::{
     runtime::Runtime,
     sync::{Mutex, OnceCell},
     task::JoinHandle,
-    time::error::Elapsed,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -191,10 +195,40 @@ pub async fn start_test_cluster_with_read_write_indexer(
     (cluster, pg_store, rpc_client)
 }
 
+/// Error returned by [`retry_with_timeout`] when the timeout expires.
+///
+/// Its message also says that a slow build can cause the timeout, so a test
+/// that panics on it shows that too.
+pub struct RetryTimedOut {
+    timeout: Duration,
+}
+
+impl fmt::Display for RetryTimedOut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "gave up after {:?}; CI builds the tests unoptimized (cargo's test profile, see \
+             scripts/ci_tests/rust_tests.py), so raise the timeout if the awaited condition \
+             was still progressing",
+            self.timeout
+        )
+    }
+}
+
+// `expect` prints the error with `Debug`, so it shows the same message.
+impl fmt::Debug for RetryTimedOut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::error::Error for RetryTimedOut {}
+
 /// Calls `f` every 100 ms until it returns `Some`, returning an error if
 /// the given `timeout` is reached first.
 ///
-/// Returns `Ok(value)` upon success, or `Err(Elapsed)` if the timeout expires.
+/// Returns `Ok(value)` upon success, or `Err(RetryTimedOut)` if the timeout
+/// expires.
 ///
 /// # Example
 ///
@@ -205,7 +239,7 @@ pub async fn start_test_cluster_with_read_write_indexer(
 /// .await
 /// .expect("timeout waiting for the first row");
 /// ```
-pub async fn retry_with_timeout<T, F, Fut>(timeout: Duration, mut f: F) -> Result<T, Elapsed>
+pub async fn retry_with_timeout<T, F, Fut>(timeout: Duration, mut f: F) -> Result<T, RetryTimedOut>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Option<T>>,
@@ -219,6 +253,7 @@ where
         }
     })
     .await
+    .map_err(|_| RetryTimedOut { timeout })
 }
 
 /// Wait for the indexer to catch up to the given checkpoint sequence number
@@ -534,9 +569,9 @@ pub async fn assert_reports_data_pruned<F, Fut, T>(
         }
     })
     .await
-    .unwrap_or_else(|_| {
+    .unwrap_or_else(|error| {
         panic!(
-            "timeout waiting for {method} to report checkpoint {oldest_available_checkpoint}, the first of epoch {oldest_available_epoch}"
+            "timeout waiting for {method} to report checkpoint {oldest_available_checkpoint}, the first of epoch {oldest_available_epoch}: {error}"
         )
     });
 
@@ -598,10 +633,13 @@ pub async fn start_simulacrum_grpc_with_write_indexer(
     server_url: Option<SocketAddr>,
     database_name: Option<&str>,
     db_init_hook: Option<DBInitHook>,
+    operational_level: OperationalLevel,
+    reset_db: bool,
 ) -> (
     GrpcServerHandle,
     PgIndexerStore,
     JoinHandle<Result<(), IndexerError>>,
+    CancellationToken,
 ) {
     let address = server_url.unwrap_or_else(new_local_tcp_socket_for_testing);
 
@@ -615,16 +653,17 @@ pub async fn start_simulacrum_grpc_with_write_indexer(
         .unwrap();
 
     // Starts indexer
-    let (pg_store, pg_handle, _) = start_test_indexer(
+    let (pg_store, pg_handle, cancel) = start_test_indexer_on_level(
         db_url(database_name.unwrap_or(DEFAULT_DB)),
-        true,
+        reset_db,
         db_init_hook,
         format!("http://{address}"),
         IndexerTypeConfig::writer_mode(None),
         Some(data_ingestion_path),
+        operational_level,
     )
     .await;
-    (server_handle, pg_store, pg_handle)
+    (server_handle, pg_store, pg_handle, cancel)
 }
 
 pub async fn start_simulacrum_grpc_with_read_write_indexer(
@@ -638,12 +677,14 @@ pub async fn start_simulacrum_grpc_with_read_write_indexer(
     HttpClient,
 ) {
     let simulacrum_server_url = new_local_tcp_socket_for_testing();
-    let (server_handle, pg_store, pg_handle) = start_simulacrum_grpc_with_write_indexer(
+    let (server_handle, pg_store, pg_handle, _) = start_simulacrum_grpc_with_write_indexer(
         sim,
         data_ingestion_path.clone(),
         Some(simulacrum_server_url),
         database_name,
         None,
+        OperationalLevel::default(),
+        true,
     )
     .await;
 

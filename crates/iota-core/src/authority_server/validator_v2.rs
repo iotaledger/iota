@@ -1,7 +1,7 @@
 // Copyright (c) 2026 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
+use std::{net::IpAddr, sync::Arc};
 
 use futures::{StreamExt, future::Either, stream};
 use iota_common::debug_fatal;
@@ -37,7 +37,7 @@ use crate::{
     authority::{AuthorityState, authority_per_epoch_store::AuthorityPerEpochStore},
     authority_server::{
         StreamResponse, ValidatorService, ValidatorServiceMetrics, normalize,
-        soft_lock::PreConsensusSoftLocks,
+        soft_lock::PreConsensusSoftLocks, tx_status_query_limiter::ExceededTxStatusQueryLimit,
     },
     consensus_adapter::ConsensusAdapter,
     epoch::reconfiguration::ReconfigState,
@@ -169,6 +169,16 @@ fn is_denial(error: &IotaError) -> bool {
             error: UserInputError::TransactionDenied { .. }
                 | UserInputError::AddressDeniedForCoin { .. }
                 | UserInputError::CoinTypeGlobalPause { .. },
+        }
+    )
+}
+
+/// Whether `error` says that the transaction's dependency failed.
+fn is_dependency_failure(error: &IotaError) -> bool {
+    matches!(
+        error,
+        IotaError::UserInput {
+            error: UserInputError::TransactionDependencyFailed { .. },
         }
     )
 }
@@ -459,8 +469,8 @@ impl ValidatorService {
     /// consensus once attested, for a Move authentication that failed while
     /// the transaction's dependency has not executed here, and for a changed
     /// owned input or a refused soft lock after the attestation's dry run
-    /// (the locks are taken after the dry run only when the transaction's
-    /// Move authenticators did not run on their own first); `Weight::zero()`
+    /// (the locks are taken after the dry run only when a test makes the
+    /// attestation ignore a failed Move authentication); `Weight::zero()`
     /// for a rejection because the validator is overloaded and for a
     /// successful submission; and `normalize(&error)` for any other rejection
     /// (signature/epoch errors weigh, others don't).
@@ -501,6 +511,30 @@ impl ValidatorService {
             .flatten()
         {
             return (build_executed(effects), Weight::one());
+        }
+
+        // A copy of a transaction that this validator recorded as dropped can
+        // never be kept. If admitted, it would lock its owned objects, and the
+        // only effect of those locks would be that this validator refuses
+        // later transactions that use the same objects. So the copy is refused
+        // before it takes any lock.
+        //
+        // There are two exceptions. The deny rules and the coin deny list can
+        // change within the epoch, so a copy of a denied transaction may pass
+        // later. And a dependent dropped in the same commit as its dependency
+        // is recorded as one whose dependency failed even when the dependency
+        // was denied, so the dependency check below decides on its copy.
+        //
+        // This comes before the overload checks: while this validator refuses
+        // submissions for overload, a copy still gets its recorded error, which
+        // is final, instead of an overload error, which the client would retry.
+        if let Some(error) = epoch_store
+            .recorded_dropped_transaction(&tx_digest)
+            .filter(|error| !is_denial(error) && !is_dependency_failure(error))
+        {
+            let weight = normalize(&error);
+
+            return (TxStatusUpdate::Rejected { error }, weight);
         }
 
         // A validator whose execution is overloaded sheds a share of the dry
@@ -645,8 +679,10 @@ impl ValidatorService {
         // the validation-only function runs. While the dependency is not
         // found, only its checks before the Move authenticators run: the
         // transaction is rejected whatever the authenticators answer. The
-        // attestation takes the soft locks itself before its dry run, once
-        // the transaction's signers have authorized it.
+        // attestation checks the versions of the owned inputs before it runs
+        // any Move authenticator. It takes the soft locks itself once the
+        // transaction's signers have authorized it, before the body of its dry
+        // run.
         // A claim also soft-locks the address it claims, so this validator
         // does not forward two claims of one address at once.
         let claim_lock = crate::post_consensus_validation::claimed_address_lock(
@@ -701,7 +737,7 @@ impl ValidatorService {
                     }
                     None => local_deny_config,
                 };
-                let mut lock_before_dry_run = None;
+                let mut lock_before_body = None;
                 let result = state_for_attest.attest_transaction(
                     &verified_tx,
                     &epoch_store_for_attest,
@@ -715,7 +751,7 @@ impl ValidatorService {
                                 count_soft_lock_refusal(&metrics_for_attest, error)
                             })
                             .map_err(|error| claim_conflict_error(error, claim_lock, sender))?;
-                        lock_before_dry_run = Some(guard);
+                        lock_before_body = Some(guard);
 
                         Ok(())
                     },
@@ -723,10 +759,10 @@ impl ValidatorService {
                 // The permit comes back with the result, so the admission holds
                 // it until its soft locks are taken. A dry run that panics, or
                 // whose submission was dropped, frees it when it ends.
-                (result, verified_tx, permit, lock_before_dry_run)
+                (result, verified_tx, permit, lock_before_body)
             })
             .await;
-            let (result, verified_tx, permit, lock_before_dry_run) = match join_result {
+            let (result, verified_tx, permit, lock_before_body) = match join_result {
                 Ok(dry_run) => dry_run,
                 Err(join_err) => {
                     // A panic in the dry run reaches this point only where
@@ -745,12 +781,26 @@ impl ValidatorService {
             };
             match result {
                 Ok((data, objs)) => {
-                    soft_lock = lock_before_dry_run;
+                    soft_lock = lock_before_body;
 
                     (Some(data), objs, verified_tx, Some(permit))
                 }
                 Err(e) => {
+                    // The version check before the dry run also refuses a
+                    // transaction that executed while it waited for its dry
+                    // run, as one submitted through another validator can:
+                    // it used its own owned inputs. Such a submission gets
+                    // the effects, as at the start of this function.
+                    if let Some(effects) = state
+                        .get_transaction_cache_reader()
+                        .try_get_executed_effects(&tx_digest)
+                        .ok()
+                        .flatten()
+                    {
+                        return (build_executed(effects), Weight::one());
+                    }
                     let weight = weigh_validation_rejection(&e);
+
                     return (TxStatusUpdate::Rejected { error: e }, weight);
                 }
             }
@@ -795,6 +845,9 @@ impl ValidatorService {
         // attestation's dry run ran.
         let after_dry_run = attestation_data.is_some();
 
+        // With attestation, the versions of the owned inputs were checked
+        // before the Move authenticators and the dry run too, but a
+        // transaction that executed since may have used one.
         if let Err(e) = state
             .get_cache_writer()
             .validate_owned_object_versions(&owned_objects)
@@ -861,9 +914,9 @@ impl ValidatorService {
         }
 
         // Soft-lock owned objects to prevent conflicting transactions. With
-        // attestation, `attest_transaction()` took the locks before its dry
-        // run, except when the transaction's Move authenticators did not run
-        // on their own first.
+        // attestation, `attest_transaction()` took the locks before the body
+        // of its dry run, unless a test made it ignore a failed Move
+        // authentication.
         // Same-digest resubmission while in flight → rejected (duplicate).
         // Different-digest conflict on same objects → rejected.
         let soft_locked: Vec<_> = owned_objects.iter().copied().chain(claim_lock).collect();
@@ -920,10 +973,17 @@ impl ValidatorService {
     /// Waits for one or more previously submitted transactions to reach
     /// finality and streams one status per digest: Executed, Rejected,
     /// Expired when the epoch ended first, or TimedOut when the wait ended
-    /// first.
+    /// first. The queries count toward the limits on the queries served at
+    /// once, for `client` and in total, until each has its status or the
+    /// response stream is dropped.
+    ///
+    /// # Errors
+    ///
+    /// `RESOURCE_EXHAUSTED` when the request would exceed one of those limits.
     async fn get_tx_status_impl(
         &self,
         request: DomainGetTxStatusRequest,
+        client: Option<IpAddr>,
     ) -> Result<ReceiverStream<TxUpdateItem>, tonic::Status> {
         let state = self.state.clone();
         let epoch_store = state.load_epoch_store_one_call_per_task();
@@ -950,13 +1010,32 @@ impl ValidatorService {
             ))
         );
 
+        let permits = self
+            .tx_status_query_limiter
+            .try_acquire(client, request.queries.len())
+            .map_err(|limit| {
+                self.metrics
+                    .num_rejected_tx_status_requests
+                    .with_label_values(&[limit.as_label()])
+                    .inc();
+                tonic::Status::resource_exhausted(match limit {
+                    ExceededTxStatusQueryLimit::PerClient => {
+                        "too many transaction status queries in progress for this client"
+                    }
+                    ExceededTxStatusQueryLimit::Total => {
+                        "too many transaction status queries in progress"
+                    }
+                })
+            })?;
+
         let (tx_sender, rx) = tokio::sync::mpsc::channel(request.queries.len().max(1));
 
-        for query in request.queries {
+        for (query, permit) in request.queries.into_iter().zip(permits) {
             let state = state.clone();
             let epoch_store = epoch_store.clone();
             let tx_sender = tx_sender.clone();
             spawn_monitored_task!(async move {
+                let _permit = permit;
                 tokio::select! {
                     biased;
                     _ = tx_sender.closed() => {}
@@ -1277,10 +1356,14 @@ impl ValidatorV2 for ValidatorService {
         &self,
         request: tonic::Request<GetTxStatusRequest>,
     ) -> Result<tonic::Response<Self::GetTxStatusStream>, tonic::Status> {
+        let peer = request.remote_addr().map(|address| address.ip());
         let (req, ip) = self.pre_handle(request).await?;
+        // Traffic control may name no client, and the limit per client must
+        // still hold then.
+        let client = ip.or(peer);
         // A rejection a status query reports is the outcome of an earlier
         // submission, not an error in this request.
-        self.post_handle_stream(ip, self.get_tx_status_impl(req).await, |_| None)
+        self.post_handle_stream(ip, self.get_tx_status_impl(req, client).await, |_| None)
     }
 
     async fn notify_capabilities(

@@ -7,7 +7,11 @@
 //! certified in the checkpoint summary unless `Valid`. The judge also decides
 //! who pays: it finds who is at fault, as an [`AuthenticationFailureBlame`],
 //! and the gas owner pays only when the account is, because authentication
-//! passes at the attested state. A gas owner that authorized the transaction
+//! passes at the attested state. Under `charge_gas_owner_for_judge_rerun` it
+//! then also pays for the judge's re-run, and the record is
+//! [`attestation::AttestationVerdict::ValidAfterRerun`] with the re-run's units,
+//! certified so that a node executing from a checkpoint charges them as well.
+//! A gas owner that authorized the transaction
 //! is judged only under `refuted_attestation_charges_nobody`, and never for a
 //! cancellation or an invariant violation: otherwise it pays. When the judge
 //! cannot decide, the record is
@@ -30,8 +34,8 @@ use iota_sdk_types::{
 };
 use iota_types::{
     account_abstraction::authenticator_function::{
-        AuthenticatorFunctionRefForExecution,
-        authenticator_function_ref_v1_from_dynamic_field_object,
+        AuthenticatorFunctionRefForExecution, MoveAuthenticatorForExecution,
+        MoveAuthenticatorsForExecution, authenticator_function_ref_v1_from_dynamic_field_object,
         derive_authenticator_function_ref_v1_dynamic_field_id, extract_auth_fun_refs,
         validate_account_object,
     },
@@ -330,7 +334,11 @@ pub(crate) enum AuthenticationFailureBlame {
 
     /// The account is at fault. Authentication passes at the recorded versions,
     /// so the account authorized the transaction at the attested state.
-    Account,
+    /// `rerun_computation_units` is what the judge's re-run consumed, rounded
+    /// down to whole gas units but not to the rounding step, so that
+    /// execution's computation with the re-run on top is rounded to the step
+    /// once; only a re-run finds the account at fault.
+    Account { rerun_computation_units: u64 },
 
     /// Nobody is charged or penalized. The failure is an invariant violation,
     /// an internal error, or a cancellation, which the judge does not re-run;
@@ -456,7 +464,8 @@ impl AttestationVerdictContext<'_> {
     /// the units it consumed, or with zero when the claimed units cannot fund a
     /// re-run, an authenticator cannot be resolved at the recorded state, or
     /// the account is immutable where execution rejects one;
-    /// [`AuthenticationFailureBlame::Account`] when the re-run passes;
+    /// [`AuthenticationFailureBlame::Account`] when the re-run passes, with the
+    /// units it consumed;
     /// [`AuthenticationFailureBlame::Undecided`] when the authenticators' inputs
     /// cannot be combined, or the re-run ends in a cancellation or an invariant
     /// violation: here, all three can only be internal errors.
@@ -466,7 +475,8 @@ impl AttestationVerdictContext<'_> {
     ) -> AuthenticationFailureBlame {
         // The re-run is metered on its own, capped by the attestor's claimed
         // computation units: exceeding them refutes the attestation by its own
-        // claim, and the cost never reaches the transaction's gas or effects.
+        // claim. Its cost reaches the transaction's gas only through the blame
+        // returned.
         let gas_price = self.gas_data.price;
         let attested_budget = self
             .attestation
@@ -567,16 +577,18 @@ impl AttestationVerdictContext<'_> {
                 };
             };
 
-            resolved.push((
-                authenticator.clone(),
-                function_ref.authenticator_function_ref,
-                CheckedInputObjects::new_with_checked_transaction_inputs(reloaded_input_objects),
-            ));
+            resolved.push(MoveAuthenticatorForExecution {
+                authenticator: authenticator.clone(),
+                function_ref,
+                input_objects: CheckedInputObjects::new_with_checked_transaction_inputs(
+                    reloaded_input_objects,
+                ),
+            });
         }
 
         let per_authenticator_input_objects: Vec<_> = resolved
             .iter()
-            .map(|(_, _, input_objects)| input_objects)
+            .map(|authenticator| &authenticator.input_objects)
             .collect();
         // Combining the authenticators' inputs fails only when two of them
         // declare the same object with conflicting kinds. The reload keeps the
@@ -596,8 +608,8 @@ impl AttestationVerdictContext<'_> {
             extract_auth_fun_refs(self.transaction_signer, self.gas_data.owner, |address| {
                 resolved
                     .iter()
-                    .find(|(authenticator, _, _)| authenticator.address() == address)
-                    .map(|(_, function_ref, _)| function_ref.clone())
+                    .find(|resolved| resolved.authenticator.address() == address)
+                    .map(|resolved| resolved.function_ref.authenticator_function_ref.clone())
             });
         let auth_context_data = AuthContextData {
             transaction_data_bytes: bcs::to_bytes(self.transaction.transaction())
@@ -610,26 +622,32 @@ impl AttestationVerdictContext<'_> {
         let (transaction_kind, _, _) = self.transaction.transaction().execution_parts();
 
         // The gas data execution has, gas coins included, so the re-run differs
-        // from execution only in the object versions. It charges nobody all the
-        // same: `authenticate_transaction` charges no gas coin, and the re-run
-        // is metered on `gas_status` alone, with its writes dropped.
-        let (gas_status, result) = self.executor.authenticate_transaction(
-            self.store,
-            self.protocol_config,
-            self.metrics.clone(),
-            self.chain_identifier,
-            &self.epoch_id,
-            self.epoch_timestamp_ms,
-            self.gas_data.clone(),
-            gas_status,
-            resolved,
-            aggregated_input_objects,
-            transaction_kind,
-            self.transaction_signer,
-            self.transaction_digest,
-            auth_context_data,
-            &mut None,
-        );
+        // from execution only in the object versions. It charges no gas coin
+        // itself: the transaction ends without its body, so the re-run is
+        // metered on `gas_status` alone, with its writes dropped. The
+        // authenticators run without the transaction's inputs, which only the
+        // body reads.
+        let (gas_status, result) = self
+            .executor
+            .authenticate_transaction(
+                self.store,
+                self.protocol_config,
+                self.metrics.clone(),
+                false, // expensive_checks
+                self.chain_identifier,
+                &self.epoch_id,
+                self.epoch_timestamp_ms,
+                self.gas_data.clone(),
+                gas_status,
+                MoveAuthenticatorsForExecution::Resolved(resolved),
+                aggregated_input_objects,
+                transaction_kind,
+                self.transaction_signer,
+                self.transaction_digest,
+                auth_context_data,
+                &mut None,
+            )
+            .into_authentication_result();
 
         // Tests register the `judge-rerun-internal-error` fail point with a
         // transaction digest to make the re-run of that transaction end in an
@@ -646,7 +664,9 @@ impl AttestationVerdictContext<'_> {
         });
 
         match result.into_inner() {
-            Ok(()) => AuthenticationFailureBlame::Account,
+            Ok(()) => AuthenticationFailureBlame::Account {
+                rerun_computation_units: gas_status.gas_used(),
+            },
             Err(error) => {
                 // The re-run carries no cancelled input, so a cancellation
                 // here is an internal error, like an invariant violation.
@@ -718,7 +738,7 @@ pub(crate) struct ExecutionOutcome {
     pub blame: Option<AuthenticationFailureBlame>,
     /// The computation units execution's own run consumed, as
     /// [`consumed_units()`] counts them, whether or not the effects charge them;
-    /// zero without Move authentication.
+    /// zero for a transaction without Move authenticators.
     pub consumed_units: u64,
     /// The body ran, so its computation cost is measurable against the claim.
     pub body_ran: bool,
@@ -799,6 +819,7 @@ mod tests {
             ExecutionErrorKind::TransactionDependencyFailed {
                 dependency: TransactionDigest::random(),
             },
+            ExecutionErrorKind::ExecutionCanceledDueToPendingTransactionDependency,
         ] {
             let error = ExecutionError::from_kind(kind);
             assert!(!body_ran(false, Some(&error)), "{error:?}");
@@ -839,6 +860,7 @@ mod tests {
                 suggested_gas_price: 1,
             },
             ExecutionErrorKind::ExecutionCanceledDueToRandomnessUnavailable,
+            ExecutionErrorKind::ExecutionCanceledDueToPendingTransactionDependency,
         ] {
             let error = wrapped(kind);
             assert!(
@@ -880,6 +902,13 @@ mod tests {
         let mut gas_status = metered(10 * step);
         gas_status.charge_storage_read(1).unwrap();
         assert_eq!(consumed_units(gas_status), step);
+
+        // So does a run that used no gas, as when the account cannot be
+        // resolved and no authenticator runs.
+        assert_eq!(consumed_units(metered(10 * step)), step);
+
+        // The smallest budget a transaction can have still buys one step.
+        assert_eq!(consumed_units(metered(config.base_tx_cost_fixed())), step);
 
         // Exhausting the budget pins the computation at the budget, which is
         // not a step multiple.

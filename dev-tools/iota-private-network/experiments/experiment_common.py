@@ -598,6 +598,13 @@ def generate_compose_file(
     include_fullnode: bool = False,
     fullnode_image: str | None = None,
     include_faucet: bool = False,
+    # Everything the current analyses read from validator logs is at info or
+    # error (score vectors, epoch-start config, canary markers); metrics come
+    # from Prometheus. The debug profile
+    # ("info,iota_core=debug,iota_network=debug,iota_node=debug,jsonrpsee=error")
+    # writes ~2 GB per validator per 3 h run — pass it here only for a run that
+    # needs per-commit debug lines.
+    rust_log: str = "info,jsonrpsee=error",
     faucet_image: str = "iota-tools",
     header: str = "Auto-generated; do not edit manually.",
 ) -> None:
@@ -626,10 +633,7 @@ def generate_compose_file(
         lines.append(f"    hostname: validator-{i}")
         lines.append("    environment:")
         lines.append("      - RUST_BACKTRACE=1")
-        lines.append(
-            "      - RUST_LOG=info,iota_core=debug,iota_network=debug,"
-            "iota_node=debug,jsonrpsee=error"
-        )
+        lines.append(f"      - RUST_LOG={rust_log}")
         lines.append("      - RPC_WORKER_THREAD=12")
         lines.append("      - NEW_CHECKPOINT_WARNING_TIMEOUT_MS=30000")
         lines.append("      - NEW_CHECKPOINT_PANIC_TIMEOUT_MS=60000")
@@ -674,10 +678,7 @@ def generate_compose_file(
         lines.append("    hostname: fullnode-1")
         lines.append("    environment:")
         lines.append("      - RUST_BACKTRACE=1")
-        lines.append(
-            "      - RUST_LOG=info,iota_core=debug,iota_network=debug,"
-            "iota_node=debug,jsonrpsee=error"
-        )
+        lines.append(f"      - RUST_LOG={rust_log}")
         lines.append("      - METRICS_FILTER=trace")
         lines.append(f"      - IOTA_PROTOCOL_CONFIG_CHAIN_OVERRIDE={chain_override}")
         lines.append("    command:")
@@ -854,24 +855,34 @@ def apply_latency(
     *, percent_block: int = 0, percent_loss: int = 0, percent_restart: int = 0,
     restart_duration: int = 120, restart_timeout: int = 60,
     restart_mode: str = "preserve-consensus",
+    latency_file: Path | None = None,
 ) -> subprocess.Popen[str]:
     """Launch network-benchmark.sh under sudo to inject the role-based matrix
-    (plus optional block/loss/restart fuzz). Returns the running process."""
+    (plus optional block/loss/restart fuzz). *latency_file* passes a full
+    per-edge matrix override (`-L`); the injector applies and re-applies it,
+    so file-level overrides survive its once-per-second reapply loop where
+    post-hoc tc changes would not. Returns the running process."""
+    # The script falls back to the built-in matrix when the file is missing.
+    if latency_file is not None and not latency_file.is_file():
+        raise FileNotFoundError(f"latency file not found: {latency_file}")
     out = log_file.open("a")
+    cmd = [
+        "sudo", "./network-benchmark.sh",
+        "-n", str(num_validators),
+        "-s", str(seed),
+        "-b", str(percent_block),
+        "-l", str(percent_loss),
+        "-r", str(percent_restart),
+        "-d", str(restart_duration),
+        "-w", str(restart_timeout),
+        "-M", restart_mode,
+        "-g", str(geodistributed).lower(),
+        "-o", str(log_file.resolve()),
+    ]
+    if latency_file is not None:
+        cmd += ["-L", str(latency_file.resolve())]
     proc = subprocess.Popen(
-        [
-            "sudo", "./network-benchmark.sh",
-            "-n", str(num_validators),
-            "-s", str(seed),
-            "-b", str(percent_block),
-            "-l", str(percent_loss),
-            "-r", str(percent_restart),
-            "-d", str(restart_duration),
-            "-w", str(restart_timeout),
-            "-M", restart_mode,
-            "-g", str(geodistributed).lower(),
-            "-o", str(log_file.resolve()),
-        ],
+        cmd,
         cwd=script_dir, stdout=out, stderr=subprocess.STDOUT,
     )
     out.close()
@@ -1376,17 +1387,39 @@ def network_stats(num_validators: int) -> None:
             log(f"  {v}: stats unavailable")
 
 
+# Last periodic-save instant per (prefix, validator), for incremental saves.
+# Process-local: a fresh orchestrator invocation starts with a full dump.
+_LAST_LOG_SAVE: dict[str, str] = {}
+
+
 def save_validator_logs(
     log_dir: Path, num: int, prefix: str = "exp", *, latest: bool = True
 ) -> None:
+    """Snapshot validator logs. Final saves (``latest=False``, the timestamped
+    archives) always dump the full log. Periodic ``-latest`` saves append only
+    the lines since the previous save for the same *prefix* — a full re-dump
+    of every validator each minute saturates the disk on long runs."""
     for i in range(1, num + 1):
         suffix = "-latest" if latest else ""
         dest = log_dir / f"{prefix}-validator-{i}{suffix}.log"
-        with dest.open("w") as fh:
-            subprocess.run(
-                ["docker", "logs", f"validator-{i}"],
-                stdout=fh, stderr=subprocess.STDOUT, check=False,
+        cmd = ["docker", "logs", f"validator-{i}"]
+        mode = "w"
+        key = f"{prefix}-{i}"
+        # Capture before reading: lines that race the read are re-fetched
+        # next time (an overlapping line is better than a lost one).
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        if latest:
+            since = _LAST_LOG_SAVE.get(key)
+            if since is not None:
+                cmd = ["docker", "logs", "--since", since, f"validator-{i}"]
+                mode = "a"
+        with dest.open(mode) as fh:
+            result = subprocess.run(
+                cmd, stdout=fh, stderr=subprocess.STDOUT, check=False
             )
+        # A failed read keeps the old instant, so the next save re-reads the gap.
+        if latest and result.returncode == 0:
+            _LAST_LOG_SAVE[key] = now
 
 
 def compose_down(compose_file: str, env_file: str | None, network_dir: Path) -> None:
@@ -1443,6 +1476,19 @@ if __name__ == "__main__":
                         (log_dir / "experiment-20260605-120000-validator-2.log")
                         .exists()
                     )
+
+        def test_failed_log_read_keeps_previous_since(self) -> None:
+            with mock.patch.object(subprocess, "run") as run_mock:
+                with tempfile.TemporaryDirectory() as tmp:
+                    log_dir = Path(tmp)
+                    run_mock.return_value = subprocess.CompletedProcess([], 0)
+                    save_validator_logs(log_dir, 1, prefix="gap")
+                    first_since = _LAST_LOG_SAVE["gap-1"]
+                    run_mock.return_value = subprocess.CompletedProcess([], 1)
+                    save_validator_logs(log_dir, 1, prefix="gap")
+                    save_validator_logs(log_dir, 1, prefix="gap")
+                    cmd = run_mock.call_args.args[0]
+                    self.assertEqual(cmd[cmd.index("--since") + 1], first_since)
 
         def test_requested_iota_spammer_must_exist(self) -> None:
             with tempfile.TemporaryDirectory() as tmp:

@@ -2,8 +2,14 @@
 // Modifications Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
+use std::{net::SocketAddr, num::NonZeroUsize};
+
 use fastcrypto::traits::KeyPair;
-use iota_config::transaction_deny_config::{TransactionDenyConfig, TransactionDenyConfigBuilder};
+use iota_config::{
+    node::AuthorityOverloadConfig,
+    setting::Setting,
+    transaction_deny_config::{TransactionDenyConfig, TransactionDenyConfigBuilder},
+};
 use iota_network::api::{
     GetCheckpointRequest, GetTxStatusRequest, NotifyCapabilitiesRequest, SubmitTxRequest,
     TxStatusQuery, ValidatorPeer, ValidatorV2,
@@ -30,6 +36,7 @@ use iota_types::{
     object::Object,
     programmable_transaction_builder::ProgrammableTransactionBuilder,
     supported_protocol_versions::SupportedProtocolVersions,
+    traffic_control::ClientIdSource,
     transaction::{
         CallArg, TEST_ONLY_GAS_UNIT_FOR_OBJECT_BASICS, TEST_ONLY_GAS_UNIT_FOR_TRANSFER,
         VerifiedTransaction,
@@ -1650,6 +1657,323 @@ async fn test_v2_get_tx_status_too_many_queries() {
     }
 }
 
+const STATUS_CLIENT: [u8; 4] = [10, 0, 0, 1];
+const OTHER_STATUS_CLIENT: [u8; 4] = [10, 0, 0, 2];
+
+/// A `get_tx_status` request from `client` for `queries` transactions that
+/// were never submitted.
+fn make_v2_get_tx_status_request_from(
+    client: [u8; 4],
+    queries: usize,
+) -> tonic::Request<GetTxStatusRequest> {
+    make_v2_get_tx_status_request_for(
+        client,
+        (0..queries).map(|_| TransactionDigest::random()).collect(),
+    )
+}
+
+/// A `get_tx_status` request from `client` for `digests`.
+fn make_v2_get_tx_status_request_for(
+    client: [u8; 4],
+    digests: Vec<TransactionDigest>,
+) -> tonic::Request<GetTxStatusRequest> {
+    let mut request =
+        make_v2_get_tx_status_request(digests.into_iter().map(|digest| (digest, false)).collect());
+    request
+        .extensions_mut()
+        .insert(tonic::transport::server::TcpConnectInfo {
+            local_addr: None,
+            remote_addr: Some(SocketAddr::new(client.into(), 0)),
+        });
+    request
+}
+
+/// A `get_tx_status` request for `queries` transactions that were never
+/// submitted, which a proxy at [`STATUS_CLIENT`] forwards for `forwarded_for`.
+fn make_v2_get_tx_status_request_forwarded_for(
+    forwarded_for: &'static str,
+    queries: usize,
+) -> tonic::Request<GetTxStatusRequest> {
+    let mut request = make_v2_get_tx_status_request_from(STATUS_CLIENT, queries);
+    request.metadata_mut().insert(
+        "x-forwarded-for",
+        tonic::metadata::MetadataValue::from_static(forwarded_for),
+    );
+    request
+}
+
+/// A validator service with the limits of `overload_config` that identifies a
+/// client by the address its request arrives from.
+async fn validator_service_with_overload_config(
+    overload_config: AuthorityOverloadConfig,
+) -> (ValidatorService, Arc<ValidatorServiceMetrics>) {
+    let authority_state = TestAuthorityBuilder::new()
+        .with_authority_overload_config(overload_config)
+        .build()
+        .await;
+    let consensus_adapter = Arc::new(ConsensusAdapter::new_for_testing_with_authority_name(
+        authority_state.name,
+    ));
+    let metrics = Arc::new(ValidatorServiceMetrics::new_for_tests());
+    let service = ValidatorService {
+        client_id_source: Some(ClientIdSource::SocketAddr),
+        ..ValidatorService::new_for_tests(authority_state, consensus_adapter, metrics.clone())
+    };
+    (service, metrics)
+}
+
+/// A client at its limit of status queries is refused while another client
+/// is served, and is served again once its queries have their status.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn v2_get_tx_status_refuses_a_client_at_its_query_limit() {
+    telemetry_subscribers::init_for_testing();
+
+    let (service, metrics) = validator_service_with_overload_config(AuthorityOverloadConfig {
+        max_pending_tx_status_queries_per_client: Setting::Value(NonZeroUsize::new(2).unwrap()),
+        ..Default::default()
+    })
+    .await;
+
+    let held = service
+        .get_tx_status(make_v2_get_tx_status_request_from(STATUS_CLIENT, 2))
+        .await
+        .expect("two queries are within the limit");
+
+    let refused = service
+        .get_tx_status(make_v2_get_tx_status_request_from(STATUS_CLIENT, 1))
+        .await
+        .err()
+        .expect("a third query exceeds the limit");
+    assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(
+        metrics
+            .num_rejected_tx_status_requests
+            .with_label_values(&["per_client"])
+            .get(),
+        1
+    );
+
+    let _other = service
+        .get_tx_status(make_v2_get_tx_status_request_from(OTHER_STATUS_CLIENT, 2))
+        .await
+        .expect("another client has its own limit");
+
+    // With paused time, the queries time out at once.
+    assert_eq!(collect_v2_status_stream(held).await.len(), 2);
+    let _again = service
+        .get_tx_status(make_v2_get_tx_status_request_from(STATUS_CLIENT, 2))
+        .await
+        .expect("the answered queries no longer count");
+}
+
+/// Queries beyond the limit on all clients together are refused, whichever
+/// client sends them.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn v2_get_tx_status_refuses_queries_over_the_total_limit() {
+    telemetry_subscribers::init_for_testing();
+
+    let (service, metrics) = validator_service_with_overload_config(AuthorityOverloadConfig {
+        max_pending_tx_status_queries: Setting::Value(NonZeroUsize::new(3).unwrap()),
+        ..Default::default()
+    })
+    .await;
+
+    let _held = service
+        .get_tx_status(make_v2_get_tx_status_request_from(STATUS_CLIENT, 2))
+        .await
+        .expect("two queries are within the limit");
+
+    let refused = service
+        .get_tx_status(make_v2_get_tx_status_request_from(OTHER_STATUS_CLIENT, 2))
+        .await
+        .err()
+        .expect("four queries exceed the limit");
+    assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(
+        metrics
+            .num_rejected_tx_status_requests
+            .with_label_values(&["total"])
+            .get(),
+        1
+    );
+
+    let _third = service
+        .get_tx_status(make_v2_get_tx_status_request_from(OTHER_STATUS_CLIENT, 1))
+        .await
+        .expect("a third query is within the limit");
+}
+
+/// A node without traffic control names no client for a request. The limit
+/// per client then applies to the address the request arrives from.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn v2_get_tx_status_limits_a_client_that_traffic_control_does_not_name() {
+    telemetry_subscribers::init_for_testing();
+
+    let (service, metrics) = validator_service_with_overload_config(AuthorityOverloadConfig {
+        max_pending_tx_status_queries_per_client: Setting::Value(NonZeroUsize::new(2).unwrap()),
+        ..Default::default()
+    })
+    .await;
+    let service = ValidatorService {
+        client_id_source: None,
+        ..service
+    };
+
+    let _held = service
+        .get_tx_status(make_v2_get_tx_status_request_from(STATUS_CLIENT, 2))
+        .await
+        .expect("two queries are within the limit");
+
+    let refused = service
+        .get_tx_status(make_v2_get_tx_status_request_from(STATUS_CLIENT, 1))
+        .await
+        .err()
+        .expect("a third query exceeds the limit");
+    assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(
+        metrics
+            .num_rejected_tx_status_requests
+            .with_label_values(&["per_client"])
+            .get(),
+        1
+    );
+
+    let _other = service
+        .get_tx_status(make_v2_get_tx_status_request_from(OTHER_STATUS_CLIENT, 2))
+        .await
+        .expect("another client has its own limit");
+}
+
+/// With the client taken from the forwarded-for header, two clients behind
+/// one proxy have a limit each.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn v2_get_tx_status_limits_each_forwarded_client_on_its_own() {
+    telemetry_subscribers::init_for_testing();
+
+    let (service, _) = validator_service_with_overload_config(AuthorityOverloadConfig {
+        max_pending_tx_status_queries_per_client: Setting::Value(NonZeroUsize::new(2).unwrap()),
+        ..Default::default()
+    })
+    .await;
+    let service = ValidatorService {
+        client_id_source: Some(ClientIdSource::XForwardedFor(1)),
+        ..service
+    };
+
+    let _held = service
+        .get_tx_status(make_v2_get_tx_status_request_forwarded_for("10.1.0.1", 2))
+        .await
+        .expect("two queries are within the limit");
+
+    let refused = service
+        .get_tx_status(make_v2_get_tx_status_request_forwarded_for("10.1.0.1", 1))
+        .await
+        .err()
+        .expect("a third query exceeds the limit");
+    assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
+
+    let _other = service
+        .get_tx_status(make_v2_get_tx_status_request_forwarded_for("10.1.0.2", 2))
+        .await
+        .expect("another forwarded client has its own limit");
+}
+
+/// A query stops counting as soon as it has its status, while another query
+/// of the same request still waits.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn v2_get_tx_status_stops_counting_a_query_once_it_has_its_status() {
+    telemetry_subscribers::init_for_testing();
+
+    let (service, _) = validator_service_with_overload_config(AuthorityOverloadConfig {
+        max_pending_tx_status_queries_per_client: Setting::Value(NonZeroUsize::new(2).unwrap()),
+        ..Default::default()
+    })
+    .await;
+
+    // A dropped transaction gives its query a status at once.
+    let dropped_digest = TransactionDigest::random();
+    service
+        .validator_state()
+        .load_epoch_store_one_call_per_task()
+        .insert_dropped_digests_for_testing(&[(dropped_digest, IotaError::TransactionExpired)]);
+
+    let _held = service
+        .get_tx_status(make_v2_get_tx_status_request_for(
+            STATUS_CLIENT,
+            vec![dropped_digest, TransactionDigest::random()],
+        ))
+        .await
+        .expect("two queries are within the limit");
+    // Lets the query of the dropped transaction end.
+    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+
+    let _one = service
+        .get_tx_status(make_v2_get_tx_status_request_from(STATUS_CLIENT, 1))
+        .await
+        .expect("the answered query no longer counts");
+    let refused = service
+        .get_tx_status(make_v2_get_tx_status_request_from(STATUS_CLIENT, 1))
+        .await
+        .err()
+        .expect("the waiting query still counts");
+    assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
+}
+
+/// A request refused for having too many queries does not count toward the
+/// limit of its client.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn v2_get_tx_status_does_not_count_a_request_with_too_many_queries() {
+    telemetry_subscribers::init_for_testing();
+
+    let (service, _) = validator_service_with_overload_config(AuthorityOverloadConfig {
+        max_pending_tx_status_queries_per_client: Setting::Value(NonZeroUsize::new(64).unwrap()),
+        ..Default::default()
+    })
+    .await;
+
+    let refused = service
+        .get_tx_status(make_v2_get_tx_status_request_from(STATUS_CLIENT, 33))
+        .await
+        .err()
+        .expect("33 queries exceed the limit of one request");
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+
+    let _first = service
+        .get_tx_status(make_v2_get_tx_status_request_from(STATUS_CLIENT, 32))
+        .await
+        .expect("32 queries are within the limit");
+    let _second = service
+        .get_tx_status(make_v2_get_tx_status_request_from(STATUS_CLIENT, 32))
+        .await
+        .expect("64 queries are within the limit");
+}
+
+/// The queries of a response stream the client dropped stop counting toward
+/// its limit.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn v2_get_tx_status_stops_counting_the_queries_of_a_dropped_stream() {
+    telemetry_subscribers::init_for_testing();
+
+    let (service, _) = validator_service_with_overload_config(AuthorityOverloadConfig {
+        max_pending_tx_status_queries_per_client: Setting::Value(NonZeroUsize::new(2).unwrap()),
+        ..Default::default()
+    })
+    .await;
+
+    let held = service
+        .get_tx_status(make_v2_get_tx_status_request_from(STATUS_CLIENT, 2))
+        .await
+        .expect("two queries are within the limit");
+    drop(held);
+    // Lets the query tasks see that their stream is gone.
+    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+
+    let _again = service
+        .get_tx_status(make_v2_get_tx_status_request_from(STATUS_CLIENT, 2))
+        .await
+        .expect("the dropped queries no longer count");
+}
+
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn test_v2_get_tx_status_empty_queries_ping() {
     telemetry_subscribers::init_for_testing();
@@ -2030,6 +2354,302 @@ async fn test_v2_notify_capabilities_feature_disabled() {
         matches!(err_kind, IotaError::UnsupportedFeature { .. }),
         "Expected UnsupportedFeature error, but got {err_kind:?}",
     );
+}
+
+/// A validator outside the committee signs a capability notification larger
+/// than consensus accepts and sends it to both capability notification
+/// endpoints, more times than the receiving validator has submit permits. The
+/// endpoints refuse every copy with the size limit, so none is stored or
+/// handed to consensus, none takes a submit permit, and the receiving
+/// validator's `EndOfPublish` still reaches consensus at once.
+#[tokio::test]
+async fn oversized_capability_notification_refused_without_holding_submit_permits() {
+    use std::{
+        sync::{
+            Mutex as StdMutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    use iota_config::node::ExpensiveSafetyCheckConfig;
+    use iota_multiaddr::Multiaddr;
+    use iota_types::{
+        crypto::NetworkPrivateKey,
+        error::IotaResult,
+        iota_system_state::epoch_start_iota_system_state::{
+            EpochStartSystemState, EpochStartSystemStateTrait, EpochStartValidatorInfoV1,
+        },
+        messages_checkpoint::CheckpointContentsExt,
+        messages_consensus::ConsensusTransactionKey,
+    };
+    use starfish_core::ClientError;
+
+    use crate::{
+        authority::epoch_start_configuration::{EpochFlag, EpochStartConfiguration},
+        consensus_adapter::{
+            BlockStatusReceiver, ConnectionMonitorStatusForTests, ConsensusAdapterMetrics,
+            ConsensusClient,
+        },
+        global_state_hasher::GlobalStateHasher,
+        starfish_adapter::to_iota_error,
+    };
+
+    /// Stands in for Starfish: refuses a transaction larger than
+    /// `max_transaction_size` once serialized, as the Starfish client reports
+    /// it, and otherwise records it and reports it as sequenced.
+    struct SizeCheckingClient {
+        max_transaction_size: u64,
+        accepted: Arc<StdMutex<Vec<ConsensusTransactionKey>>>,
+        refused: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ConsensusClient for SizeCheckingClient {
+        async fn submit(
+            &self,
+            transactions: &[ConsensusTransaction],
+            _epoch_store: &Arc<AuthorityPerEpochStore>,
+        ) -> IotaResult<BlockStatusReceiver> {
+            for transaction in transactions {
+                let size = bcs::serialized_size(transaction).unwrap() as u64;
+                if size > self.max_transaction_size {
+                    self.refused.fetch_add(1, Ordering::SeqCst);
+                    return Err(to_iota_error(ClientError::OversizedTransaction(
+                        size,
+                        self.max_transaction_size,
+                    )));
+                }
+            }
+            self.accepted
+                .lock()
+                .unwrap()
+                .extend(transactions.iter().map(|transaction| transaction.key()));
+
+            Ok(crate::mock_consensus::with_block_status(
+                starfish_core::BlockStatus::Sequenced(starfish_core::TransactionRef::default()),
+            ))
+        }
+    }
+
+    let state = TestAuthorityBuilder::new()
+        .insert_genesis_checkpoint()
+        .build()
+        .await;
+    let genesis_store = state.epoch_store_for_testing().clone();
+    // The genesis transaction is in the genesis checkpoint; record that, as
+    // checkpoint execution does, so that epoch 0 can be closed.
+    let checkpoint_store = state.get_checkpoint_store();
+    let genesis_checkpoint = checkpoint_store
+        .get_checkpoint_by_sequence_number(0)
+        .unwrap()
+        .unwrap();
+    let genesis_contents = checkpoint_store
+        .get_checkpoint_contents(&genesis_checkpoint.contents_digest)
+        .unwrap()
+        .unwrap();
+    let genesis_digests: Vec<_> = genesis_contents
+        .iter()
+        .map(|digests| digests.transaction)
+        .collect();
+    genesis_store
+        .handle_finalized_checkpoint(genesis_checkpoint.data(), &genesis_digests)
+        .unwrap();
+    assert!(
+        genesis_store
+            .protocol_config()
+            .track_non_committee_eligible_validators()
+    );
+
+    // Epoch 1: the same committee, plus one active validator outside it.
+    let start = genesis_store.epoch_start_state();
+    let committee_validators = start.committee_validators().to_vec();
+    let (sender_address, sender_key): (Address, AuthorityKeyPair) = get_authority_key_pair();
+    let sender_network_key = NetworkPrivateKey::random();
+    let mut active_validators = committee_validators.clone();
+    active_validators.push(EpochStartValidatorInfoV1 {
+        iota_address: sender_address,
+        authority_pubkey: sender_key.public().clone(),
+        network_pubkey: sender_network_key.public_key(),
+        protocol_pubkey: sender_network_key.public_key(),
+        iota_net_address: Multiaddr::empty(),
+        p2p_address: Multiaddr::empty(),
+        primary_address: Multiaddr::empty(),
+        voting_power: 0,
+        hostname: "non-committee".to_string(),
+    });
+    let epoch_1_start = EpochStartSystemState::new_v2(
+        1,
+        start.protocol_version().as_u64(),
+        start.reference_gas_price(),
+        false,
+        start.epoch_start_timestamp_ms(),
+        start.epoch_duration_ms(),
+        committee_validators,
+        active_validators,
+    );
+    let epoch_1_committee = epoch_1_start.get_iota_committee();
+    let hasher = Arc::new(GlobalStateHasher::new_for_tests(
+        state.get_global_state_hash_store().clone(),
+    ));
+    let epoch_store = state
+        .reconfigure(
+            &genesis_store,
+            SupportedProtocolVersions::SYSTEM_DEFAULT,
+            epoch_1_committee,
+            EpochStartConfiguration::new(
+                epoch_1_start,
+                Default::default(),
+                state.get_object_store(),
+                EpochFlag::default_flags_for_new_epoch(&state.config),
+            )
+            .unwrap(),
+            hasher,
+            &ExpensiveSafetyCheckConfig::new_disable_all(),
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(epoch_store.epoch(), 1);
+
+    // The ordinary notification holds one permit to the end of the test,
+    // because nothing marks it processed, so exactly one stays free.
+    const PERMITS: usize = 2;
+    let accepted = Arc::new(StdMutex::new(vec![]));
+    let refused = Arc::new(AtomicUsize::new(0));
+    let adapter = Arc::new(ConsensusAdapter::new(
+        Arc::new(SizeCheckingClient {
+            max_transaction_size: epoch_store.protocol_config().max_transaction_size_bytes(),
+            accepted: accepted.clone(),
+            refused: refused.clone(),
+        }),
+        state.get_checkpoint_store().clone(),
+        state.name,
+        Arc::new(ConnectionMonitorStatusForTests {}),
+        100_000,
+        PERMITS,
+        None,
+        None,
+        ConsensusAdapterMetrics::new_test(),
+        50,
+    ));
+    let validator_service = ValidatorService::new_for_tests(
+        state.clone(),
+        adapter.clone(),
+        Arc::new(ValidatorServiceMetrics::new_for_tests()),
+    );
+
+    let sender_name: AuthorityName = sender_key.public().into();
+    let sign = |capabilities: AuthorityCapabilitiesV1| {
+        let signature = AuthoritySignature::new_secure(
+            &IntentMessage::new(Intent::iota_app(AuthorityCapabilities), &capabilities),
+            &epoch_store.epoch(),
+            &sender_key,
+        );
+
+        HandleCapabilityNotificationRequestV1 {
+            message: SignedAuthorityCapabilitiesV1::new_from_data_and_sig(capabilities, signature),
+        }
+    };
+    let versions =
+        SupportedProtocolVersions::SYSTEM_DEFAULT.truncate_below(epoch_store.protocol_version());
+    let wait_until_accepted = |key: ConsensusTransactionKey| {
+        let accepted = accepted.clone();
+
+        tokio::time::timeout(Duration::from_secs(10), async move {
+            while !accepted.lock().unwrap().contains(&key) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+    };
+
+    // An ordinary notification from the sender reaches consensus. This shows
+    // that the endpoint accepts notifications from the sender, so the oversized
+    // copies are refused for their size alone.
+    let ordinary_capabilities = AuthorityCapabilitiesV1::new(
+        sender_name,
+        Chain::Mainnet,
+        versions,
+        vec![random_object_ref(); 5],
+    );
+    let ordinary_generation = ordinary_capabilities.generation;
+    let ordinary = sign(ordinary_capabilities);
+    let ordinary_key =
+        ConsensusTransaction::new_signed_capability_notification_v1(ordinary.message.clone()).key();
+    validator_service
+        .handle_capability_notification_v1(make_tonic_request_for_testing(ordinary))
+        .await
+        .expect("an ordinary notification should be accepted");
+    wait_until_accepted(ordinary_key)
+        .await
+        .expect("the ordinary notification should reach consensus");
+
+    // 4,000 object references: under the 4 MiB gRPC limit, but over the size
+    // consensus accepts.
+    let mut oversized_capabilities = AuthorityCapabilitiesV1::new(
+        sender_name,
+        Chain::Mainnet,
+        versions,
+        vec![random_object_ref(); 4_000],
+    );
+    oversized_capabilities.generation = ordinary_generation + 1;
+    let oversized = sign(oversized_capabilities);
+    let oversized_key =
+        ConsensusTransaction::new_signed_capability_notification_v1(oversized.message.clone())
+            .key();
+    assert!(bcs::to_bytes(&oversized).unwrap().len() < 4 * 1024 * 1024);
+
+    for _ in 0..=PERMITS {
+        let v1 = validator_service
+            .handle_capability_notification_v1(make_tonic_request_for_testing(oversized.clone()))
+            .await
+            .map(drop);
+        let v2 = validator_service
+            .notify_capabilities(make_v2_notify_capabilities_request(oversized.clone()))
+            .await
+            .map(drop);
+        for (endpoint, result) in [("v1", v1), ("v2", v2)] {
+            let Err(status) = result else {
+                panic!("{endpoint} should refuse an oversized notification");
+            };
+            let error = IotaError::from(status);
+            assert!(
+                matches!(
+                    error,
+                    IotaError::UserInput {
+                        error: UserInputError::SizeLimitExceeded { .. }
+                    }
+                ),
+                "expected the size limit from {endpoint}, got {error:?}",
+            );
+        }
+    }
+
+    assert_eq!(
+        refused.load(Ordering::SeqCst),
+        0,
+        "no oversized copy may reach consensus"
+    );
+    assert!(
+        epoch_store
+            .get_all_pending_consensus_transactions()
+            .iter()
+            .all(|transaction| transaction.key() != oversized_key),
+        "no oversized copy may be stored for submission"
+    );
+    adapter
+        .check_consensus_overload()
+        .expect("no oversized copy may hold a submit permit");
+
+    let end_of_publish = ConsensusTransaction::new_end_of_publish(state.name);
+    let end_of_publish_key = end_of_publish.key();
+    adapter
+        .submit(end_of_publish, None, &epoch_store)
+        .expect("EndOfPublish should be accepted for submission");
+    wait_until_accepted(end_of_publish_key)
+        .await
+        .expect("EndOfPublish should reach consensus at once");
 }
 
 // ── submit_tx rejections ─────────────────────────────────────────────────────

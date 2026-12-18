@@ -16,10 +16,10 @@ use iota_sdk::{
     types::{
         programmable_transaction_builder::ProgrammableTransactionBuilder,
         quorum_driver_types::ExecuteTransactionRequestType,
-        stardust::output::BasicOutput,
         transaction::{CallArg, TransactionEnvelope},
     },
 };
+use iota_sdk_move_types::{iota_framework::iota::IOTA, stardust::basic_output::BasicOutput};
 use iota_sdk_types::{
     Argument, Identifier, ObjectId, SignatureScheme, StructTag, Transaction, TypeTag,
     crypto::Intent,
@@ -74,7 +74,7 @@ async fn main() -> Result<(), anyhow::Error> {
     let basic_output_object_ref = basic_output_object.object_ref();
 
     // Convert the basic output object into its Rust representation
-    let basic_output = bcs::from_bytes::<BasicOutput>(
+    let basic_output = bcs::from_bytes::<BasicOutput<IOTA>>(
         &basic_output_object
             .bcs
             .expect("should contain bcs")

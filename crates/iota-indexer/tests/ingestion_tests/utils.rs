@@ -7,7 +7,8 @@ use std::{sync::Arc, time::Duration};
 use diesel::connection::BoxableConnection;
 use iota_common::random_util::TempDir;
 use iota_indexer::{
-    errors::Context,
+    errors::{Context, IndexerError},
+    ingestion::OperationalLevel,
     insert_or_ignore_into,
     models::{obj_indices::StoredObjectVersion, transactions::TxGlobalOrder},
     schema::tx_global_order,
@@ -24,8 +25,10 @@ use iota_types::{
     transaction::{TransactionAPI, TransactionEnvelope},
 };
 use simulacrum::Simulacrum;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
-use crate::common::start_simulacrum_grpc_with_write_indexer;
+use crate::common::{indexer_wait_for_checkpoint, start_simulacrum_grpc_with_write_indexer};
 
 macro_rules! read_only_blocking {
     ($pool:expr, $query:expr) => {{
@@ -45,6 +48,39 @@ macro_rules! read_only_blocking {
         .expect("failed to join Tokio blocking task")
     }};
 }
+
+/// Asserts that `$table` has rows if `$ingested` is `true`, or is empty if it is `false`.
+///
+/// `$table` is a module of `iota_indexer::schema` in scope at the call site. The macro
+/// expands to a future that returns `Result<(), IndexerError>`.
+///
+/// # Examples
+///
+/// ```ignore
+/// assert_row_count!(&pg_store, events, level.includes(FilteredQueries)).await?;
+/// ```
+macro_rules! assert_row_count {
+    ($pg_store:expr, $table:ident, $ingested:expr) => {
+        async {
+            use ::diesel::{QueryDsl as _, RunQueryDsl as _};
+            use ::iota_indexer::errors::Context as _;
+
+            let table_name = stringify!($table);
+            let count = $crate::utils::read_only_blocking!($pg_store.blocking_cp(), |conn| {
+                $table::table.count().get_result::<i64>(conn)
+            })
+            .context(&format!("failed reading {table_name}"))?;
+            if $ingested {
+                assert!(count > 0, "{table_name} is empty");
+            } else {
+                assert_eq!(count, 0, "{table_name} is not empty");
+            };
+            Ok::<(), ::iota_indexer::errors::IndexerError>(())
+        }
+    };
+}
+
+pub(crate) use assert_row_count;
 pub(crate) use read_only_blocking;
 
 /// Returns a hook that inserts the `tx_global_order` row of `digest`
@@ -71,37 +107,90 @@ pub(crate) fn emulate_insertion_order_set_earlier_by_optimistic_indexing(
     })
 }
 
+struct IndexerHandles {
+    /// The spawned task running the indexer writer.
+    writer: JoinHandle<Result<(), IndexerError>>,
+    /// The cancellation token of the writer task.
+    cancel: CancellationToken,
+}
+
 pub(crate) struct TestSim {
     pub(crate) inner: Arc<Simulacrum>,
     data_dir: TempDir,
+    operational_level: OperationalLevel,
     database_name: String,
+    /// Handles on the indexer instance if running.
+    indexer: Option<IndexerHandles>,
 }
 
 impl TestSim {
-    /// Creates a simulacrum with an indexer writer.
+    /// Creates a simulacrum in preparation of starting an indexer writer.
     ///
-    /// The indexer writes to the database `database_name`.
-    pub(crate) fn new(database_name: &str) -> Self {
+    /// The indexer started through [`Self::start_indexer`] ingests the tables of
+    /// `operational_level` into the database `database_name_{operational_level as u8}`.
+    pub(crate) fn new(operational_level: OperationalLevel, database_name: &str) -> Self {
         let data_dir = iota_common::tempdir();
         let sim = Simulacrum::new();
         sim.set_data_ingestion_path(data_dir.path().to_path_buf());
         Self {
             inner: Arc::new(sim),
             data_dir,
-            database_name: database_name.to_string(),
+            operational_level,
+            database_name: format!("{database_name}_{}", operational_level as u8),
+            indexer: None,
         }
     }
 
     /// Starts a writer indexer that ingests the checkpoints.
-    pub(crate) async fn start_indexer(&self, db_init_hook: Option<DBInitHook>) -> PgIndexerStore {
-        let (_, pg_store, _) = start_simulacrum_grpc_with_write_indexer(
+    pub(crate) async fn start_indexer(
+        &mut self,
+        db_init_hook: Option<DBInitHook>,
+    ) -> PgIndexerStore {
+        assert!(self.indexer.is_none(), "writer already started");
+        self.start_indexer_on_level(db_init_hook, self.operational_level, true)
+            .await
+    }
+
+    /// Stops the running indexer, and starts a new one on `level` on the same
+    /// database.
+    ///
+    /// The new indexer continues from the checkpoint after the latest one in
+    /// the database.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no indexer runs.
+    pub(crate) async fn restart_indexer(&mut self, level: OperationalLevel) -> PgIndexerStore {
+        let indexer = self.indexer.take().expect("an indexer runs");
+        indexer.cancel.cancel();
+        indexer
+            .writer
+            .await
+            .expect("the indexer task should stop without errors")
+            .expect("ingestion shutdown should occur without errors");
+        self.start_indexer_on_level(None, level, false).await
+    }
+
+    /// Starts a writer indexer on `level` and keeps it as the running indexer.
+    ///
+    /// The indexer resets the database only if `reset_db` is true.
+    async fn start_indexer_on_level(
+        &mut self,
+        db_init_hook: Option<DBInitHook>,
+        level: OperationalLevel,
+        reset_db: bool,
+    ) -> PgIndexerStore {
+        let (_, pg_store, writer, cancel) = start_simulacrum_grpc_with_write_indexer(
             self.inner.clone(),
             self.data_dir.path().to_path_buf(),
             None,
             Some(&self.database_name),
             db_init_hook,
+            level,
+            reset_db,
         )
         .await;
+        self.indexer = Some(IndexerHandles { writer, cancel });
         pg_store
     }
 
@@ -183,6 +272,62 @@ impl TestSim {
             object_version: r.version.as_u64() as i64,
             cp_sequence_number: cp,
         })
+    }
+}
+
+/// Starts an indexer that has ingested a simulated genesis checkpoint.
+pub(crate) async fn start_indexer_at_genesis(
+    level: OperationalLevel,
+    database_name: &str,
+) -> PgIndexerStore {
+    let mut sim = TestSim::new(level, database_name);
+    let pg_store = sim.start_indexer(None).await;
+    indexer_wait_for_checkpoint(&pg_store, 0).await;
+    pg_store
+}
+
+/// A trait for ingestion tests that need non-trivial setup or assertion.
+pub(crate) trait IngestionTest {
+    /// The lowest level that ingests the tables of the test.
+    const MIN_LEVEL: OperationalLevel = OperationalLevel::Basic;
+
+    /// Any values produced through the setup phase to compare against the database.
+    type ExpectedState;
+
+    /// Sets up the test fixtures.
+    ///
+    /// Typically creates a [`TestSim`] on `level` with the database `database_name`, executes
+    /// transactions, starts the indexer and constructs any state to compare against the database.
+    async fn setup(
+        &self,
+        level: OperationalLevel,
+        database_name: &str,
+    ) -> (PgIndexerStore, Self::ExpectedState);
+
+    /// Verifies the database tables, using also the given expected state if any.
+    async fn assert_ingested(
+        &self,
+        pg_store: &PgIndexerStore,
+        state: Self::ExpectedState,
+    ) -> Result<(), IndexerError>;
+
+    /// Verifies that the tables of the test are empty.
+    ///
+    /// # Panics
+    ///
+    /// The default panics. A test with `MIN_LEVEL` above `Basic` must override it.
+    async fn assert_not_ingested(&self, _pg_store: &PgIndexerStore) -> Result<(), IndexerError> {
+        unimplemented!("a test with MIN_LEVEL above Basic must override assert_not_ingested")
+    }
+
+    /// Runs the test on `level`, using `database_name` as the test database.
+    async fn run(&self, level: OperationalLevel, database_name: &str) -> Result<(), IndexerError> {
+        let (pg_store, state) = self.setup(level, database_name).await;
+        if level.includes(Self::MIN_LEVEL) {
+            self.assert_ingested(&pg_store, state).await
+        } else {
+            self.assert_not_ingested(&pg_store).await
+        }
     }
 }
 

@@ -148,6 +148,7 @@ impl grpc_ledger_service::ledger_service_server::LedgerService for LedgerGrpcSer
             self.reader.clone(),
             self.config.max_json_move_value_size,
             metrics,
+            self.config.max_message_size_bytes(),
             request,
         )
         .map_err(tonic::Status::from)?;

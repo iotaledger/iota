@@ -28,7 +28,7 @@ pub use read_store::{
     AccountKeyIteratorItem, AccountOwnedObjectInfo, CoinInfo, DynamicFieldIteratorItem,
     DynamicFieldKey, EpochInfo, EpochInfoV1Entry, EpochInfoV2, OwnedObjectCursor,
     OwnedObjectIteratorItem, PackageVersionInfo, PackageVersionIteratorItem, PackageVersionKey,
-    ReadStore,
+    PageSnapshotRef, ReadStore,
 };
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;

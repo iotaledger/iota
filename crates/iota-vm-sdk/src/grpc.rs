@@ -55,10 +55,6 @@ impl GrpcStore {
 
     /// Fetch the chain parameters a [`LocalVm`](crate::LocalVm) needs.
     ///
-    /// The [`Chain`](crate::Chain) is resolved from the node's service info so
-    /// chain-gated protocol features match the real chain; an unrecognised
-    /// chain identifier maps to [`Chain::Unknown`](crate::Chain).
-    ///
     /// # Errors
     ///
     /// Returns [`VmSdkError::Store`] if the epoch or service-info RPC fails or
@@ -95,7 +91,6 @@ impl GrpcStore {
             reference_gas_price,
             epoch_id,
             epoch_timestamp_ms,
-            chain: chain_identifier.chain(),
             chain_identifier,
         })
     }

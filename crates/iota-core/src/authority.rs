@@ -4,7 +4,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    cell::Cell,
     collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     io::Write,
@@ -64,7 +63,7 @@ use iota_types::{
         authenticator_function_ref_v1_from_dynamic_field_object,
         derive_authenticator_function_ref_v1_dynamic_field_id, extract_auth_fun_refs,
     },
-    attestation::{AttestationRecord, AttestationVerdict},
+    attestation::{AttestationRecord, AttestationVerdict, GasOwnerPays},
     auth_context::AuthContextData,
     base_types::{AuthorityName, ConciseableName, VersionNumber},
     committee::{Committee, EpochId, ProtocolVersion},
@@ -107,7 +106,7 @@ use iota_types::{
     object::{Object, ObjectRead, ObjectSet, PastObjectRead},
     storage::{
         BackingPackageStore, BackingStore, InputKey, ObjectKey, ObjectOrTombstone, ObjectStore,
-        OwnedObjectCursor, TrackingBackingStore,
+        OwnedObjectCursor, PageSnapshotRef, TrackingBackingStore,
     },
     supported_protocol_versions::{
         ProtocolConfig, SupportedProtocolVersions, SupportedProtocolVersionsWithHashes,
@@ -187,7 +186,7 @@ use crate::{
     rpc_indexes::{
         RpcIndexesStore,
         jsonrpc_api::{
-            CachingLayoutResolver, CoinInfo, OwnedObjectsPage, try_create_dynamic_field_info,
+            CachingLayoutResolver, OwnedCoinsPage, OwnedObjectsPage, try_create_dynamic_field_info,
         },
         schema::{IndexGroup, OwnerTypeFilter},
     },
@@ -374,7 +373,8 @@ pub struct AuthorityMetrics {
     /// How long submissions waited for a free attestation dry run, near zero
     /// when one was free. Rejected submissions are not recorded.
     pub(crate) attestation_permit_wait: Histogram,
-    /// Number of attestation dry runs started since the node started.
+    /// Number of attestation dry runs that took the soft locks of their
+    /// transaction, since the node started.
     pub(crate) attestation_dry_runs_total: IntCounter,
 
     /// Checkpoint-inclusion waits that timed out before the RPC indexes
@@ -387,9 +387,24 @@ pub struct AuthorityMetrics {
     pub consensus_handler_num_low_scoring_authorities: IntGauge,
     pub consensus_handler_scores: IntGaugeVec,
     pub consensus_handler_deferred_transactions: IntCounter,
-    pub consensus_handler_congested_transactions: IntCounter,
+    /// Transactions deferred or cancelled at sequencing for congestion, by
+    /// `reason`: `shared_object_congestion`, `execution_worker_congestion`, or
+    /// `transaction_dependency` for a wait for the transaction dependency.
+    pub consensus_handler_congested_transactions: IntCounterVec,
     pub consensus_handler_dependency_deferred_transactions: IntCounter,
-    pub consensus_handler_cancelled_transactions: IntCounter,
+    /// Transactions cancelled at sequencing, by `reason`: the three reasons
+    /// above or `randomness_unavailable`.
+    pub consensus_handler_cancelled_transactions: IntCounterVec,
+    /// Transactions the most recent consensus commit deferred to a later one.
+    pub(crate) consensus_handler_commit_deferred_transactions: IntGauge,
+    /// For each transaction cancelled for congestion, its suggested gas price
+    /// minus its own gas price (0 when the suggestion is not higher), by the
+    /// same `reason` as the counters above.
+    pub(crate) consensus_handler_suggested_gas_price_increase: HistogramVec,
+    /// Execution-worker debt carried out of the most recent consensus commit:
+    /// over all workers, the estimated execution duration scheduled past the
+    /// per-commit limit. 0 when execution-worker congestion control is off.
+    pub(crate) consensus_handler_execution_worker_debt: IntGauge,
     /// Number of user transactions dropped during a consensus commit because
     /// post-consensus conflict/lock validation rejected them. Distinct from
     /// `consensus_handler_load_shedding_dropped_transactions`.
@@ -412,9 +427,11 @@ pub struct AuthorityMetrics {
     /// Attested transactions dropped by post-consensus validation because
     /// their attestor is cut off for the rest of the epoch.
     pub(crate) consensus_handler_validation_attestor_cut_off_transactions: IntCounter,
-    /// Attested transactions that were cancelled for congestion, by attestor's
-    /// hostname and by whether the gas owner was charged. A transaction this
-    /// validator executes from a checkpoint is not counted.
+    /// Attested transactions that were cancelled at sequencing, by attestor's
+    /// hostname, by whether the gas owner was charged, and by `reason`: the
+    /// value that [`cancellation_metric_label()`] returns for their execution
+    /// status. A transaction this validator executes from a checkpoint is not
+    /// counted.
     pub(crate) cancelled_attested_transactions: IntCounterVec,
     /// Number of verdicts on the attestations of the transactions this node
     /// executed, by attestor's hostname and by verdict: the verdict the node
@@ -499,6 +516,13 @@ const POSITIVE_INT_BUCKETS: &[f64] = &[
     1., 2., 5., 7., 10., 20., 50., 70., 100., 200., 500., 700., 1000., 2000., 5000., 7000., 10000.,
     20000., 50000., 70000., 100000., 200000., 500000., 700000., 1000000., 2000000., 5000000.,
     7000000., 10000000.,
+];
+
+// `POSITIVE_INT_BUCKETS` up to `max_gas_price` (100 000), which also caps the
+// suggested gas price.
+const GAS_PRICE_BUCKETS: &[f64] = &[
+    1., 2., 5., 7., 10., 20., 50., 70., 100., 200., 500., 700., 1000., 2000., 5000., 7000., 10000.,
+    20000., 50000., 70000., 100000.,
 ];
 
 const LATENCY_SEC_BUCKETS: &[f64] = &[
@@ -850,7 +874,7 @@ impl AuthorityMetrics {
                 .unwrap(),
             attestation_dry_runs_total: register_int_counter_with_registry!(
                 "attestation_dry_runs_total",
-                "Number of attestation dry runs started",
+                "Number of attestation dry runs that took the soft locks of their transaction",
                 registry,
             )
                 .unwrap(),
@@ -999,22 +1023,71 @@ impl AuthorityMetrics {
             consensus_handler_deferred_transactions: register_int_counter_with_registry!(
                 "consensus_handler_deferred_transactions",
                 "Number of transactions deferred by consensus handler",
-                registry,
+                registry;
+                MetricLevel::Warn,
             ).unwrap(),
-            consensus_handler_congested_transactions: register_int_counter_with_registry!(
+            consensus_handler_congested_transactions: register_int_counter_vec_with_registry!(
                 "consensus_handler_congested_transactions",
-                "Number of transactions deferred by consensus handler due to congestion",
-                registry,
-            ).unwrap(),
+                "Number of transactions deferred or cancelled at sequencing for congestion, by reason: shared_object_congestion, execution_worker_congestion or transaction_dependency",
+                &["reason"],
+                registry;
+                MetricLevel::Warn,
+            )
+            // A series that is created by its first event is absent until
+            // then, and `rate()` does not count that event.
+            .inspect(|counter| {
+                for reason in [
+                    "shared_object_congestion",
+                    "execution_worker_congestion",
+                    "transaction_dependency",
+                ] {
+                    counter.with_label_values(&[reason]);
+                }
+            })
+            .unwrap(),
             consensus_handler_dependency_deferred_transactions: register_int_counter_with_registry!(
                 "consensus_handler_dependency_deferred_transactions",
                 "Number of times the consensus handler deferred a transaction for the transaction it depends on",
-                registry,
+                registry;
+                MetricLevel::Warn,
             ).unwrap(),
-            consensus_handler_cancelled_transactions: register_int_counter_with_registry!(
+            consensus_handler_cancelled_transactions: register_int_counter_vec_with_registry!(
                 "consensus_handler_cancelled_transactions",
-                "Number of transactions cancelled by consensus handler",
-                registry,
+                "Number of transactions cancelled at sequencing, by reason: shared_object_congestion, execution_worker_congestion, transaction_dependency or randomness_unavailable",
+                &["reason"],
+                registry;
+                MetricLevel::Warn,
+            )
+            .inspect(|counter| {
+                for reason in [
+                    "shared_object_congestion",
+                    "execution_worker_congestion",
+                    "transaction_dependency",
+                    "randomness_unavailable",
+                ] {
+                    counter.with_label_values(&[reason]);
+                }
+            })
+            .unwrap(),
+            consensus_handler_commit_deferred_transactions: register_int_gauge_with_registry!(
+                "consensus_handler_commit_deferred_transactions",
+                "Number of transactions the most recent consensus commit deferred to a later commit",
+                registry;
+                MetricLevel::Warn,
+            ).unwrap(),
+            consensus_handler_suggested_gas_price_increase: register_histogram_vec_with_registry!(
+                "consensus_handler_suggested_gas_price_increase",
+                "For each transaction cancelled at sequencing for congestion, its suggested gas price minus its own gas price (0 when the suggestion is not higher), by reason: shared_object_congestion, execution_worker_congestion or transaction_dependency",
+                &["reason"],
+                GAS_PRICE_BUCKETS.to_vec(),
+                registry;
+                MetricLevel::Warn,
+            ).unwrap(),
+            consensus_handler_execution_worker_debt: register_int_gauge_with_registry!(
+                "consensus_handler_execution_worker_debt",
+                "Execution-worker debt carried out of the most recent consensus commit: over all workers, the estimated execution duration scheduled past the per-commit limit. 0 when execution-worker congestion control is off",
+                registry;
+                MetricLevel::Warn,
             ).unwrap(),
             consensus_handler_validation_dropped_transactions: register_int_counter_with_registry!(
                 "consensus_handler_validation_dropped_transactions",
@@ -1052,8 +1125,14 @@ impl AuthorityMetrics {
             ).unwrap(),
             cancelled_attested_transactions: register_int_counter_vec_with_registry!(
                 "cancelled_attested_transactions",
-                "Number of attested transactions cancelled for congestion, by attestor's hostname and by whether the gas owner was charged. A transaction this validator executes from a checkpoint is not counted.",
-                &["authority", "charged"],
+                "Number of attested transactions cancelled at sequencing, by attestor's hostname, \
+                 by whether the gas owner was charged, and by reason, taken from the error in the \
+                 effects: shared_object_congestion, execution_worker_congestion, \
+                 transaction_dependency or randomness_unavailable. Without the protocol feature \
+                 flag report_pending_transaction_dependency_error, the effects report a \
+                 cancellation for a pending transaction dependency as congestion. A transaction \
+                 this validator executes from a checkpoint is not counted.",
+                &["authority", "charged", "reason"],
                 registry;
                 MetricLevel::Warn,
             ).unwrap(),
@@ -1074,18 +1153,21 @@ impl AuthorityMetrics {
             consensus_handler_load_shedding_dropped_transactions: register_int_counter_with_registry!(
                 "consensus_handler_load_shedding_dropped_transactions",
                 "Number of user transactions dropped by post-consensus load shedding, based on the quorum load shedding percentage",
-                registry,
+                registry;
+                MetricLevel::Warn,
             ).unwrap(),
             consensus_handler_load_shedding_percentage: register_int_gauge_with_registry!(
                 "consensus_handler_load_shedding_percentage",
                 "Stake-weighted quorum (2f+1) load shedding percentage enforced on user transactions in the most recent consensus commit. 0 when the P-COOL flow is disabled.",
-                registry,
+                registry;
+                MetricLevel::Warn,
             ).unwrap(),
             consensus_handler_max_object_costs: register_int_gauge_vec_with_registry!(
                 "consensus_handler_max_congestion_control_object_costs",
-                "Max object costs for congestion control in the current consensus commit",
+                "Max object costs for congestion control in the current consensus commit. When execution-worker congestion control is active, the end time of the last occupied execution-worker slot is included",
                 &["commit_type"],
-                registry,
+                registry;
+                MetricLevel::Warn,
             ).unwrap(),
             consensus_committed_subdags: register_int_counter_vec_with_registry!(
                 "consensus_committed_subdags",
@@ -1153,6 +1235,46 @@ impl AuthorityMetrics {
         self.cancelled_attested_transactions.reset();
         self.attestation_verdicts_total.reset();
         self.attestation_refuted_units.reset();
+    }
+}
+
+/// Returns the value of the `reason` label under which
+/// [`AuthorityMetrics::cancelled_attested_transactions`] counts an attested
+/// transaction whose effects report `status`. Returns `None` when `status`
+/// reports no cancellation at sequencing: a success, any other error, or
+/// [`ExecutionErrorKind::CertificateDenied`], which comes from this node's own
+/// deny list.
+///
+/// The values are those of
+/// [`AuthorityMetrics::consensus_handler_cancelled_transactions`], taken from
+/// the error in `status`. For a transaction cancelled for a pending transaction
+/// dependency, that error reports congestion unless the protocol feature flag
+/// `report_pending_transaction_dependency_error` is on, so the value is
+/// `shared_object_congestion` or `execution_worker_congestion`, while the
+/// consensus handler counts the transaction as `transaction_dependency`.
+fn cancellation_metric_label(status: &ExecutionStatus) -> Option<&'static str> {
+    let ExecutionStatus::Failure { error, .. } = status else {
+        return None;
+    };
+
+    match error {
+        ExecutionErrorKind::ExecutionCanceledDueToSharedObjectCongestion { .. }
+        | ExecutionErrorKind::ExecutionCanceledDueToSharedObjectCongestionV2 { .. } => {
+            Some("shared_object_congestion")
+        }
+        ExecutionErrorKind::ExecutionCanceledDueToExecutionWorkerCongestion { .. } => {
+            Some("execution_worker_congestion")
+        }
+        ExecutionErrorKind::ExecutionCanceledDueToPendingTransactionDependency => {
+            Some("transaction_dependency")
+        }
+        ExecutionErrorKind::ExecutionCanceledDueToRandomnessUnavailable => {
+            Some("randomness_unavailable")
+        }
+        ExecutionErrorKind::CertificateDenied => None,
+        // `ExecutionErrorKind` is non-exhaustive, and `is_cancellation` lists no
+        // other kind.
+        _ => None,
     }
 }
 
@@ -1302,7 +1424,7 @@ pub struct AuthorityState {
     authority_per_epoch_pruner: AuthorityPerEpochStorePruner,
     /// The checkpoints execution responses still read superseded object
     /// versions from; bucket expiry keeps their epochs.
-    object_retention: ObjectRetention,
+    object_retention: Arc<ObjectRetention>,
 
     /// Announces each epoch entered to the task that expires the historic
     /// buckets.
@@ -1336,11 +1458,11 @@ pub struct AuthorityState {
 /// Outputs of the shared transaction validation pipeline used by both
 /// `handle_transaction_validation_checks` and `attest_transaction`.
 struct ValidationOutputs<'a> {
-    per_authenticator_inputs: Vec<(InputObjects, ObjectReadResult)>,
     move_authenticators: Vec<&'a MoveAuthenticator>,
     gas_status: IotaGasStatus,
     tx_checked_input_objects: CheckedInputObjects,
-    per_authenticator_checked_inputs: Vec<(CheckedInputObjects, AuthenticatorFunctionRef)>,
+    per_authenticator_checked_inputs:
+        Vec<(CheckedInputObjects, AuthenticatorFunctionRefForExecution)>,
 }
 
 /// The authority state encapsulates all state, drives execution, and ensures
@@ -1422,7 +1544,6 @@ impl AuthorityState {
             gas_status,
             tx_checked_input_objects,
             per_authenticator_checked_inputs,
-            per_authenticator_inputs: _,
         } = self.run_validation_checks(transaction, epoch_store, deny_config, false)?;
 
         let (_, signer, gas_data) = tx.execution_parts();
@@ -1433,7 +1554,7 @@ impl AuthorityState {
                     .iter()
                     .zip(per_authenticator_checked_inputs.iter())
                     .find(|(move_authenticator, _)| move_authenticator.address() == address)
-                    .map(|(_, (_, auth_fun_ref))| auth_fun_ref.clone())
+                    .map(|(_, (_, function_ref))| function_ref.authenticator_function_ref.clone())
             });
 
         // Filter the authenticators and their checked inputs down to those that must
@@ -1461,18 +1582,13 @@ impl AuthorityState {
             let authenticators = move_authenticators
                 .into_iter()
                 .zip(per_authenticator_checked_inputs)
-                .map(
-                    |(
-                        move_authenticator,
-                        (authenticator_checked_input_objects, authenticator_function_ref),
-                    )| {
-                        (
-                            move_authenticator.to_owned(),
-                            authenticator_function_ref,
-                            authenticator_checked_input_objects,
-                        )
-                    },
-                )
+                .map(|(move_authenticator, (input_objects, function_ref))| {
+                    MoveAuthenticatorForExecution {
+                        authenticator: move_authenticator.to_owned(),
+                        function_ref,
+                        input_objects,
+                    }
+                })
                 .collect();
             self.authenticate_before_consensus(
                 epoch_store,
@@ -1514,11 +1630,7 @@ impl AuthorityState {
         epoch_store: &Arc<AuthorityPerEpochStore>,
         transaction: &VerifiedTransaction,
         gas_status: IotaGasStatus,
-        authenticators: Vec<(
-            MoveAuthenticator,
-            AuthenticatorFunctionRef,
-            CheckedInputObjects,
-        )>,
+        authenticators: Vec<MoveAuthenticatorForExecution>,
         function_refs: (
             Option<AuthenticatorFunctionRef>,
             Option<AuthenticatorFunctionRef>,
@@ -1528,7 +1640,7 @@ impl AuthorityState {
         let (kind, signer, gas_data) = tx.execution_parts();
         let input_objects: Vec<_> = authenticators
             .iter()
-            .map(|(_, _, input_objects)| input_objects)
+            .map(|authenticator| &authenticator.input_objects)
             .collect();
         let aggregated_authenticator_input_objects =
             iota_transaction_checks::aggregate_authenticator_input_objects(&input_objects)?;
@@ -1544,28 +1656,39 @@ impl AuthorityState {
             sponsor_authenticator_function_ref,
         };
 
-        let (_gas_status, result) = epoch_store.executor().authenticate_transaction(
-            self.get_backing_store().as_ref(),
-            epoch_store.protocol_config(),
-            self.metrics.limits_metrics.clone(),
-            epoch_store.get_chain_identifier(),
-            &epoch_store.epoch_start_config().epoch_data().epoch_id(),
-            epoch_store
-                .epoch_start_config()
-                .epoch_data()
-                .epoch_start_timestamp(),
-            gas_data,
-            gas_status,
-            authenticators,
-            aggregated_authenticator_input_objects,
-            kind,
-            signer,
-            transaction.digest().to_owned(),
-            auth_context_data,
-            &mut None,
-        );
+        let backing_store = self.get_backing_store();
+        // The authenticators get their own inputs alone: the transaction's
+        // are read only by the body, which does not run here.
+        let (_gas_status, result) = epoch_store
+            .executor()
+            .authenticate_transaction(
+                backing_store.as_ref(),
+                epoch_store.protocol_config(),
+                self.metrics.limits_metrics.clone(),
+                false, // expensive_checks
+                epoch_store.get_chain_identifier(),
+                &epoch_store.epoch_start_config().epoch_data().epoch_id(),
+                epoch_store
+                    .epoch_start_config()
+                    .epoch_data()
+                    .epoch_start_timestamp(),
+                gas_data,
+                gas_status,
+                MoveAuthenticatorsForExecution::Resolved(authenticators),
+                aggregated_authenticator_input_objects,
+                kind,
+                signer,
+                transaction.digest().to_owned(),
+                auth_context_data,
+                &mut None,
+            )
+            .into_authentication_result();
         result.map_err(|error| {
-            self.authentication_failure(tx, epoch_store.epoch(), move_authentication_failure(error))
+            self.authentication_failure(
+                tx,
+                epoch_store.epoch(),
+                move_authentication_failure(&error),
+            )
         })
     }
 
@@ -1865,7 +1988,7 @@ impl AuthorityState {
         epoch_store: &Arc<AuthorityPerEpochStore>,
     ) -> IotaResult<VerifiedSignedTransaction> {
         // Ensure that validator cannot reconfigure while we are signing the tx
-        let _execution_lock = self.execution_lock_for_signing()?;
+        let _execution_lock = self.execution_lock_for_signing(epoch_store)?;
 
         let owned_objects = self
             .handle_transaction_validation_checks(
@@ -1917,7 +2040,7 @@ impl AuthorityState {
         debug!("handle_transaction");
 
         // Ensure an idempotent answer.
-        if let Some((_, status)) = self.get_transaction_status(&tx_digest, epoch_store)? {
+        if let Some(status) = self.get_transaction_status_in_epoch(&tx_digest, epoch_store)? {
             return Ok(HandleTransactionResponse { status });
         }
 
@@ -1950,11 +2073,29 @@ impl AuthorityState {
             // In that case, we could still return Ok to avoid showing confusing errors.
             Err(err) => Ok(HandleTransactionResponse {
                 status: self
-                    .get_transaction_status(&tx_digest, epoch_store)?
-                    .ok_or(err)?
-                    .1,
+                    .get_transaction_status_in_epoch(&tx_digest, epoch_store)?
+                    .ok_or(err)?,
             }),
         }
+    }
+
+    /// Returns the status of the transaction as seen from `epoch_store`,
+    /// while holding the execution lock so that the node cannot change epoch
+    /// during the read.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::execution_lock_for_signing`], plus any error from
+    /// reading the transaction status.
+    fn get_transaction_status_in_epoch(
+        &self,
+        tx_digest: &TransactionDigest,
+        epoch_store: &Arc<AuthorityPerEpochStore>,
+    ) -> IotaResult<Option<TransactionStatus>> {
+        let _execution_lock = self.execution_lock_for_signing(epoch_store)?;
+        Ok(self
+            .get_transaction_status(tx_digest, epoch_store)?
+            .map(|(_, status)| status))
     }
 
     pub fn check_system_overload_at_signing(&self) -> bool {
@@ -2260,7 +2401,7 @@ impl AuthorityState {
         // same transaction, so check if the effects have already been written.
         if let Some(effects) = self
             .get_transaction_cache_reader()
-            .try_get_executed_effects(tx_digest)?
+            .try_get_executed_effects_since_epoch(transaction.epoch(), tx_digest)?
         {
             if let Some(expected_effects_digest_inner) = execution_env.expected_effects_digest {
                 assert_eq!(
@@ -2673,17 +2814,10 @@ impl AuthorityState {
         let _metrics_guard = self.metrics.commit_certificate_latency.start_timer();
 
         let tx_digest = transaction.digest();
-        if let (
-            Some(record),
-            ExecutionStatus::Failure {
-                error:
-                    ExecutionErrorKind::ExecutionCanceledDueToSharedObjectCongestion { .. }
-                    | ExecutionErrorKind::ExecutionCanceledDueToSharedObjectCongestionV2 { .. }
-                    | ExecutionErrorKind::ExecutionCanceledDueToExecutionWorkerCongestion { .. },
-                ..
-            },
-        ) = (&attestation_record, effects.status())
-        {
+        if let (Some(record), Some(reason)) = (
+            &attestation_record,
+            cancellation_metric_label(effects.status()),
+        ) {
             // The attestor is an authority index, which does not name the same
             // validator across epochs.
             let hostname = epoch_store.hostname_by_authority_index(u32::from(record.attestor));
@@ -2691,7 +2825,7 @@ impl AuthorityState {
             if let Some(hostname) = hostname {
                 self.metrics
                     .cancelled_attested_transactions
-                    .with_label_values(&[hostname, &charged.to_string()])
+                    .with_label_values(&[hostname, &charged.to_string(), reason])
                     .inc();
             }
             debug!(
@@ -2699,7 +2833,8 @@ impl AuthorityState {
                 attestor = record.attestor,
                 ?hostname,
                 charged,
-                "attested transaction cancelled for congestion"
+                reason,
+                "attested transaction cancelled at sequencing"
             );
         }
         let input_object_count = inner_temporary_store.input_objects.len();
@@ -2807,6 +2942,7 @@ impl AuthorityState {
             AttestationVerdict::Inaccurate => "inaccurate",
             AttestationVerdict::Refuted { .. } => "refuted",
             AttestationVerdict::Undecided => "undecided",
+            AttestationVerdict::ValidAfterRerun { .. } => "valid_after_rerun",
         };
         self.metrics
             .attestation_verdicts_total
@@ -3158,45 +3294,81 @@ impl AuthorityState {
                 None => MoveAuthenticatorsForExecution::Resolved(resolved_authenticators),
             };
 
+            let authenticated = epoch_store.executor().authenticate_transaction(
+                backing_store,
+                protocol_config,
+                self.metrics.limits_metrics.clone(),
+                self.config
+                    .expensive_safety_check_config
+                    .enable_deep_per_tx_iota_conservation_check(),
+                epoch_store.get_chain_identifier(),
+                &epoch_id,
+                epoch_start_timestamp,
+                gas_data,
+                gas_status,
+                authenticators,
+                authenticator_and_tx_checked_input_objects,
+                kind,
+                signer,
+                tx_digest,
+                auth_context_data,
+                &mut None,
+            );
+
+            // Only an attested transaction whose authentication failed is
+            // judged, on the authentication error itself rather than on the
+            // status in the effects, which the body's own checks may replace.
+            // The answer goes both to the engine and to the record.
+            let blame = match (
+                &attestation_verdict_context,
+                authenticated.authentication_result(),
+            ) {
+                (Some(context), Err(error)) => {
+                    Some(context.decide_authentication_failure_blame(error.kind()))
+                }
+                _ => None,
+            };
+
             // Whether the gas owner pays for a failed authentication: the judge
             // answers for an attested transaction, the certified record when
             // executing from a checkpoint, and the engine decides otherwise.
-            // The judge's answer is kept for the record.
-            let blame = Cell::new(None);
-            let judge_decides;
-            let record_decides;
-            let gas_owner_pays: Option<&dyn Fn(&ExecutionErrorKind) -> bool> =
-                match (attestation, &attestation_verdict_context) {
-                    (AttestationSource::Attestation { .. }, Some(context)) => {
-                        judge_decides = |kind: &ExecutionErrorKind| {
-                            let answer = context.decide_authentication_failure_blame(kind);
-                            blame.set(Some(answer));
-
-                            answer == attestation_verdict::AuthenticationFailureBlame::Account
-                        };
-                        Some(&judge_decides)
-                    }
-                    (AttestationSource::Certified(record), _)
-                        if protocol_config.enable_validator_attestation() =>
-                    {
-                        // Only the records other than `Valid` are certified, and
-                        // consensus requires an attestation on every user
-                        // transaction while the flag is on, so no record means
-                        // the attestation was valid. The gas owner pays unless
-                        // the judge blamed the attestor or could not decide.
-                        let pays = !matches!(
-                            record,
-                            Some(AttestationRecord {
-                                verdict: AttestationVerdict::Refuted { .. }
-                                    | AttestationVerdict::Undecided,
-                                ..
-                            })
-                        );
-                        record_decides = move |_: &ExecutionErrorKind| pays;
-                        Some(&record_decides)
-                    }
-                    _ => None,
-                };
+            let gas_owner_pays = match attestation {
+                AttestationSource::Attestation { .. } => blame.map(|blame| match blame {
+                    attestation_verdict::AuthenticationFailureBlame::Account {
+                        rerun_computation_units,
+                    } => GasOwnerPays::Yes {
+                        rerun_computation_units,
+                    },
+                    attestation_verdict::AuthenticationFailureBlame::Attestor { .. }
+                    | attestation_verdict::AuthenticationFailureBlame::Undecided
+                    | attestation_verdict::AuthenticationFailureBlame::Nobody => GasOwnerPays::No,
+                }),
+                AttestationSource::Certified(record)
+                    if protocol_config.enable_validator_attestation() =>
+                {
+                    // Only the records other than `Valid` are certified, and
+                    // consensus requires an attestation on every user
+                    // transaction while the flag is on, so no record means
+                    // the attestation was valid. The gas owner pays unless
+                    // the judge blamed the attestor or could not decide,
+                    // and pays for the judge's re-run when the record
+                    // certifies one that passed.
+                    Some(match record.map(|record| record.verdict) {
+                        Some(
+                            AttestationVerdict::Refuted { .. } | AttestationVerdict::Undecided,
+                        ) => GasOwnerPays::No,
+                        Some(AttestationVerdict::ValidAfterRerun { units }) => GasOwnerPays::Yes {
+                            rerun_computation_units: units,
+                        },
+                        Some(AttestationVerdict::Valid | AttestationVerdict::Inaccurate) | None => {
+                            GasOwnerPays::Yes {
+                                rerun_computation_units: 0,
+                            }
+                        }
+                    })
+                }
+                AttestationSource::Unattested | AttestationSource::Certified(_) => None,
+            };
 
             let (
                 inner_temp_store,
@@ -3205,42 +3377,11 @@ impl AuthorityState {
                 _timings,
                 execution_error_opt,
                 authentication_error,
-            ) = epoch_store
-                .executor()
-                .authenticate_then_execute_transaction_to_effects(
-                    backing_store,
-                    protocol_config,
-                    self.metrics.limits_metrics.clone(),
-                    self.config
-                        .expensive_safety_check_config
-                        .enable_deep_per_tx_iota_conservation_check(),
-                    self.config.certificate_deny_config.certificate_deny_set(),
-                    epoch_store.get_chain_identifier(),
-                    &epoch_id,
-                    epoch_start_timestamp,
-                    gas_data,
-                    gas_status,
-                    authenticators,
-                    authenticator_and_tx_checked_input_objects,
-                    gas_owner_pays,
-                    kind,
-                    signer,
-                    tx_digest,
-                    auth_context_data,
-                    &mut None,
-                );
-            // Only an attested transaction whose authentication failed is
-            // judged, on the authentication error itself: the body's own
-            // checks may have replaced it in the effects. A failure the engine
-            // did not ask the judge about is judged here, for the record.
-            let blame = blame.get().or_else(|| {
-                match (&attestation_verdict_context, &authentication_error) {
-                    (Some(context), Some(kind)) => {
-                        Some(context.decide_authentication_failure_blame(kind))
-                    }
-                    _ => None,
-                }
-            });
+            ) = authenticated.execute_to_effects(
+                self.config.certificate_deny_config.certificate_deny_set(),
+                gas_owner_pays,
+                &mut None,
+            );
             let outcome = attestation_verdict::ExecutionOutcome {
                 blame,
                 consumed_units: attestation_verdict::consumed_units(gas_status),
@@ -3253,9 +3394,13 @@ impl AuthorityState {
             (inner_temp_store, effects, execution_error_opt, outcome)
         };
 
-        if let Some(fault) = claimed_before_execution
-            .and_then(|claimed_before| claim_execution_fault(claimed_before, effects.status()))
-        {
+        if let Some(fault) = claimed_before_execution.and_then(|claimed_before| {
+            claim_execution_fault(
+                claimed_before,
+                effects.status(),
+                protocol_config.allow_claim_account_after_failed_claim(),
+            )
+        }) {
             debug_fatal!(
                 "ClaimAccount {tx_digest} of {} {fault} (status: {:?})",
                 tx.sender(),
@@ -3329,6 +3474,11 @@ impl AuthorityState {
     /// `VmChecks::Disabled` relaxes the checks around entry functions and
     /// argument values (a dev inspect). Both report the per-command return
     /// values in [`SimulateTransactionResult::execution_result`].
+    ///
+    /// A dry run also checks the sender against the coin deny list, as
+    /// admission does, and rejects the transaction with
+    /// [`UserInputError::AddressDeniedForCoin`] or
+    /// [`UserInputError::CoinTypeGlobalPause`]; a dev inspect skips that check.
     ///
     /// Under either `checks`, the simulation fills in whatever gas the
     /// transaction leaves unset, so that a caller with no gas to declare can
@@ -3492,6 +3642,20 @@ impl AuthorityState {
             false,
             InputCheckRules::from(checks),
         )?;
+
+        // Admission checks the sender against the coin deny list, and execution
+        // does not check the sender against the coins among the inputs, so a
+        // dry run makes the same check as admission. A dev inspect skips this
+        // check along with the input checks of `InputCheckRules::RELAXED_UNSAFE`.
+        if checks.enabled() {
+            check_coin_deny_list_v1(
+                transaction.sender(),
+                checked_input_objects.inner(),
+                &receiving_objects,
+                &Vec::new(),
+                &self.get_object_store(),
+            )?;
+        }
 
         // Create a new executor for the simulation
         let executor = iota_execution::executor(
@@ -3788,13 +3952,16 @@ impl AuthorityState {
                 .num_latest_epoch_dbs_to_retain,
         )
         .await;
-        let object_retention = ObjectRetention::new(
+        let object_retention = Arc::new(ObjectRetention::new(
             checkpoint_store
                 .get_highest_executed_checkpoint_seq_number()
                 .ok()
                 .flatten()
                 .unwrap_or_default(),
-        );
+        ));
+        if let Some(indexes) = &rpc_indexes_store {
+            indexes.set_object_retention(object_retention.clone());
+        }
         let num_epochs_to_retain = config.authority_store_pruning_config.num_epochs_to_retain;
         if epoch_store.committee().authority_exists(&name)
             && num_epochs_to_retain > 0
@@ -4005,10 +4172,24 @@ impl AuthorityState {
     /// finished handling the signing request. Otherwise, in-memory lock
     /// state could be cleared (by `ObjectLocks::clear_cached_locks`)
     /// while we are attempting to acquire locks for the transaction.
-    pub fn execution_lock_for_signing(&self) -> IotaResult<ExecutionLockReadGuard<'_>> {
-        self.execution_lock
+    ///
+    /// # Errors
+    ///
+    /// Returns `ValidatorHaltedAtEpochEnd` if the node is changing epoch, or
+    /// if `epoch_store` is not the epoch the node is executing.
+    pub fn execution_lock_for_signing(
+        &self,
+        epoch_store: &AuthorityPerEpochStore,
+    ) -> IotaResult<ExecutionLockReadGuard<'_>> {
+        let lock = self
+            .execution_lock
             .try_read()
-            .map_err(|_| IotaError::ValidatorHaltedAtEpochEnd)
+            .map_err(|_| IotaError::ValidatorHaltedAtEpochEnd)?;
+        if *lock == epoch_store.epoch() {
+            Ok(lock)
+        } else {
+            Err(IotaError::ValidatorHaltedAtEpochEnd)
+        }
     }
 
     pub async fn execution_lock_for_reconfiguration(&self) -> ExecutionLockWriteGuard<'_> {
@@ -5142,6 +5323,7 @@ impl AuthorityState {
         owner: Address,
         // If `Some`, the query will start from the next item after the specified cursor
         cursor: Option<&OwnedObjectCursor>,
+        snapshot: Option<PageSnapshotRef>,
         limit: usize,
         filter: Option<IotaObjectDataFilter>,
         max_read: usize,
@@ -5150,6 +5332,7 @@ impl AuthorityState {
         indexes.get_owner_objects(
             owner,
             cursor,
+            snapshot,
             limit,
             filter,
             max_read,
@@ -5158,7 +5341,8 @@ impl AuthorityState {
     }
 
     /// One page of `owner`'s coins in the owner index's order, of
-    /// `coin_type` alone when it is given. The returned type tag is the
+    /// `coin_type` alone when it is given; see
+    /// [`RpcIndexesStore::get_owned_coins`]. The returned type tag is the
     /// coin's own `T`, not the `Coin<T>` the object carries.
     #[instrument(level = "trace", skip_all)]
     pub fn get_owned_coins_page(
@@ -5166,15 +5350,19 @@ impl AuthorityState {
         owner: Address,
         // If `Some`, the query will start from the next item after the specified cursor
         cursor: Option<&OwnedObjectCursor>,
+        snapshot: Option<PageSnapshotRef>,
         coin_type: Option<TypeTag>,
         limit: usize,
-    ) -> IotaResult<Vec<(TypeTag, ObjectId, CoinInfo, OwnedObjectCursor)>> {
+        max_read: usize,
+    ) -> IotaResult<OwnedCoinsPage> {
         let indexes = self.require_jsonrpc_indexes()?;
         indexes.get_owned_coins(
             owner,
             cursor,
+            snapshot,
             coin_type,
             limit,
+            max_read,
             &self.object_store_with_historic_fallback(),
         )
     }
@@ -7227,18 +7415,6 @@ impl AuthorityState {
         // `is_execute_transaction_to_effects` is true (attest_transaction), the
         // gas budget is metered for full execution; otherwise (signing) it only
         // covers authentication.
-        //
-        // Only the attest_transaction path consumes the raw per-authenticator
-        // inputs from `ValidationOutputs` (to recover each
-        // `AuthenticatorFunctionRefForExecution`);
-        // `handle_transaction_validation_checks` discards them. So only clone
-        // for the output when we actually need it, and move the original into
-        // the input check otherwise.
-        let per_authenticator_inputs_for_output = if is_execute_transaction_to_effects {
-            per_authenticator_inputs.clone()
-        } else {
-            Vec::new()
-        };
         let (gas_status, tx_checked_input_objects, per_authenticator_checked_inputs) = self
             .check_transaction_inputs_for_validation(
                 protocol_config,
@@ -7272,7 +7448,7 @@ impl AuthorityState {
                 deny_config,
                 per_authenticator_checked_inputs
                     .iter()
-                    .map(|(_, authenticator_function_ref)| authenticator_function_ref),
+                    .map(|(_, function_ref)| &function_ref.authenticator_function_ref),
                 self.get_backing_package_store().as_ref(),
             )?;
         }
@@ -7294,7 +7470,6 @@ impl AuthorityState {
         )?;
 
         Ok(ValidationOutputs {
-            per_authenticator_inputs: per_authenticator_inputs_for_output,
             move_authenticators,
             gas_status,
             tx_checked_input_objects,
@@ -7394,7 +7569,7 @@ impl AuthorityState {
     ) -> IotaResult<(
         IotaGasStatus,
         CheckedInputObjects,
-        Vec<(CheckedInputObjects, AuthenticatorFunctionRef)>,
+        Vec<(CheckedInputObjects, AuthenticatorFunctionRefForExecution)>,
     )> {
         let authenticator_gas_budget = if move_authenticators.is_empty() {
             0
@@ -7425,10 +7600,7 @@ impl AuthorityState {
                     let signer = move_authenticator.address();
 
                     // Make sure the signer is a Move account.
-                    let AuthenticatorFunctionRefForExecution {
-                        authenticator_function_ref,
-                        ..
-                    } = self.check_move_account_for_validation(
+                    let function_ref = self.check_move_account_for_validation(
                         auth_account_object_id,
                         auth_account_object_seq_number,
                         auth_account_object_digest,
@@ -7443,10 +7615,7 @@ impl AuthorityState {
                             authenticator_input_objects,
                         )?;
 
-                    Ok((
-                        authenticator_checked_input_objects,
-                        authenticator_function_ref,
-                    ))
+                    Ok((authenticator_checked_input_objects, function_ref))
                 },
             )
             .collect::<IotaResult<Vec<_>>>()?;
@@ -8162,7 +8331,7 @@ impl From<MoveAccountCheckError> for IotaError {
 /// Move authentication failed with `error`, unless
 /// [`AuthorityState::authentication_failure`] gives its transaction
 /// dependency's error instead.
-fn move_authentication_failure(error: ExecutionError) -> IotaError {
+fn move_authentication_failure(error: &ExecutionError) -> IotaError {
     IotaError::MoveAuthenticatorExecutionFailure {
         error: error.to_string(),
     }
@@ -8172,21 +8341,41 @@ fn move_authentication_failure(error: ExecutionError) -> IotaError {
 /// latest state recorded its address as claimed before it ran; `None` when
 /// nothing did.
 ///
-/// Post-consensus validation keeps one claim per address, and a kept claim
-/// locks its address until the epoch ends, so a claim must find its address
-/// unclaimed and must create the account. Both hold whatever order this node
-/// executes claims in: a second claim of an address is never kept in the
-/// epoch of the first, and every node executes an epoch's transactions before
-/// the next epoch's. A denial by this node's own certificate deny list is not
-/// counted.
+/// Without `claimable_after_failed_claims`, post-consensus validation keeps
+/// one claim per address, and a kept claim locks its address until the epoch
+/// ends, so a claim must find its address unclaimed and must create the
+/// account. Both hold whatever order this node executes claims in: a second
+/// claim of an address is never kept in the epoch of the first, and every
+/// node executes an epoch's transactions before the next epoch's.
+///
+/// With `claimable_after_failed_claims` (the protocol config's
+/// `allow_claim_account_after_failed_claim`), a claim is kept after the
+/// claims kept before it in the epoch failed. So a claim cancelled
+/// at sequencing is no fault, and neither is a failed claim that finds its
+/// address claimed: this node may execute the later claim first. Two claims
+/// of one address that both succeed stay a fault.
+///
+/// A denial by this node's own certificate deny list is never counted.
 pub(crate) fn claim_execution_fault(
     claimed_before: bool,
     status: &ExecutionStatus,
+    claimable_after_failed_claims: bool,
 ) -> Option<&'static str> {
+    let cancelled = matches!(
+        status,
+        ExecutionStatus::Failure {
+            error:
+                iota_sdk_types::ExecutionError::ExecutionCanceledDueToExecutionWorkerCongestion { .. },
+            ..
+        }
+    );
     if claimed_before {
+        if claimable_after_failed_claims && !status.is_success() {
+            return None;
+        }
         return Some(
             "executed although its address was already claimed: post-consensus validation keeps \
-             one claim per address",
+             no claim of an address after one that succeeded",
         );
     }
     match status {
@@ -8195,6 +8384,11 @@ pub(crate) fn claim_execution_fault(
             error: iota_sdk_types::ExecutionError::CertificateDenied,
             ..
         } => None,
+        _ if claimable_after_failed_claims && cancelled => None,
+        _ if claimable_after_failed_claims => Some(
+            "did not create its account although it was not cancelled at sequencing: \
+             post-consensus validation keeps only a claim that can execute",
+        ),
         _ => Some(
             "did not create its account, so its address can neither be claimed again nor sign \
              with a plain signature until the epoch ends",

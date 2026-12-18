@@ -52,8 +52,6 @@ pub struct Config {
     pub boot_counter: u64,
     pub clock_drift: BlockTimestampMs,
     pub protocol_config: ProtocolConfig,
-    /// Last processed commit index for persistent DB restarts
-    pub last_processed_commit: CommitIndex,
 }
 
 pub struct AuthorityNode {
@@ -98,7 +96,6 @@ impl AuthorityNode {
         let mut config = self.config.clone();
         config.boot_counter = current_boot_counter;
         config.db_dir = self.db_dir.lock().clone();
-        config.last_processed_commit = last_processed;
 
         let (commit_sender, commit_receiver) = unbounded_channel("consensus_output");
         let commit_consumer = CommitConsumer::new(commit_sender, last_processed);
@@ -403,7 +400,6 @@ pub async fn make_authority(config: Config, commit_consumer: CommitConsumer) -> 
         boot_counter,
         clock_drift,
         protocol_config,
-        last_processed_commit: _,
     } = config;
 
     let registry = Registry::new();

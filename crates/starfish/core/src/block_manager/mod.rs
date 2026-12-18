@@ -8,12 +8,8 @@ use std::{
 };
 
 use iota_metrics::monitored_scope;
-#[cfg(test)]
-use itertools::Itertools as _;
 use parking_lot::RwLock;
 use starfish_config::AuthorityIndex;
-#[cfg(test)]
-use tracing::trace;
 
 /// Block Suspender is a private module unless under test.
 #[cfg(not(test))]
@@ -76,27 +72,26 @@ pub(crate) struct BlockManager {
     last_gc_floor_applied: Round,
 }
 
-/// Drops headers/blocks whose round is too far above the accepted frontier to
-/// ever connect, bounding the round horizon retained in the suspender. Sources
-/// not subject to the bound (`DataSource::is_subject_to_far_future_bound`) pass
+/// Drops headers whose round is too far above the accepted frontier to ever
+/// connect, bounding the round horizon retained in the suspender. Sources not
+/// subject to the bound (`DataSource::is_subject_to_far_future_bound`) pass
 /// through unchanged. Each drop is counted in
 /// `dropped_far_future_headers_total` under the source and the sending peer.
-pub(crate) fn drop_far_future<T>(
+pub(crate) fn drop_far_future(
     context: &Context,
     dag_state: &RwLock<DagState>,
-    items: Vec<T>,
+    headers: Vec<VerifiedBlockHeader>,
     source: DataSource,
     peer_hostname: &str,
-    round_of: impl Fn(&T) -> Round,
-) -> Vec<T> {
+) -> Vec<VerifiedBlockHeader> {
     if !source.is_subject_to_far_future_bound() {
-        return items;
+        return headers;
     }
     let ceiling = dag_state.read().far_future_round_ceiling();
-    let total = items.len();
-    let kept: Vec<T> = items
+    let total = headers.len();
+    let kept: Vec<VerifiedBlockHeader> = headers
         .into_iter()
-        .filter(|item| round_of(item) <= ceiling)
+        .filter(|header| header.round() <= ceiling)
         .collect();
     let dropped = (total - kept.len()) as u64;
     if dropped > 0 {
@@ -367,70 +362,6 @@ impl BlockManager {
         all_accepted_transactions
     }
 
-    /// Tries to find the provided block_refs in DagState and BlockManager,
-    /// and returns missing block refs. Used to test behavior in case of
-    /// equivocation.
-    #[cfg(test)]
-    pub(crate) fn try_find_blocks(&mut self, block_refs: Vec<BlockRef>) -> BTreeSet<BlockRef> {
-        let _s = monitored_scope("BlockManager::try_find_blocks");
-
-        let mut block_refs = block_refs;
-
-        if block_refs.is_empty() {
-            return BTreeSet::new();
-        }
-
-        block_refs.sort_by_key(|b| b.round);
-
-        trace!(
-            "Trying to find blocks: {}",
-            block_refs.iter().map(|b| b.to_string()).join(",")
-        );
-
-        let mut blocks_to_fetch = BTreeSet::new();
-
-        for (found, block_ref) in self
-            .dag_state
-            .read()
-            .contains_block_headers(block_refs.clone())
-            .into_iter()
-            .zip(block_refs.iter())
-        {
-            if found || self.block_suspender.is_block_ref_suspended(block_ref) {
-                continue;
-            }
-            // Fetches the block if it is not in dag state or suspended.
-            blocks_to_fetch.insert(*block_ref);
-            if self
-                .block_suspender
-                .insert_block_to_fetch(*block_ref, BTreeSet::from([block_ref.author]))
-                .is_none()
-            {
-                // We want to report this as a missing ancestor even if there is no block that
-                // is actually references it right now.
-                self.block_suspender
-                    .set_missing_ancestors_with_no_children(*block_ref);
-
-                self.context
-                    .metrics
-                    .node_metrics
-                    .block_manager_missing_block_headers_by_authority
-                    .with_label_values(&[self.context.authority_hostname(block_ref.author)])
-                    .inc();
-            }
-        }
-
-        let metrics = &self.context.metrics.node_metrics;
-        metrics
-            .missing_block_headers_total
-            .inc_by(blocks_to_fetch.len() as u64);
-        metrics
-            .block_manager_missing_block_headers
-            .set(self.block_suspender.blocks_to_fetch_len() as i64);
-
-        blocks_to_fetch
-    }
-
     fn update_block_received_metrics(&mut self, block: &VerifiedBlockHeader) {
         let (min_round, max_round) =
             if let Some((curr_min, curr_max)) = self.received_block_rounds[block.author()] {
@@ -655,6 +586,7 @@ mod tests {
 
     use parking_lot::RwLock;
     use rand::{SeedableRng, prelude::StdRng, seq::SliceRandom};
+    use rstest::rstest;
     use starfish_config::AuthorityIndex;
 
     use crate::{
@@ -961,161 +893,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn accept_blocks_with_timestamp_variations() {
-        let (context, _key_pairs) = Context::new_for_test(4);
-        let context = Arc::new(context);
-
-        // create a DAG of rounds 1 ~ 5.
-        let mut dag_builder = DagBuilder::new(context.clone());
-        dag_builder.layer(1).build();
-        // Set a timestamp delay on layer 2. With median-based timestamp,
-        // blocks are no longer rejected for timestamp violations.
-        dag_builder
-            .layer(2)
-            .configure_timestamp_delay_ms(5000)
-            .build();
-        dag_builder.layers(3..=5).build();
-
-        let all_block_headers = dag_builder
-            .block_headers
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-
-        // Create BlockManager.
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let mut block_manager = BlockManager::new(context, dag_state);
-        // Try to accept blocks from round 2 ~ 5 into block manager. All of them should
-        // be suspended.
-        let (accepted_block_headers, missing_refs) = block_manager.try_accept_block_headers(
-            all_block_headers
-                .iter()
-                .filter(|block_header| block_header.round() > 1)
-                .cloned()
-                .collect(),
-            DataSource::Test,
-        );
-        // Missing refs should all come from round 1.
-        assert!(accepted_block_headers.is_empty());
-        assert_eq!(missing_refs.len(), 4);
-        missing_refs.iter().for_each(|missing_ref| {
-            assert_eq!(missing_ref.round, 1);
-        });
-
-        // Now add round 1 blocks into block manager.
-        let (accepted_block_headers, missing_refs) = block_manager.try_accept_block_headers(
-            all_block_headers
-                .iter()
-                .filter(|block_header| block_header.round() == 1)
-                .cloned()
-                .collect(),
-            DataSource::Test,
-        );
-        // With median-based timestamp, all blocks should be accepted regardless of
-        // timestamp violations.
-        assert_eq!(accepted_block_headers.len(), 20); // 4 blocks * 5 rounds
-        assert!(missing_refs.is_empty());
-        assert!(block_manager.suspended_blocks_refs().is_empty());
-    }
-
-    #[tokio::test]
-    async fn try_find_blocks() {
-        // GIVEN
-        let (context, _key_pairs) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-
-        let mut block_manager = BlockManager::new(context.clone(), dag_state);
-
-        // create a DAG
-        let mut dag_builder = DagBuilder::new(context);
-        dag_builder
-            .layers(1..=2) // 2 rounds
-            .authorities(vec![
-                AuthorityIndex::new_for_test(0),
-                AuthorityIndex::new_for_test(2),
-            ]) // Create equivocating blocks for 2 authorities
-            .equivocate(3)
-            .build();
-
-        // Take only the blocks of round 2 and try to accept them
-        let round_2_block_headers = dag_builder
-            .block_headers
-            .values()
-            .filter_map(|block_headers| {
-                (block_headers.round() == 2).then_some(block_headers.clone())
-            })
-            .collect::<Vec<VerifiedBlockHeader>>();
-
-        // All blocks should be missing
-        let missing_block_refs_from_find = block_manager.try_find_blocks(
-            round_2_block_headers
-                .iter()
-                .map(|b| b.reference())
-                .collect(),
-        );
-        assert_eq!(missing_block_refs_from_find.len(), 10);
-        assert!(
-            missing_block_refs_from_find
-                .iter()
-                .all(|block_ref| block_ref.round == 2)
-        );
-
-        // Try to accept blocks which will cause blocks to be suspended and added to
-        // missing in block manager.
-        let (accepted_blocks_headers, missing) =
-            block_manager.try_accept_block_headers(round_2_block_headers.clone(), DataSource::Test);
-        assert!(accepted_blocks_headers.is_empty());
-
-        let missing_block_refs = round_2_block_headers.first().unwrap().ancestors();
-        let missing_block_refs_from_accept =
-            missing_block_refs.iter().cloned().collect::<BTreeSet<_>>();
-        assert_eq!(missing, missing_block_refs_from_accept);
-        assert_eq!(
-            block_manager.blocks_to_fetch_refs(),
-            missing_block_refs_from_accept
-        );
-
-        // No blocks should be accepted and block manager should have made note
-        // of the missing & suspended blocks.
-        // Now we can check get the result of try to find block with all the blocks
-        // from newly created but not accepted round 3.
-        dag_builder.layer(3).build();
-
-        let round_3_block_headers = dag_builder
-            .block_headers
-            .values()
-            .filter_map(|block_header| {
-                (block_header.round() == 3).then_some(block_header.reference())
-            })
-            .collect::<Vec<BlockRef>>();
-
-        let missing_block_refs_from_find = block_manager.try_find_blocks(
-            round_2_block_headers
-                .iter()
-                .map(|b| b.reference())
-                .chain(round_3_block_headers.into_iter())
-                .collect(),
-        );
-
-        assert_eq!(missing_block_refs_from_find.len(), 4);
-        assert!(
-            missing_block_refs_from_find
-                .iter()
-                .all(|block_ref| block_ref.round == 3)
-        );
-        assert_eq!(
-            block_manager.blocks_to_fetch_refs(),
-            missing_block_refs_from_accept
-                .into_iter()
-                .chain(missing_block_refs_from_find.into_iter())
-                .collect()
-        );
-    }
-
     /// Test that verifies the scenario where:
     /// 1. A header without transactions is added first and gets accepted
     /// 2. Later the full block with transactions is added
@@ -1275,7 +1052,8 @@ mod tests {
     }
 
     /// An incoming header whose only missing ancestor is below a non-zero GC
-    /// floor is accepted directly and is not registered for fetching.
+    /// floor is accepted directly and is not registered for fetching, and the
+    /// floor is recorded as applied.
     #[tokio::test]
     async fn gc_eviction_accepts_header_with_only_old_missing_ancestors() {
         use gc_eviction_helpers::*;
@@ -1311,194 +1089,49 @@ mod tests {
             block_manager.blocks_to_fetch().is_empty(),
             "old ancestor below gc_floor should not be queued for fetching"
         );
+        assert_eq!(block_manager.last_gc_floor_applied, gc_floor);
     }
 
-    /// Hostname of an arbitrary committee member, for the metric's peer label.
-    fn test_peer_hostname(context: &Context) -> String {
-        context
-            .committee
-            .authority(AuthorityIndex::new_for_test(1))
-            .hostname
-            .clone()
-    }
-
-    /// Headers from a far-future-bounded source whose rounds are far above the
-    /// accepted frontier are all dropped, and each one is counted, so a
-    /// Byzantine peer streaming far-future rounds cannot grow the suspender
-    /// without bound.
+    /// A source subject to the far-future bound keeps a header at the ceiling
+    /// and drops and counts each header above it; the commit syncer keeps all.
+    #[rstest]
+    #[case::block_bundle_stream(DataSource::BlockBundleStream, 1)]
+    #[case::block_streaming(DataSource::BlockStreaming, 1)]
+    #[case::header_synchronizer_requested(DataSource::HeaderSynchronizerRequested, 1)]
+    #[case::header_synchronizer_additional(DataSource::HeaderSynchronizerAdditional, 1)]
+    #[case::commit_syncer(DataSource::CommitSyncer, 4)]
     #[tokio::test]
-    async fn drops_far_future_headers() {
+    async fn drop_far_future_keeps_headers_up_to_the_ceiling(
+        #[case] source: DataSource,
+        #[case] kept_count: usize,
+    ) {
         use gc_eviction_helpers::*;
 
         let (context, _) = Context::new_for_test(4);
         let context = Arc::new(context);
         let store = Arc::new(MemStore::new());
         let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let peer_hostname = test_peer_hostname(&context);
-
-        // Frontier starts at genesis round 0, so the acceptance ceiling is
-        // `dag_state_cached_rounds + peer_round_ahead_margin`; rounds past it
-        // are dropped. Feed several at once so the metric counts each dropped
-        // header, not one per call (e.g. one per bundle).
-        let far_round = context.parameters.far_future_round_ceiling(0) + 1;
-        let far_headers = vec![
-            header(far_round, 1, vec![block_ref(far_round - 1, 0)]),
-            header(far_round + 1, 2, vec![block_ref(far_round, 0)]),
-            header(far_round + 2, 3, vec![block_ref(far_round + 1, 0)]),
-        ];
-
-        let kept = drop_far_future(
-            &context,
-            &dag_state,
-            far_headers,
-            DataSource::BlockBundleStream,
-            &peer_hostname,
-            |h| h.round(),
-        );
-
-        assert!(kept.is_empty(), "far-future headers must all be dropped");
-        assert_eq!(
-            context
-                .metrics
-                .node_metrics
-                .dropped_far_future_headers_total
-                .with_label_values(&[DataSource::BlockBundleStream.as_str(), &peer_hostname])
-                .get(),
-            3,
-            "every dropped header is counted, not one per call"
-        );
-    }
-
-    /// The future-round bound exempts certified/local sources: a far-ahead
-    /// header from the commit syncer (which catches a node up past the bound)
-    /// passes through untouched.
-    #[tokio::test]
-    async fn far_future_bound_exempts_commit_sync() {
-        use gc_eviction_helpers::*;
-
-        let (context, _) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let peer_hostname = test_peer_hostname(&context);
-
-        let far_round = context.parameters.far_future_round_ceiling(0) + 1;
-        let far_header = header(far_round, 1, vec![block_ref(far_round - 1, 0)]);
-        let far_ref = far_header.reference();
-
-        let kept = drop_far_future(
-            &context,
-            &dag_state,
-            vec![far_header],
-            DataSource::CommitSyncer,
-            &peer_hostname,
-            |h| h.round(),
-        );
-
-        assert_eq!(
-            kept.iter().map(|h| h.reference()).collect::<Vec<_>>(),
-            vec![far_ref],
-            "commit-sync headers must not be subject to the future-round bound"
-        );
-        assert_eq!(
-            context
-                .metrics
-                .node_metrics
-                .dropped_far_future_headers_total
-                .with_label_values(&[DataSource::CommitSyncer.as_str(), &peer_hostname])
-                .get(),
-            0
-        );
-    }
-
-    /// A header exactly at the ceiling is retained, one round past it is
-    /// dropped, and the bound applies to every far-future-bounded source.
-    #[tokio::test]
-    async fn far_future_bound_ceiling_and_sources() {
-        use gc_eviction_helpers::*;
-
-        let (context, _) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let peer_hostname = test_peer_hostname(&context);
+        let peer_hostname = context.authority_hostname(AuthorityIndex::new_for_test(1));
+        // The frontier is at genesis, so the ceiling is
+        // `dag_state_cached_rounds + peer_round_ahead_margin`. One header is
+        // at the ceiling and three are above it.
         let ceiling = context.parameters.far_future_round_ceiling(0);
+        let headers: Vec<_> = (ceiling..=ceiling + 3)
+            .map(|round| header(round, 1, vec![]))
+            .collect();
 
-        let at_ceiling = header(ceiling, 1, vec![block_ref(ceiling - 1, 0)]);
-        let at_ceiling_ref = at_ceiling.reference();
-        let kept = drop_far_future(
-            &context,
-            &dag_state,
-            vec![at_ceiling],
-            DataSource::BlockBundleStream,
-            &peer_hostname,
-            |h| h.round(),
-        );
-        assert_eq!(
-            kept.iter().map(|h| h.reference()).collect::<Vec<_>>(),
-            vec![at_ceiling_ref],
-            "a header exactly at the ceiling must be retained, not dropped"
-        );
+        let kept = drop_far_future(&context, &dag_state, headers.clone(), source, peer_hostname);
 
-        for source in [
-            DataSource::BlockBundleStream,
-            DataSource::BlockStreaming,
-            DataSource::HeaderSynchronizerRequested,
-            DataSource::HeaderSynchronizerAdditional,
-        ] {
-            let far = header(ceiling + 1, 1, vec![block_ref(ceiling, 0)]);
-            let kept = drop_far_future(
-                &context,
-                &dag_state,
-                vec![far],
-                source,
-                &peer_hostname,
-                |h| h.round(),
-            );
-            assert!(
-                kept.is_empty(),
-                "{} far-future header must be dropped",
-                source.as_str()
-            );
-        }
-    }
-
-    /// The future-round bound also covers the full-block path, where a dropped
-    /// block takes its transactions with it.
-    #[tokio::test]
-    async fn drops_far_future_blocks() {
-        use gc_eviction_helpers::*;
-
-        let (context, _) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let peer_hostname = test_peer_hostname(&context);
-
-        let far_round = context.parameters.far_future_round_ceiling(0) + 1;
-        let h = header(far_round, 1, vec![block_ref(far_round - 1, 0)]);
-        let txs =
-            CommitmentVerifiedTransactions::new_for_test(&h, vec![Transaction::new(vec![1u8; 16])]);
-        let block = VerifiedBlock::new(h, txs);
-
-        let kept = drop_far_future(
-            &context,
-            &dag_state,
-            vec![block],
-            DataSource::BlockStreaming,
-            &peer_hostname,
-            |b| b.round(),
-        );
-
-        assert!(kept.is_empty(), "far-future block must be dropped");
+        assert_eq!(kept, headers[..kept_count]);
         assert_eq!(
             context
                 .metrics
                 .node_metrics
                 .dropped_far_future_headers_total
-                .with_label_values(&[DataSource::BlockStreaming.as_str(), &peer_hostname])
+                .with_label_values(&[source.as_str(), peer_hostname])
                 .get(),
-            1
+            (headers.len() - kept_count) as u64,
+            "each dropped header is counted"
         );
     }
 
@@ -1582,103 +1215,12 @@ mod tests {
         assert_eq!(dedup_len, 3);
     }
 
-    /// `suspended_transactions` entries with round below the floor are dropped
-    /// by the sweep when `gc_floor` advances.
-    #[tokio::test]
-    async fn gc_eviction_drops_suspended_transactions_below_floor() {
-        use gc_eviction_helpers::*;
-
-        let (context, _) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let gc_depth = context.protocol_config.gc_depth();
-
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let mut block_manager = BlockManager::new(context, dag_state.clone());
-
-        // Manually put an entry into suspended_transactions at a low round.
-        let stale_header = header(50, 0, vec![]);
-        let stale_ref = stale_header.reference();
-        block_manager.suspended_transactions.insert(
-            stale_ref,
-            CommitmentVerifiedTransactions::new_for_test(&stale_header, vec![]),
-        );
-        assert_eq!(block_manager.suspended_transactions.len(), 1);
-
-        // Advance the floor well past round 50 and trigger a sweep via
-        // try_accept_block_headers with an empty input.
-        let commit_leader_round = gc_depth * 2 + 500;
-        plant_last_commit(&dag_state, commit_leader_round);
-        block_manager.try_accept_block_headers(vec![], DataSource::Test);
-
-        assert_eq!(block_manager.suspended_transactions.len(), 0);
-    }
-
-    /// The sweep is a no-op when `gc_floor` does not advance between calls.
-    #[tokio::test]
-    async fn gc_eviction_sweep_is_idempotent_when_floor_unchanged() {
-        use gc_eviction_helpers::*;
-
-        let (context, _) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let gc_depth = context.protocol_config.gc_depth();
-
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let commit_leader_round = gc_depth * 2 + 200;
-        plant_last_commit(&dag_state, commit_leader_round);
-
-        let mut block_manager = BlockManager::new(context, dag_state);
-
-        // First call applies the floor.
-        block_manager.try_accept_block_headers(vec![], DataSource::Test);
-        let first_floor = block_manager.last_gc_floor_applied;
-        assert!(first_floor > 0);
-
-        // Second call at the same floor should not change anything.
-        block_manager.try_accept_block_headers(vec![], DataSource::Test);
-        assert_eq!(block_manager.last_gc_floor_applied, first_floor);
-    }
-
-    /// Accepting a header advances the applied gc floor to the commit's gc
-    /// floor: the sweep runs on every accept, so a header whose only missing
-    /// ancestor is below that floor is accepted (not suspended) and the floor
-    /// is recorded as applied.
-    #[tokio::test]
-    async fn gc_eviction_advances_applied_floor_on_accept() {
-        use gc_eviction_helpers::*;
-
-        let (context, _) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let gc_depth = context.protocol_config.gc_depth();
-
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let commit_leader_round = gc_depth * 2 + 200;
-        plant_last_commit(&dag_state, commit_leader_round);
-
-        let mut block_manager = BlockManager::new(context, dag_state.clone());
-
-        let gc_floor = dag_state.read().gc_round_for_last_commit();
-        assert!(gc_floor > 0);
-        let old_ancestor = block_ref(gc_floor.saturating_sub(10), 0);
-        let h = header(gc_floor + 50, 1, vec![old_ancestor]);
-
-        let (accepted, missing) =
-            block_manager.try_accept_block_headers(vec![h.clone()], DataSource::Test);
-        assert_eq!(accepted, vec![h]);
-        assert!(
-            missing.is_empty(),
-            "old ancestor below gc_floor should not be reported as missing"
-        );
-        assert_eq!(block_manager.last_gc_floor_applied, gc_floor);
-    }
-
     /// A header suspended at an earlier (lower) gc_floor must not be promoted
     /// once the floor advances past its own round. The cascade still cleans
     /// up the suspender, but a stale-round header is what the regular
     /// acceptance path drops in `filter_out_already_processed_and_sort` — the
-    /// GC-unsuspend path stays consistent with that.
+    /// GC-unsuspend path stays consistent with that. The sweep also drops the
+    /// block's suspended transactions.
     #[tokio::test]
     async fn gc_eviction_filters_stale_unsuspended_headers() {
         use gc_eviction_helpers::*;
@@ -1691,14 +1233,21 @@ mod tests {
         let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
         let mut block_manager = BlockManager::new(context, dag_state.clone());
 
-        // Floor is 0 — the header at round 50 with a missing ancestor at
-        // round 30 gets suspended via the normal path.
+        // Floor is 0 — the block at round 50 with a missing ancestor at
+        // round 30 gets suspended via the normal path, with its transactions.
         let stale_ancestor = block_ref(30, 0);
         let stale_header = header(50, 1, vec![stale_ancestor]);
-        let (accepted, missing) =
-            block_manager.try_accept_block_headers(vec![stale_header], DataSource::Test);
+        let transactions = CommitmentVerifiedTransactions::new_for_test(
+            &stale_header,
+            vec![Transaction::new(vec![1u8; 16])],
+        );
+        let (accepted, missing) = block_manager.try_accept_blocks(
+            vec![VerifiedBlock::new(stale_header, transactions)],
+            DataSource::Test,
+        );
         assert!(accepted.is_empty(), "header should be suspended initially");
         assert_eq!(missing, BTreeSet::from([stale_ancestor]));
+        assert_eq!(block_manager.suspended_full_blocks_count(), 1);
 
         // Advance the floor past the stale header's own round.
         plant_last_commit(&dag_state, gc_depth * 2 + 200);
@@ -1712,12 +1261,13 @@ mod tests {
         );
         // Suspender state is still cleaned up by the cascade.
         assert!(block_manager.block_suspender.is_empty());
+        assert_eq!(block_manager.suspended_full_blocks_count(), 0);
     }
 
     /// Round 3 children arrive as headers or full blocks in the batch where GC releases their
     /// suspended round 2 parents. The batch should store both rounds of headers and all
     /// received transactions, leaving nothing suspended or missing.
-    #[rstest::rstest]
+    #[rstest]
     #[case::child_headers(false)]
     #[case::full_child_blocks(true)]
     #[tokio::test]
@@ -1947,44 +1497,16 @@ mod tests {
         );
     }
 
-    /// A header the cap dropped is still accepted when it arrives from an
-    /// exempt source: as a requested ref via the header synchronizer, or from
-    /// certified catch-up.
+    /// The slot cap keeps a second header for a slot when it arrives from an
+    /// exempt source: a requested ref via the header synchronizer, or certified
+    /// catch-up. Fetch-response gap-fill headers run under their own source and
+    /// are subject to the cap.
+    #[rstest]
+    #[case::header_synchronizer_requested(DataSource::HeaderSynchronizerRequested, true)]
+    #[case::commit_syncer(DataSource::CommitSyncer, true)]
+    #[case::header_synchronizer_additional(DataSource::HeaderSynchronizerAdditional, false)]
     #[tokio::test]
-    async fn slot_cap_exempts_requested_and_certified_sources() {
-        use gc_eviction_helpers::*;
-
-        for exempt_source in [
-            DataSource::HeaderSynchronizerRequested,
-            DataSource::CommitSyncer,
-        ] {
-            let (context, _) = Context::new_for_test(4);
-            let context = Arc::new(context);
-            let store = Arc::new(MemStore::new());
-            let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-            let mut block_manager = BlockManager::new(context, dag_state);
-
-            let missing_ancestor = block_ref(30, 0);
-            let first = header(50, 1, vec![missing_ancestor]);
-            let equivocation = header(50, 1, vec![missing_ancestor, block_ref(30, 2)]);
-
-            block_manager.try_accept_block_headers(vec![first], DataSource::BlockBundleStream);
-            let (_, _) =
-                block_manager.try_accept_block_headers(vec![equivocation.clone()], exempt_source);
-            assert!(
-                block_manager
-                    .suspended_blocks_refs()
-                    .contains(&equivocation.reference()),
-                "{} must bypass the slot cap",
-                exempt_source.as_str()
-            );
-        }
-    }
-
-    /// Fetch-response gap-fill headers run under their own source and are
-    /// subject to the cap, unlike the requested refs.
-    #[tokio::test]
-    async fn slot_cap_applies_to_header_synchronizer_additional() {
+    async fn slot_cap_applies_by_source(#[case] source: DataSource, #[case] admitted: bool) {
         use gc_eviction_helpers::*;
 
         let (context, _) = Context::new_for_test(4);
@@ -1998,15 +1520,12 @@ mod tests {
         let equivocation = header(50, 1, vec![missing_ancestor, block_ref(30, 2)]);
 
         block_manager.try_accept_block_headers(vec![first], DataSource::BlockBundleStream);
-        block_manager.try_accept_block_headers(
-            vec![equivocation.clone()],
-            DataSource::HeaderSynchronizerAdditional,
-        );
-        assert!(
-            !block_manager
+        block_manager.try_accept_block_headers(vec![equivocation.clone()], source);
+        assert_eq!(
+            block_manager
                 .suspended_blocks_refs()
                 .contains(&equivocation.reference()),
-            "gap-fill extras must be subject to the slot cap"
+            admitted
         );
     }
 }

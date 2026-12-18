@@ -1104,6 +1104,24 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn test_introspection_query_depth_limit() {
+        test_introspection_query_depth_limit_impl().await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_introspection_output_node_limit() {
+        test_introspection_output_node_limit_impl().await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_standard_introspection_query() {
+        test_standard_introspection_query_impl().await;
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn test_query_default_page_limit() {
         let (connection_config, _) = prep_executor_cluster().await;
         test_query_default_page_limit_impl(connection_config).await;

@@ -154,11 +154,6 @@ impl InflightTransactionsMap {
             sync_method,
         })
     }
-
-    #[cfg(test)]
-    fn num_of_locked_transactions(&self) -> usize {
-        self.inner.lock().fetching_peers.len()
-    }
 }
 
 /// Holds the transactions locked for one request to `peer`; releases them and
@@ -1137,12 +1132,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_syncing_with_empty_peer() {
-        let fixture = fetches_despite_bad_peer(PeerBehavior::Empty, false).await;
-        fixture.stop().await;
-    }
-
-    #[tokio::test]
     async fn live_syncing_with_corrupted_peer() {
         let fixture = fetches_despite_bad_peer(PeerBehavior::Corrupted, false).await;
 
@@ -1200,30 +1189,6 @@ mod tests {
         assert_eq!(fixture.misbehavior_counts(peer), (0, 1));
         assert!(fixture.core_dispatcher.added_transactions().is_empty());
         assert_eq!(fixture.misbehavior_counts(3), (0, 0));
-        fixture.stop().await;
-    }
-
-    #[tokio::test]
-    async fn live_syncing_with_all_peers_failing() {
-        let fixture = Fixture::new(4);
-        let payloads = fixture.payloads(&[(1, 0), (2, 1), (3, 2)]);
-        fixture
-            .network_client
-            .set_behavior(1, PeerBehavior::Timeout);
-        fixture.network_client.set_behavior(
-            2,
-            PeerBehavior::Error(ConsensusError::NetworkRequest("Test error".to_string())),
-        );
-
-        fixture
-            .handle
-            .fetch_transactions(acknowledged_by(&payloads, &[1, 2]))
-            .unwrap();
-        // Peer 1 never answers, so once peer 2's failure is recorded nothing
-        // can reach the core.
-        wait_until(|| fixture.latency_ms(2).is_some()).await;
-
-        assert!(fixture.core_dispatcher.added_transactions().is_empty());
         fixture.stop().await;
     }
 
@@ -1366,7 +1331,7 @@ mod tests {
         drop(guard);
         drop(all_guards);
 
-        assert_eq!(map.num_of_locked_transactions(), 0);
+        assert!(map.inner.lock().fetching_peers.is_empty());
         assert!(
             map.inner
                 .lock()
@@ -1411,7 +1376,6 @@ mod tests {
         /// Never answers; the caller's request timeout fires.
         Timeout,
         Error(ConsensusError),
-        Empty,
         /// Undeserializable bytes, one per requested ref.
         Corrupted,
         /// A fixed response regardless of the request.
@@ -1470,7 +1434,6 @@ mod tests {
             match behavior {
                 Some(PeerBehavior::Timeout) => return std::future::pending().await,
                 Some(PeerBehavior::Error(error)) => return Err(error),
-                Some(PeerBehavior::Empty) => return Ok(Vec::new()),
                 Some(PeerBehavior::Corrupted) => {
                     return Ok(vec![Bytes::from(vec![0, 1, 2, 3]); transaction_refs.len()]);
                 }

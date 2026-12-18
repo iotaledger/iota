@@ -1678,11 +1678,7 @@ impl<C: CoreThreadDispatcher> NetworkService for AuthorityService<C> {
 
         // 14. schedule the fetching of missing ancestors (if any) from this peer
         if !missing_ancestors.is_empty() {
-            if let Err(err) = self
-                .synchronizer
-                .fetch_headers(missing_ancestors, peer)
-                .await
-            {
+            if let Err(err) = self.synchronizer.fetch_headers(missing_ancestors, peer) {
                 warn!("Errored while trying to fetch missing ancestors via synchronizer: {err}");
             }
         }
@@ -2455,9 +2451,7 @@ mod tests {
         },
         block_manager::BlockManager,
         block_verifier::SignedBlockVerifier,
-        commit::{
-            CertifiedCommits, CommitDigest, CommitRange, CommitRef, SubDagBase, TrustedCommit,
-        },
+        commit::{CommitDigest, CommitRange, CommitRef, SubDagBase, TrustedCommit},
         commit_observer::CommitObserver,
         commit_syncer::CommitSyncType,
         commit_vote_monitor::CommitVoteMonitor,
@@ -2567,63 +2561,20 @@ mod tests {
     async fn test_handle_subscribed_block_bundle_wrong_peer() {
         let (context, _keys) = Context::new_for_test(4);
         let context = Arc::new(context);
-        let block_verifier = Arc::new(crate::block_verifier::NoopBlockVerifier {});
-        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
-        let core_dispatcher = Arc::new(MockCoreThreadDispatcher::default());
-        let (_tx_block_broadcast, rx_block_broadcast) = broadcast::channel(100);
-        let (tx_message_sender, _tx_message_receiver) = mpsc::channel(100);
-
-        let network_client = Arc::new(FakeNetworkClient::default());
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store.clone())));
-        let cordial_knowledge = CordialKnowledge::start(context.clone(), dag_state.clone());
-        let transactions_synchronizer = TransactionsSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier.clone(),
-        );
-
-        let header_synchronizer = HeaderSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            commit_vote_monitor.clone(),
-            transactions_synchronizer.clone(),
-            block_verifier.clone(),
-            dag_state.clone(),
-            false,
-            None,
-            Arc::new(MisbehaviorStore::new(&context)),
-        );
-
-        let authority_service = Arc::new(AuthorityService::new(
-            context.clone(),
-            block_verifier,
-            commit_vote_monitor,
-            header_synchronizer,
-            transactions_synchronizer,
-            core_dispatcher.clone(),
-            rx_block_broadcast,
-            dag_state,
-            store,
-            Arc::new(MisbehaviorStore::new(&context)),
-            tx_message_sender,
-            cordial_knowledge,
-        ));
+        let fixture = stream_fixture(context.clone());
         let mut encoder = create_encoder(&context);
 
         let input_block = VerifiedBlock::new_for_test(
             TestBlockHeader::new_with_commitment(1, 0, &context, &mut encoder).build(),
         );
 
-        let service = authority_service.clone();
+        let service = fixture.authority_service.clone();
         let serialized_block_bundle = SerializedBlockBundle::try_from(input_block.clone()).unwrap();
 
         // Test sending a block from wrong peer
 
-        let result = authority_service
+        let result = fixture
+            .authority_service
             .handle_subscribed_block_bundle(
                 context.committee.to_authority_index(1).unwrap(),
                 serialized_block_bundle.clone(),
@@ -2651,7 +2602,7 @@ mod tests {
                 .unwrap();
         });
         sleep(Duration::from_millis(200)).await; // wait for the block to be processed
-        let blocks = core_dispatcher.get_blocks();
+        let blocks = fixture.core_dispatcher.get_blocks();
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0], input_block);
     }
@@ -2660,70 +2611,36 @@ mod tests {
     /// not forwarded to the core, and not sent to the shard reconstructor, so
     /// it cannot grow shard/transaction state. Its commit votes are still
     /// observed, which is what lets commit sync start while we are this far
-    /// behind.
+    /// behind. The block is dropped for its round alone, so its transactions
+    /// are never verified: a payload that does not match the commitment in
+    /// the header is dropped without complaint above the ceiling and rejected
+    /// below it.
     #[tokio::test(flavor = "current_thread")]
     async fn test_handle_subscribed_block_bundle_drops_far_future() {
         let (context, _keys) = Context::new_for_test(4);
         let context = Arc::new(context);
-        let block_verifier = Arc::new(crate::block_verifier::NoopBlockVerifier {});
-        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
-        let observed_commit_votes = commit_vote_monitor.clone();
-        let core_dispatcher = Arc::new(MockCoreThreadDispatcher::default());
-        let (_tx_block_broadcast, rx_block_broadcast) = broadcast::channel(100);
-        let (tx_message_sender, mut tx_message_receiver) = mpsc::channel(100);
-        let network_client = Arc::new(FakeNetworkClient::default());
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store.clone())));
-        let cordial_knowledge = CordialKnowledge::start(context.clone(), dag_state.clone());
-        let transactions_synchronizer = TransactionsSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier.clone(),
-        );
-        let header_synchronizer = HeaderSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            commit_vote_monitor.clone(),
-            transactions_synchronizer.clone(),
-            block_verifier.clone(),
-            dag_state.clone(),
-            false,
-            None,
-            Arc::new(MisbehaviorStore::new(&context)),
-        );
-        let authority_service = Arc::new(AuthorityService::new(
-            context.clone(),
-            block_verifier,
-            commit_vote_monitor,
-            header_synchronizer,
-            transactions_synchronizer,
-            core_dispatcher.clone(),
-            rx_block_broadcast,
-            dag_state,
-            store,
-            Arc::new(MisbehaviorStore::new(&context)),
-            tx_message_sender,
-            cordial_knowledge,
-        ));
+        let mut fixture = stream_fixture(context.clone());
         let mut encoder = create_encoder(&context);
 
+        // `TestBlockHeader::new` leaves the default commitment in the header, so
+        // recomputing it over these transactions fails.
+        let mismatched_block = |round| {
+            VerifiedBlock::new_with_transaction_for_test(
+                TestBlockHeader::new(round, 0)
+                    .set_commit_votes(vec![CommitRef::new(7, CommitDigest::MIN)])
+                    .build(),
+                1,
+            )
+        };
         // One round past the acceptance ceiling (frontier is genesis round 0).
         let far_round = context.parameters.far_future_round_ceiling(0) + 1;
         let peer = context.committee.to_authority_index(0).unwrap();
-        let input_block = VerifiedBlock::new_for_test(
-            TestBlockHeader::new_with_commitment(far_round, 0, &context, &mut encoder)
-                .set_commit_votes(vec![CommitRef::new(7, CommitDigest::MIN)])
-                .build(),
-        );
-        let bundle = SerializedBlockBundle::try_from(input_block).unwrap();
 
-        let outcome = authority_service
+        let outcome = fixture
+            .authority_service
             .handle_subscribed_block_bundle(
                 peer,
-                bundle,
+                SerializedBlockBundle::try_from(mismatched_block(far_round)).unwrap(),
                 &mut encoder,
                 &mut StreamPosition::default(),
             )
@@ -2734,11 +2651,11 @@ mod tests {
         // The far-future block is dropped at ingress: counted, not forwarded to
         // the core, and not sent to the shard reconstructor.
         assert!(
-            tx_message_receiver.try_recv().is_err(),
+            fixture.tx_message_receiver.try_recv().is_err(),
             "far-future bundle must not feed the shard reconstructor"
         );
         assert!(
-            core_dispatcher.get_blocks().is_empty(),
+            fixture.core_dispatcher.get_blocks().is_empty(),
             "far-future block must not be forwarded to the core"
         );
         assert_eq!(
@@ -2755,47 +2672,11 @@ mod tests {
             "the dropped far-future block is counted against the peer"
         );
         assert!(
-            observed_commit_votes.has_voted_for_commit(peer, 7),
+            fixture
+                .authority_service
+                .commit_vote_monitor
+                .has_voted_for_commit(peer, 7),
             "commit votes of a dropped far-future block are still observed"
-        );
-    }
-
-    /// The transactions of a far-future primary block are never verified: the
-    /// block is dropped for its round alone, so a bundle whose transactions do
-    /// not match the commitment in its header is accepted without complaint
-    /// above the ceiling and rejected below it.
-    #[tokio::test(flavor = "current_thread")]
-    async fn test_handle_subscribed_block_bundle_skips_far_future_payload() {
-        let (context, _keys) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let mut fixture = stream_fixture(context.clone());
-        let mut encoder = create_encoder(&context);
-        let peer = context.committee.to_authority_index(0).unwrap();
-
-        // `TestBlockHeader::new` leaves the default commitment in the header, so
-        // recomputing it over these transactions fails.
-        let mismatched_block = |round| {
-            VerifiedBlock::new_with_transaction_for_test(TestBlockHeader::new(round, 0).build(), 1)
-        };
-        let far_round = context.parameters.far_future_round_ceiling(0) + 1;
-
-        fixture
-            .authority_service
-            .handle_subscribed_block_bundle(
-                peer,
-                SerializedBlockBundle::try_from(mismatched_block(far_round)).unwrap(),
-                &mut encoder,
-                &mut StreamPosition::default(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            fixture.core_dispatcher.get_blocks().is_empty(),
-            "a far-future block must not be forwarded to the core"
-        );
-        assert!(
-            fixture.tx_message_receiver.try_recv().is_err(),
-            "a far-future bundle must not feed the shard reconstructor"
         );
 
         let error = fixture
@@ -2814,8 +2695,8 @@ mod tests {
         );
     }
 
-    /// Service wired to a mock core, for tests that drive
-    /// `handle_subscribed_block_bundle` directly.
+    /// Service wired to a mock core and a no-op block verifier, for tests that
+    /// call its handlers directly.
     struct StreamFixture {
         authority_service: Arc<AuthorityService<MockCoreThreadDispatcher>>,
         misbehavior_store: Arc<MisbehaviorStore>,
@@ -3198,54 +3079,13 @@ mod tests {
             solid_commit_lag_threshold: 10,
             ..Default::default()
         }));
-        let block_verifier = Arc::new(crate::block_verifier::NoopBlockVerifier {});
-        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
-        let core_dispatcher = Arc::new(MockCoreThreadDispatcher::default());
-        let (_tx_block_broadcast, rx_block_broadcast) = broadcast::channel(100);
-        let (tx_message_sender, mut tx_message_receiver) = mpsc::channel(100);
-        let network_client = Arc::new(FakeNetworkClient::default());
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store.clone())));
-        let cordial_knowledge = CordialKnowledge::start(context.clone(), dag_state.clone());
-        let transactions_synchronizer = TransactionsSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier.clone(),
-        );
-        let header_synchronizer = HeaderSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            commit_vote_monitor.clone(),
-            transactions_synchronizer.clone(),
-            block_verifier.clone(),
-            dag_state.clone(),
-            false,
-            None,
-            Arc::new(MisbehaviorStore::new(&context)),
-        );
-        let authority_service = Arc::new(AuthorityService::new(
-            context.clone(),
-            block_verifier,
-            commit_vote_monitor,
-            header_synchronizer,
-            transactions_synchronizer,
-            core_dispatcher.clone(),
-            rx_block_broadcast,
-            dag_state.clone(),
-            store,
-            Arc::new(MisbehaviorStore::new(&context)),
-            tx_message_sender,
-            cordial_knowledge,
-        ));
+        let mut fixture = stream_fixture(context.clone());
         let mut encoder = create_encoder(&context);
 
         // Commit up to leader round 12 with nothing solid yet, so the solid
         // commit lag (12 rounds) exceeds the 10-round threshold.
         {
-            let mut d = dag_state.write();
+            let mut d = fixture.dag_state.write();
             for index in 1..=12u32 {
                 d.add_commit(TrustedCommit::new_for_test(
                     index,
@@ -3268,7 +3108,8 @@ mod tests {
         );
         let bundle = SerializedBlockBundle::try_from(input_block.clone()).unwrap();
 
-        let outcome = authority_service
+        let outcome = fixture
+            .authority_service
             .handle_subscribed_block_bundle(
                 peer,
                 bundle.clone(),
@@ -3279,11 +3120,11 @@ mod tests {
             .unwrap();
         assert_eq!(outcome, BlockBundleOutcome::RejectedSolidCommitLag);
         assert!(
-            tx_message_receiver.try_recv().is_err(),
+            fixture.tx_message_receiver.try_recv().is_err(),
             "a rejected bundle must not feed the shard reconstructor"
         );
         assert!(
-            core_dispatcher.get_blocks().is_empty(),
+            fixture.core_dispatcher.get_blocks().is_empty(),
             "a rejected block must not be forwarded to the core"
         );
         assert_eq!(
@@ -3298,16 +3139,20 @@ mod tests {
 
         // Solidify up to leader round 2: the lag is exactly the threshold,
         // which is accepted.
-        dag_state.write().update_last_solid_subdag_base(SubDagBase {
-            leader: BlockRef::new(2, AuthorityIndex::new_for_test(0), BlockHeaderDigest::MIN),
-            headers: vec![],
-            committed_header_refs: vec![],
-            timestamp_ms: 0,
-            commit_ref: CommitRef::new(2, CommitDigest::MIN),
-            reputation_scores_desc: vec![],
-        });
+        fixture
+            .dag_state
+            .write()
+            .update_last_solid_subdag_base(SubDagBase {
+                leader: BlockRef::new(2, AuthorityIndex::new_for_test(0), BlockHeaderDigest::MIN),
+                headers: vec![],
+                committed_header_refs: vec![],
+                timestamp_ms: 0,
+                commit_ref: CommitRef::new(2, CommitDigest::MIN),
+                reputation_scores_desc: vec![],
+            });
 
-        let outcome = authority_service
+        let outcome = fixture
+            .authority_service
             .handle_subscribed_block_bundle(
                 peer,
                 bundle,
@@ -3317,7 +3162,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(outcome, BlockBundleOutcome::ForwardedToCore);
-        assert_eq!(core_dispatcher.get_blocks(), vec![input_block]);
+        assert_eq!(fixture.core_dispatcher.get_blocks(), vec![input_block]);
     }
 
     /// During fast sync commits are applied in bulk before their payloads
@@ -3329,54 +3174,14 @@ mod tests {
             solid_commit_lag_threshold: 10,
             ..Default::default()
         }));
-        let block_verifier = Arc::new(crate::block_verifier::NoopBlockVerifier {});
-        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
-        let core_dispatcher = Arc::new(MockCoreThreadDispatcher::default());
-        let (_tx_block_broadcast, rx_block_broadcast) = broadcast::channel(100);
-        let (tx_message_sender, _tx_message_receiver) = mpsc::channel(100);
-        let network_client = Arc::new(FakeNetworkClient::default());
         let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store.clone())));
-        let cordial_knowledge = CordialKnowledge::start(context.clone(), dag_state.clone());
-        let transactions_synchronizer = TransactionsSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier.clone(),
-        );
-        let header_synchronizer = HeaderSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            commit_vote_monitor.clone(),
-            transactions_synchronizer.clone(),
-            block_verifier.clone(),
-            dag_state.clone(),
-            false,
-            None,
-            Arc::new(MisbehaviorStore::new(&context)),
-        );
-        let authority_service = Arc::new(AuthorityService::new(
-            context.clone(),
-            block_verifier,
-            commit_vote_monitor,
-            header_synchronizer,
-            transactions_synchronizer,
-            core_dispatcher.clone(),
-            rx_block_broadcast,
-            dag_state.clone(),
-            store.clone(),
-            Arc::new(MisbehaviorStore::new(&context)),
-            tx_message_sender,
-            cordial_knowledge,
-        ));
+        let fixture = stream_fixture_with_store(context.clone(), store.clone());
         let mut encoder = create_encoder(&context);
 
         // Commit up to leader round 12 with nothing solid, but mark fast sync
         // as ongoing.
         {
-            let mut d = dag_state.write();
+            let mut d = fixture.dag_state.write();
             for index in 1..=12u32 {
                 d.add_commit(TrustedCommit::new_for_test(
                     index,
@@ -3405,7 +3210,8 @@ mod tests {
         );
         let bundle = SerializedBlockBundle::try_from(input_block.clone()).unwrap();
 
-        authority_service
+        fixture
+            .authority_service
             .handle_subscribed_block_bundle(
                 peer,
                 bundle,
@@ -3414,7 +3220,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(core_dispatcher.get_blocks(), vec![input_block]);
+        assert_eq!(fixture.core_dispatcher.get_blocks(), vec![input_block]);
         assert_eq!(
             context
                 .metrics
@@ -3430,53 +3236,7 @@ mod tests {
     async fn test_handle_subscribed_block_bundle_wrong_transaction_commitment() {
         let (context, _keys) = Context::new_for_test(4);
         let context = Arc::new(context);
-        let block_verifier = Arc::new(crate::block_verifier::NoopBlockVerifier {});
-        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
-        let core_dispatcher = Arc::new(MockCoreThreadDispatcher::default());
-        let (_tx_block_broadcast, rx_block_broadcast) = broadcast::channel(100);
-        let (tx_message_sender, _tx_message_receiver) = mpsc::channel(100);
-
-        let network_client = Arc::new(FakeNetworkClient::default());
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store.clone())));
-        let cordial_knowledge = CordialKnowledge::start(context.clone(), dag_state.clone());
-
-        let transactions_synchronizer = TransactionsSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier.clone(),
-        );
-
-        let header_synchronizer = HeaderSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            commit_vote_monitor.clone(),
-            transactions_synchronizer.clone(),
-            block_verifier.clone(),
-            dag_state.clone(),
-            false,
-            None,
-            Arc::new(MisbehaviorStore::new(&context)),
-        );
-
-        let misbehavior_store = Arc::new(MisbehaviorStore::new(&context));
-        let authority_service = Arc::new(AuthorityService::new(
-            context.clone(),
-            block_verifier,
-            commit_vote_monitor,
-            header_synchronizer,
-            transactions_synchronizer,
-            core_dispatcher.clone(),
-            rx_block_broadcast,
-            dag_state,
-            store,
-            misbehavior_store.clone(),
-            tx_message_sender,
-            cordial_knowledge,
-        ));
+        let fixture = stream_fixture(context.clone());
         let mut encoder = create_encoder(&context);
 
         let input_block = VerifiedBlock::new_for_test(
@@ -3495,7 +3255,8 @@ mod tests {
         let serialized_block_bundle = SerializedBlockBundle::try_from(input_block.clone()).unwrap();
 
         // Test sending a block with wrong transaction commitment
-        let result = authority_service
+        let result = fixture
+            .authority_service
             .handle_subscribed_block_bundle(
                 context.committee.to_authority_index(0).unwrap(),
                 serialized_block_bundle,
@@ -3510,7 +3271,7 @@ mod tests {
             panic!("Expected TransactionCommitmentFailure error, got {result:?}",);
         }
 
-        let counts = misbehavior_store.snapshot_totals();
+        let counts = fixture.misbehavior_store.snapshot_totals();
         let counts = counts[0].as_v2();
         assert_eq!(counts.faulty_blocks_unprovable, 1);
 
@@ -3528,7 +3289,8 @@ mod tests {
             .serialized_block;
         let malformed_bundle = SerializedBlockBundle::try_from(bundle_parts).unwrap();
 
-        let result = authority_service
+        let result = fixture
+            .authority_service
             .handle_subscribed_block_bundle(
                 context.committee.to_authority_index(0).unwrap(),
                 malformed_bundle,
@@ -3541,7 +3303,7 @@ mod tests {
             Err(ConsensusError::MalformedTransactions(_))
         ));
 
-        let counts = misbehavior_store.snapshot_totals();
+        let counts = fixture.misbehavior_store.snapshot_totals();
         let counts = counts[0].as_v2();
         assert_eq!(counts.faulty_blocks_unprovable, 2);
     }
@@ -3551,52 +3313,7 @@ mod tests {
         let committee_size = 4;
         let (context, _keys) = Context::new_for_test(committee_size);
         let context = Arc::new(context);
-        let block_verifier = Arc::new(crate::block_verifier::NoopBlockVerifier {});
-        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
-        let core_dispatcher = Arc::new(MockCoreThreadDispatcher::default());
-        let (_tx_block_broadcast, rx_block_broadcast) = broadcast::channel(100);
-        let (tx_message_sender, _tx_message_receiver) = mpsc::channel(100);
-
-        let network_client = Arc::new(FakeNetworkClient::default());
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store.clone())));
-        let cordial_knowledge = CordialKnowledge::start(context.clone(), dag_state.clone());
-        let transactions_synchronizer = TransactionsSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier.clone(),
-        );
-
-        let header_synchronizer = HeaderSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            commit_vote_monitor.clone(),
-            transactions_synchronizer.clone(),
-            block_verifier.clone(),
-            dag_state.clone(),
-            false,
-            None,
-            Arc::new(MisbehaviorStore::new(&context)),
-        );
-
-        let misbehavior_store = Arc::new(MisbehaviorStore::new(&context));
-        let authority_service = Arc::new(AuthorityService::new(
-            context.clone(),
-            block_verifier,
-            commit_vote_monitor,
-            header_synchronizer,
-            transactions_synchronizer,
-            core_dispatcher.clone(),
-            rx_block_broadcast,
-            dag_state,
-            store,
-            misbehavior_store.clone(),
-            tx_message_sender,
-            cordial_knowledge,
-        ));
+        let fixture = stream_fixture(context.clone());
         let mut encoder = create_encoder(&context);
 
         let input_block = VerifiedBlock::new_for_test(
@@ -3616,7 +3333,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
-        let service = authority_service.clone();
+        let service = fixture.authority_service.clone();
 
         let block_bundle_with_big_rounds = BlockBundle {
             verified_block: input_block.clone(),
@@ -3631,7 +3348,8 @@ mod tests {
         .unwrap();
 
         // Send a bundle with too many headers
-        let result = authority_service
+        let result = fixture
+            .authority_service
             .handle_subscribed_block_bundle(
                 context.committee.to_authority_index(0).unwrap(),
                 serialized_block_bundle_with_big_round,
@@ -3647,7 +3365,7 @@ mod tests {
         }
 
         // The relaying peer (authority 0) is charged for the invalid header.
-        let totals = misbehavior_store.snapshot_totals();
+        let totals = fixture.misbehavior_store.snapshot_totals();
         let counts = totals[0].as_v2();
         assert_eq!(counts.invalid_bundle_parts, 1);
 
@@ -3656,7 +3374,8 @@ mod tests {
                 .set_timestamp_ms(1)
                 .build(),
         );
-        authority_service
+        fixture
+            .authority_service
             .received_block_headers
             .add_batch(vec![(
                 cached_header.digest(),
@@ -3675,7 +3394,8 @@ mod tests {
         )
         .unwrap();
 
-        let result = authority_service
+        let result = fixture
+            .authority_service
             .handle_subscribed_block_bundle(
                 context.committee.to_authority_index(0).unwrap(),
                 serialized_block_bundle,
@@ -3691,7 +3411,7 @@ mod tests {
                 block_round: 1,
             })
         ));
-        let totals = misbehavior_store.snapshot_totals();
+        let totals = fixture.misbehavior_store.snapshot_totals();
         let counts = totals[0].as_v2();
         assert_eq!(counts.invalid_bundle_parts, 2);
 
@@ -3731,10 +3451,10 @@ mod tests {
                 .unwrap();
         });
         sleep(Duration::from_millis(200)).await; // wait for the block to be processed
-        let blocks = core_dispatcher.get_blocks();
+        let blocks = fixture.core_dispatcher.get_blocks();
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0], input_block);
-        let block_headers = core_dispatcher.get_block_headers();
+        let block_headers = fixture.core_dispatcher.get_block_headers();
         assert_eq!(block_headers.len(), headers.len());
         assert_eq!(block_headers, headers);
     }
@@ -3744,52 +3464,7 @@ mod tests {
         let committee_size = 4;
         let (context, _keys) = Context::new_for_test(committee_size);
         let context = Arc::new(context);
-        let block_verifier = Arc::new(crate::block_verifier::NoopBlockVerifier {});
-        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
-        let core_dispatcher = Arc::new(MockCoreThreadDispatcher::default());
-        let (_tx_block_broadcast, rx_block_broadcast) = broadcast::channel(100);
-        let (tx_message_sender, _tx_message_receiver) = mpsc::channel(100);
-
-        let network_client = Arc::new(FakeNetworkClient::default());
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store.clone())));
-        let cordial_knowledge = CordialKnowledge::start(context.clone(), dag_state.clone());
-        let transactions_synchronizer = TransactionsSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier.clone(),
-        );
-
-        let header_synchronizer = HeaderSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            commit_vote_monitor.clone(),
-            transactions_synchronizer.clone(),
-            block_verifier.clone(),
-            dag_state.clone(),
-            false,
-            None,
-            Arc::new(MisbehaviorStore::new(&context)),
-        );
-
-        let misbehavior_store = Arc::new(MisbehaviorStore::new(&context));
-        let authority_service = Arc::new(AuthorityService::new(
-            context.clone(),
-            block_verifier,
-            commit_vote_monitor,
-            header_synchronizer,
-            transactions_synchronizer,
-            core_dispatcher.clone(),
-            rx_block_broadcast,
-            dag_state,
-            store,
-            misbehavior_store.clone(),
-            tx_message_sender,
-            cordial_knowledge,
-        ));
+        let fixture = stream_fixture(context.clone());
         let mut encoder = create_encoder(&context);
 
         let input_block = VerifiedBlock::new_for_test(
@@ -3808,7 +3483,8 @@ mod tests {
         )
         .unwrap();
 
-        let result = authority_service
+        let result = fixture
+            .authority_service
             .handle_subscribed_block_bundle(
                 context.committee.to_authority_index(0).unwrap(),
                 serialized_block_bundle,
@@ -3822,12 +3498,12 @@ mod tests {
             Err(ConsensusError::InvalidAuthorityIndex { index, max })
                 if index == invalid_authority && max == committee_size
         ));
-        assert!(core_dispatcher.get_blocks().is_empty());
-        assert!(core_dispatcher.get_block_headers().is_empty());
-        assert_eq!(authority_service.received_block_headers.size(), 0);
+        assert!(fixture.core_dispatcher.get_blocks().is_empty());
+        assert!(fixture.core_dispatcher.get_block_headers().is_empty());
+        assert_eq!(fixture.authority_service.received_block_headers.size(), 0);
 
         // The relaying peer (authority 0) is charged for the invalid metadata.
-        let totals = misbehavior_store.snapshot_totals();
+        let totals = fixture.misbehavior_store.snapshot_totals();
         let counts = totals[0].as_v2();
         assert_eq!(counts.faulty_blocks_unprovable, 1);
     }
@@ -3837,51 +3513,7 @@ mod tests {
         // GIVEN
         let (context, _keys) = Context::new_for_test(4);
         let context = Arc::new(context);
-        let block_verifier = Arc::new(crate::block_verifier::NoopBlockVerifier {});
-        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
-        let core_dispatcher = Arc::new(MockCoreThreadDispatcher::default());
-        let (_tx_block_broadcast, rx_block_broadcast) = broadcast::channel(100);
-        let (tx_message_sender, _tx_message_receiver) = mpsc::channel(100);
-
-        let network_client = Arc::new(FakeNetworkClient::default());
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store.clone())));
-        let cordial_knowledge = CordialKnowledge::start(context.clone(), dag_state.clone());
-        let transactions_synchronizer = TransactionsSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier.clone(),
-        );
-
-        let header_synchronizer = HeaderSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            commit_vote_monitor.clone(),
-            transactions_synchronizer.clone(),
-            block_verifier.clone(),
-            dag_state.clone(),
-            true,
-            None,
-            Arc::new(MisbehaviorStore::new(&context)),
-        );
-
-        let authority_service = Arc::new(AuthorityService::new(
-            context.clone(),
-            block_verifier,
-            commit_vote_monitor,
-            header_synchronizer,
-            transactions_synchronizer,
-            core_dispatcher.clone(),
-            rx_block_broadcast,
-            dag_state.clone(),
-            store,
-            Arc::new(MisbehaviorStore::new(&context)),
-            tx_message_sender,
-            cordial_knowledge,
-        ));
+        let fixture = stream_fixture(context.clone());
 
         // Create some blocks for a few authorities. Create some equivocations as well
         // and store in dag state.
@@ -3891,14 +3523,15 @@ mod tests {
             .authorities(vec![AuthorityIndex::new_for_test(2)])
             .equivocate(1)
             .build()
-            .persist_layers(dag_state);
+            .persist_layers(fixture.dag_state.clone());
 
         // WHEN
         let authorities_to_request = vec![
             AuthorityIndex::new_for_test(1),
             AuthorityIndex::new_for_test(2),
         ];
-        let results = authority_service
+        let results = fixture
+            .authority_service
             .handle_fetch_latest_block_headers(
                 AuthorityIndex::new_for_test(1),
                 authorities_to_request,
@@ -3973,9 +3606,10 @@ mod tests {
             unimplemented!("Unimplemented")
         }
 
-        async fn add_certified_commits(
+        async fn add_commit_sync_headers_and_transactions(
             &self,
-            _commits: CertifiedCommits,
+            _block_headers: Vec<VerifiedBlockHeader>,
+            _transactions: Vec<CommitmentVerifiedTransactions>,
         ) -> Result<
             (
                 BTreeSet<BlockRef>,
@@ -4392,161 +4026,6 @@ mod tests {
         assert!((resampled - expected(&newest_of_author_3)).abs() < MARGIN_MS);
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn test_handle_subscribe_bundle_without_additional_headers() {
-        // GIVEN
-        let rounds = 10;
-        let validators = 10;
-        let (context, key_pairs) = Context::new_for_test(validators);
-        let context = Arc::new(context);
-        let block_verifier = Arc::new(SignedBlockVerifier::new(
-            context.clone(),
-            Arc::new(crate::block_verifier::test::TxnSizeVerifier {}),
-        ));
-        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store.clone())));
-        let cordial_knowledge = CordialKnowledge::start(context.clone(), dag_state.clone());
-
-        let block_manager = BlockManager::new(context.clone(), dag_state.clone());
-        let (_transaction_client, tx_receiver, priority_tx_receiver) =
-            TransactionClient::new(context.clone());
-        let transaction_consumer =
-            TransactionConsumer::new(tx_receiver, priority_tx_receiver, context.clone());
-        let (signals, _signal_receivers) = CoreSignals::new(context.clone());
-        let (sender, _receiver) = unbounded_channel("consensus_output");
-        let leader_schedule = Arc::new(LeaderSchedule::from_store(
-            context.clone(),
-            dag_state.clone(),
-        ));
-        let commit_observer = CommitObserver::new(
-            context.clone(),
-            CommitConsumer::new(sender.clone(), 0),
-            dag_state.clone(),
-            store.clone(),
-            leader_schedule.clone(),
-        )
-        .await;
-        // we set sync_last_known_own_block to true and last known proposed round to
-        // rounds+5 so that core doesn't start to create its own new blocks,
-        // that would be different from the blocks created in dag builder
-        let mut core = Core::new(
-            context.clone(),
-            leader_schedule,
-            transaction_consumer,
-            block_manager,
-            true,
-            commit_observer,
-            signals,
-            key_pairs[context.own_index.value()].1.clone(),
-            dag_state.clone(),
-            true,
-            Arc::new(CommitVoteMonitor::new(context.clone())),
-        );
-        core.set_last_known_proposed_round(rounds + 5);
-
-        let core_dispatcher = Arc::new(FakeCoreThreadDispatcher {
-            core: Mutex::new(core),
-        });
-        let (_tx_block_broadcast, rx_block_broadcast) = broadcast::channel(100);
-        let (tx_message_sender, _tx_message_receiver) = mpsc::channel(100);
-
-        let network_client = Arc::new(FakeNetworkClient::default());
-        let transactions_synchronizer = TransactionsSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier.clone(),
-        );
-
-        let header_synchronizer = HeaderSynchronizer::start(
-            network_client,
-            context.clone(),
-            core_dispatcher.clone(),
-            commit_vote_monitor.clone(),
-            transactions_synchronizer.clone(),
-            block_verifier.clone(),
-            dag_state.clone(),
-            false,
-            None,
-            Arc::new(MisbehaviorStore::new(&context)),
-        );
-        let authority_service = Arc::new(AuthorityService::new(
-            context.clone(),
-            block_verifier,
-            commit_vote_monitor,
-            header_synchronizer,
-            transactions_synchronizer,
-            core_dispatcher.clone(),
-            rx_block_broadcast,
-            dag_state.clone(),
-            store,
-            Arc::new(MisbehaviorStore::new(&context)),
-            tx_message_sender,
-            cordial_knowledge,
-        ));
-        let mut encoder = create_encoder(&context);
-
-        let protocol_keypairs = key_pairs.iter().map(|kp| kp.1.clone()).collect();
-        let mut dag_builder =
-            DagBuilder::new(context.clone()).set_protocol_keypair(protocol_keypairs);
-        dag_builder.layers(1..=rounds).build();
-        let mut all_headers: Vec<Vec<VerifiedBlockHeader>> = vec![];
-        let mut all_transactions: Vec<Vec<CommitmentVerifiedTransactions>> = vec![];
-        for round in 0..=rounds {
-            all_headers.push(dag_builder.block_headers(round..=round));
-            all_transactions.push(dag_builder.transactions(round..=round));
-        }
-        let mut last_streamed_blocks = vec![StreamPosition::default(); validators];
-        for round in 1..=rounds {
-            core_dispatcher
-                .add_block_headers(
-                    vec![all_headers[round as usize][0].clone()],
-                    DataSource::Test,
-                )
-                .await
-                .expect("blocks header is expected to be added successfully");
-            for peer in 1..validators {
-                let block = VerifiedBlock {
-                    verified_block_header: all_headers[round as usize][peer].clone(),
-                    verified_transactions: all_transactions[round as usize][peer].clone(),
-                };
-                let block_bundle = BlockBundle {
-                    verified_block: block,
-                    verified_headers: vec![],
-                    serialized_shards: vec![],
-                    useful_headers_authors: (0u8..(context.committee.size() as u8))
-                        .map(Into::into)
-                        .collect(),
-                    useful_shards_authors: (0u8..(context.committee.size() as u8))
-                        .map(Into::into)
-                        .collect(),
-                };
-                let serialized_block_bundle = SerializedBlockBundle::try_from(
-                    SerializedBlockBundleParts::try_from(block_bundle).unwrap(),
-                )
-                .unwrap();
-                authority_service
-                    .handle_subscribed_block_bundle(
-                        context.committee.to_authority_index(peer).unwrap(),
-                        serialized_block_bundle,
-                        &mut encoder,
-                        &mut last_streamed_blocks[peer],
-                    )
-                    .await
-                    .expect("bundle is expected to be processed successfully");
-            }
-            for (authority_index, _) in context.committee.authorities() {
-                let block = dag_state
-                    .read()
-                    .get_last_block_header_for_authority(authority_index);
-
-                assert_eq!(block.round(), round);
-            }
-        }
-    }
-
     #[tokio::test]
     async fn test_broadcast_stream_receives_and_closes() {
         let (tx, rx) = broadcast::channel(10);
@@ -4923,7 +4402,7 @@ mod tests {
         // GIVEN
         let rounds = 10;
         let validators = 4;
-        let (context, key_pairs) = Context::new_for_test(validators);
+        let (context, _keys) = Context::new_for_test(validators);
         let context = Context {
             parameters: Parameters {
                 max_headers_per_commit_sync_fetch: 20,
@@ -4932,100 +4411,12 @@ mod tests {
             ..context
         };
         let context = Arc::new(context);
-        let block_verifier = Arc::new(SignedBlockVerifier::new(
-            context.clone(),
-            Arc::new(crate::block_verifier::test::TxnSizeVerifier {}),
-        ));
-        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store.clone())));
-        let cordial_knowledge = CordialKnowledge::start(context.clone(), dag_state.clone());
-
-        let block_manager = BlockManager::new(context.clone(), dag_state.clone());
-        let (_transaction_client, tx_receiver, priority_tx_receiver) =
-            TransactionClient::new(context.clone());
-        let transaction_consumer =
-            TransactionConsumer::new(tx_receiver, priority_tx_receiver, context.clone());
-        let (signals, _signal_receivers) = CoreSignals::new(context.clone());
-        let (sender, _receiver) = unbounded_channel("consensus_output");
-        let leader_schedule = Arc::new(LeaderSchedule::from_store(
-            context.clone(),
-            dag_state.clone(),
-        ));
-        let commit_observer = CommitObserver::new(
-            context.clone(),
-            CommitConsumer::new(sender.clone(), 0),
-            dag_state.clone(),
-            store.clone(),
-            leader_schedule.clone(),
-        )
-        .await;
-
-        let core = Core::new(
-            context.clone(),
-            leader_schedule,
-            transaction_consumer,
-            block_manager,
-            true,
-            commit_observer,
-            signals,
-            key_pairs[context.own_index.value()].1.clone(),
-            dag_state.clone(),
-            true,
-            Arc::new(CommitVoteMonitor::new(context.clone())),
-        );
-
-        let core_dispatcher = Arc::new(FakeCoreThreadDispatcher {
-            core: Mutex::new(core),
-        });
-
-        let (_tx_block_broadcast, rx_block_broadcast) = broadcast::channel(100);
-        let (tx_message_sender, _tx_message_receiver) = mpsc::channel(100);
-
-        let network_client = Arc::new(FakeNetworkClient::default());
-
-        // Set up synchronizers
-        let transactions_synchronizer = TransactionsSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier.clone(),
-        );
-
-        let header_synchronizer = HeaderSynchronizer::start(
-            network_client,
-            context.clone(),
-            core_dispatcher.clone(),
-            commit_vote_monitor.clone(),
-            transactions_synchronizer.clone(),
-            block_verifier.clone(),
-            dag_state.clone(),
-            false,
-            None,
-            Arc::new(MisbehaviorStore::new(&context)),
-        );
-
-        // Create the authority service
-        let authority_service = Arc::new(AuthorityService::new(
-            context.clone(),
-            block_verifier,
-            commit_vote_monitor,
-            header_synchronizer,
-            transactions_synchronizer,
-            core_dispatcher.clone(),
-            rx_block_broadcast,
-            dag_state.clone(),
-            store,
-            Arc::new(MisbehaviorStore::new(&context)),
-            tx_message_sender,
-            cordial_knowledge,
-        ));
+        let fixture = stream_fixture(context.clone());
 
         // Set up DAG with blocks
         let mut dag_builder = DagBuilder::new(context.clone());
         dag_builder.layers(1..=rounds).build();
-        dag_builder.persist_all_blocks(dag_state.clone());
+        dag_builder.persist_all_blocks(fixture.dag_state.clone());
 
         // Get all block headers
         let mut all_block_headers: Vec<Vec<VerifiedBlockHeader>> = vec![];
@@ -5048,7 +4439,8 @@ mod tests {
             AuthorityIndex::new_for_test(validators as u8),
             BlockHeaderDigest::MIN,
         ));
-        let truncated_headers = authority_service
+        let truncated_headers = fixture
+            .authority_service
             .handle_fetch_headers(peer, oversized_request, vec![], None)
             .await
             .expect("Should return a valid vector of serialized block headers")
@@ -5076,7 +4468,8 @@ mod tests {
 
         // A repeated ref is served once, in the order of its first occurrence.
         let (first, second) = (block_refs_to_request[0], block_refs_to_request[1]);
-        let headers = authority_service
+        let headers = fixture
+            .authority_service
             .handle_fetch_headers(peer, vec![second, first, second, second], vec![], None)
             .await
             .unwrap()
@@ -5091,7 +4484,7 @@ mod tests {
         // GIVEN
         let rounds = 10;
         let validators = 4;
-        let (context, key_pairs) = Context::new_for_test(validators);
+        let (context, _keys) = Context::new_for_test(validators);
         let context = Context {
             parameters: Parameters {
                 max_headers_per_header_sync_fetch: 20,
@@ -5100,100 +4493,12 @@ mod tests {
             ..context
         };
         let context = Arc::new(context);
-        let block_verifier = Arc::new(SignedBlockVerifier::new(
-            context.clone(),
-            Arc::new(crate::block_verifier::test::TxnSizeVerifier {}),
-        ));
-        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store.clone())));
-        let cordial_knowledge = CordialKnowledge::start(context.clone(), dag_state.clone());
-
-        let block_manager = BlockManager::new(context.clone(), dag_state.clone());
-        let (_transaction_client, tx_receiver, priority_tx_receiver) =
-            TransactionClient::new(context.clone());
-        let transaction_consumer =
-            TransactionConsumer::new(tx_receiver, priority_tx_receiver, context.clone());
-        let (signals, _signal_receivers) = CoreSignals::new(context.clone());
-        let (sender, _receiver) = unbounded_channel("consensus_output");
-        let leader_schedule = Arc::new(LeaderSchedule::from_store(
-            context.clone(),
-            dag_state.clone(),
-        ));
-        let commit_observer = CommitObserver::new(
-            context.clone(),
-            CommitConsumer::new(sender.clone(), 0),
-            dag_state.clone(),
-            store.clone(),
-            leader_schedule.clone(),
-        )
-        .await;
-
-        let core = Core::new(
-            context.clone(),
-            leader_schedule,
-            transaction_consumer,
-            block_manager,
-            true,
-            commit_observer,
-            signals,
-            key_pairs[context.own_index.value()].1.clone(),
-            dag_state.clone(),
-            true,
-            Arc::new(CommitVoteMonitor::new(context.clone())),
-        );
-
-        let core_dispatcher = Arc::new(FakeCoreThreadDispatcher {
-            core: Mutex::new(core),
-        });
-
-        let (_tx_block_broadcast, rx_block_broadcast) = broadcast::channel(100);
-        let (tx_message_sender, _tx_message_receiver) = mpsc::channel(100);
-
-        let network_client = Arc::new(FakeNetworkClient::default());
-
-        // Set up synchronizers
-        let transactions_synchronizer = TransactionsSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier.clone(),
-        );
-
-        let header_synchronizer = HeaderSynchronizer::start(
-            network_client,
-            context.clone(),
-            core_dispatcher.clone(),
-            commit_vote_monitor.clone(),
-            transactions_synchronizer.clone(),
-            block_verifier.clone(),
-            dag_state.clone(),
-            false,
-            None,
-            Arc::new(MisbehaviorStore::new(&context)),
-        );
-
-        // Create the authority service
-        let authority_service = Arc::new(AuthorityService::new(
-            context.clone(),
-            block_verifier,
-            commit_vote_monitor,
-            header_synchronizer,
-            transactions_synchronizer,
-            core_dispatcher.clone(),
-            rx_block_broadcast,
-            dag_state.clone(),
-            store,
-            Arc::new(MisbehaviorStore::new(&context)),
-            tx_message_sender,
-            cordial_knowledge,
-        ));
+        let fixture = stream_fixture(context.clone());
 
         // Set up DAG with blocks
         let mut dag_builder = DagBuilder::new(context.clone());
         dag_builder.layers(1..=rounds).build();
-        dag_builder.persist_all_blocks(dag_state.clone());
+        dag_builder.persist_all_blocks(fixture.dag_state.clone());
 
         // Get all block headers
         let mut all_block_headers: Vec<Vec<VerifiedBlockHeader>> = vec![];
@@ -5210,7 +4515,8 @@ mod tests {
             .collect();
 
         let peer = context.committee.to_authority_index(1).unwrap();
-        let err = authority_service
+        let err = fixture
+            .authority_service
             .handle_fetch_headers(
                 peer,
                 block_refs_to_request.clone(),
@@ -5225,7 +4531,8 @@ mod tests {
             err,
             ConsensusError::InvalidSizeOfHighestAcceptedRounds(..)
         ));
-        let truncated_headers = authority_service
+        let truncated_headers = fixture
+            .authority_service
             .handle_fetch_headers(
                 peer,
                 block_refs_to_request.clone(),
@@ -5259,7 +4566,8 @@ mod tests {
         // check that missing headers from previous rounds would be added
         block_refs_to_request.truncate(context.parameters.max_headers_per_header_sync_fetch / 2);
 
-        let serialized_block_headers = authority_service
+        let serialized_block_headers = fixture
+            .authority_service
             .handle_fetch_headers(
                 peer,
                 block_refs_to_request.clone(),
@@ -5598,12 +4906,111 @@ mod tests {
         }
     }
 
+    /// A fast-sync fetch served from commit votes stored only at some indices,
+    /// as fast sync stores them, ends at the lowest commit at or above the
+    /// requested end that a quorum certifies, counts the commits passed over,
+    /// and reads the certifier headers from voting block headers storage.
+    #[rstest]
+    #[case::ends_below_the_certified_commit(10, 5)]
+    #[case::ends_at_the_certified_commit(15, 0)]
+    #[tokio::test]
+    async fn fast_commit_fetch_ends_at_the_lowest_certified_commit(
+        #[case] range_end: CommitIndex,
+        #[case] expected_skipped: u64,
+    ) {
+        const CERTIFIED_INDEX: CommitIndex = 15;
+        let (mut context, _keys) = Context::new_for_test(4);
+        context.parameters.fast_commit_sync_batch_size = 20;
+        let context = Arc::new(context);
+        let store = Arc::new(MemStore::new());
+        let fixture = stream_fixture_with_store(context.clone(), store.clone());
+
+        let commits: Vec<TrustedCommit> = (1..=20)
+            .map(|index| {
+                TrustedCommit::new_for_test(
+                    index,
+                    CommitDigest::MIN,
+                    0,
+                    BlockRef::new(
+                        index,
+                        AuthorityIndex::new_for_test(0),
+                        BlockHeaderDigest::MIN,
+                    ),
+                    vec![],
+                    vec![],
+                )
+            })
+            .collect();
+        // Authorities 0 to 2 certify CERTIFIED_INDEX; authority 3 alone votes
+        // for commit 12, which stays below quorum.
+        let voting_headers: Vec<VerifiedBlockHeader> = [
+            (0, CERTIFIED_INDEX),
+            (1, CERTIFIED_INDEX),
+            (2, CERTIFIED_INDEX),
+            (3, 12),
+        ]
+        .into_iter()
+        .map(|(author, index)| {
+            VerifiedBlockHeader::new_for_test(
+                TestBlockHeader::new(CERTIFIED_INDEX + 1, author)
+                    .set_commit_votes(vec![commits[index as usize - 1].reference()])
+                    .build(),
+            )
+        })
+        .collect();
+        store
+            .write(
+                WriteBatch::default()
+                    .commits(commits)
+                    .voting_block_headers(voting_headers.clone()),
+            )
+            .unwrap();
+
+        let (served_commits, certifiers) = fixture
+            .authority_service
+            .handle_fetch_commits(
+                AuthorityIndex::new_for_test(1),
+                CommitRange::new(1..=range_end),
+                CommitSyncType::Fast,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            served_commits
+                .iter()
+                .map(|commit| commit.reference().index)
+                .collect::<Vec<_>>(),
+            (1..=CERTIFIED_INDEX).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            certifiers
+                .iter()
+                .map(|header| header.reference())
+                .collect::<Vec<_>>(),
+            voting_headers[..3]
+                .iter()
+                .map(|header| header.reference())
+                .collect::<Vec<_>>()
+        );
+        let metrics = &context.metrics.node_metrics;
+        assert_eq!(
+            metrics
+                .commit_sync_fetch_commits_handler_uncertified_skipped
+                .with_label_values(&[CommitSyncType::Fast.as_str()])
+                .get(),
+            expected_skipped
+        );
+        assert_eq!(metrics.commit_sync_voting_block_headers_hits.get(), 3);
+        assert_eq!(metrics.commit_sync_voting_block_headers_fallbacks.get(), 0);
+    }
+
     #[tokio::test]
     async fn test_handle_fetch_transactions() {
         // GIVEN
         let rounds = 10;
         let validators = 4;
-        let (context, key_pairs) = Context::new_for_test(validators);
+        let (context, _keys) = Context::new_for_test(validators);
         let mut context = Context {
             parameters: Parameters {
                 max_transactions_per_transaction_sync_fetch: 20,
@@ -5616,95 +5023,8 @@ mod tests {
         };
         context.protocol_config.set_gc_depth_for_testing(5);
         let context = Arc::new(context);
-        let block_verifier = Arc::new(SignedBlockVerifier::new(
-            context.clone(),
-            Arc::new(crate::block_verifier::test::TxnSizeVerifier {}),
-        ));
-        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store.clone())));
-        let cordial_knowledge = CordialKnowledge::start(context.clone(), dag_state.clone());
-
-        let block_manager = BlockManager::new(context.clone(), dag_state.clone());
-        let (_transaction_client, tx_receiver, priority_tx_receiver) =
-            TransactionClient::new(context.clone());
-        let transaction_consumer =
-            TransactionConsumer::new(tx_receiver, priority_tx_receiver, context.clone());
-        let (signals, _signal_receivers) = CoreSignals::new(context.clone());
-        let (sender, _receiver) = unbounded_channel("consensus_output");
-        let leader_schedule = Arc::new(LeaderSchedule::from_store(
-            context.clone(),
-            dag_state.clone(),
-        ));
-        let commit_observer = CommitObserver::new(
-            context.clone(),
-            CommitConsumer::new(sender.clone(), 0),
-            dag_state.clone(),
-            store.clone(),
-            leader_schedule.clone(),
-        )
-        .await;
-
-        let core = Core::new(
-            context.clone(),
-            leader_schedule,
-            transaction_consumer,
-            block_manager,
-            true,
-            commit_observer,
-            signals,
-            key_pairs[context.own_index.value()].1.clone(),
-            dag_state.clone(),
-            true,
-            Arc::new(CommitVoteMonitor::new(context.clone())),
-        );
-
-        let core_dispatcher = Arc::new(FakeCoreThreadDispatcher {
-            core: Mutex::new(core),
-        });
-
-        let (_tx_block_broadcast, rx_block_broadcast) = broadcast::channel(100);
-        let (tx_message_sender, _tx_message_receiver) = mpsc::channel(100);
-
-        let network_client = Arc::new(FakeNetworkClient::default());
-
-        // Set up synchronizers
-        let transactions_synchronizer = TransactionsSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier.clone(),
-        );
-
-        let header_synchronizer = HeaderSynchronizer::start(
-            network_client,
-            context.clone(),
-            core_dispatcher.clone(),
-            commit_vote_monitor.clone(),
-            transactions_synchronizer.clone(),
-            block_verifier.clone(),
-            dag_state.clone(),
-            false,
-            None,
-            Arc::new(MisbehaviorStore::new(&context)),
-        );
-
-        // Create the authority service
-        let authority_service = Arc::new(AuthorityService::new(
-            context.clone(),
-            block_verifier,
-            commit_vote_monitor,
-            header_synchronizer,
-            transactions_synchronizer,
-            core_dispatcher.clone(),
-            rx_block_broadcast,
-            dag_state.clone(),
-            store,
-            Arc::new(MisbehaviorStore::new(&context)),
-            tx_message_sender,
-            cordial_knowledge,
-        ));
+        let fixture = stream_fixture(context.clone());
+        let dag_state = fixture.dag_state.clone();
         let mut encoder = create_encoder(&context);
 
         // Set up DAG with blocks
@@ -5735,7 +5055,8 @@ mod tests {
             .collect();
 
         let peer = context.committee.to_authority_index(1).unwrap();
-        let serialized_transactions = authority_service
+        let serialized_transactions = fixture
+            .authority_service
             .handle_fetch_transactions(peer, tx_refs_to_request_first_batch.clone(), None)
             .await
             .expect("We should expect a correct return of serialized transactions")
@@ -5785,7 +5106,8 @@ mod tests {
                 .max_transactions_per_transaction_sync_fetch,
         );
 
-        let serialized_transactions = authority_service
+        let serialized_transactions = fixture
+            .authority_service
             .handle_fetch_transactions(peer, tx_refs_to_request_second_batch.clone(), None)
             .await
             .expect("Should return an empty vector")
@@ -5817,7 +5139,8 @@ mod tests {
         };
         assert!(empty_ref.round <= dag_state.read().evicted_transaction_round(empty_ref.author));
 
-        let serialized_transactions = authority_service
+        let serialized_transactions = fixture
+            .authority_service
             .handle_fetch_transactions(peer, vec![empty_ref], None)
             .await
             .unwrap()
@@ -5839,98 +5162,14 @@ mod tests {
         let rounds = 20;
         let validators = 4;
         let gc_depth = 5;
-        let (mut context, key_pairs) = Context::new_for_test(validators);
+        let (mut context, _keys) = Context::new_for_test(validators);
         context.protocol_config.set_gc_depth_for_testing(gc_depth);
         context.parameters.max_headers_per_commit_sync_fetch = 100;
         context.parameters.dag_state_cached_rounds = 5;
         let context = Arc::new(context);
-        let block_verifier = Arc::new(SignedBlockVerifier::new(
-            context.clone(),
-            Arc::new(crate::block_verifier::test::TxnSizeVerifier {}),
-        ));
-        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
         let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store.clone())));
-        let cordial_knowledge = CordialKnowledge::start(context.clone(), dag_state.clone());
-
-        let block_manager = BlockManager::new(context.clone(), dag_state.clone());
-        let (_transaction_client, tx_receiver, priority_tx_receiver) =
-            TransactionClient::new(context.clone());
-        let transaction_consumer =
-            TransactionConsumer::new(tx_receiver, priority_tx_receiver, context.clone());
-        let (signals, _signal_receivers) = CoreSignals::new(context.clone());
-        let (sender, _receiver) = unbounded_channel("consensus_output");
-        let leader_schedule = Arc::new(LeaderSchedule::from_store(
-            context.clone(),
-            dag_state.clone(),
-        ));
-        let commit_observer = CommitObserver::new(
-            context.clone(),
-            CommitConsumer::new(sender.clone(), 0),
-            dag_state.clone(),
-            store.clone(),
-            leader_schedule.clone(),
-        )
-        .await;
-
-        let core = Core::new(
-            context.clone(),
-            leader_schedule,
-            transaction_consumer,
-            block_manager,
-            true,
-            commit_observer,
-            signals,
-            key_pairs[context.own_index.value()].1.clone(),
-            dag_state.clone(),
-            true,
-            Arc::new(CommitVoteMonitor::new(context.clone())),
-        );
-
-        let core_dispatcher = Arc::new(FakeCoreThreadDispatcher {
-            core: Mutex::new(core),
-        });
-
-        let (_tx_block_broadcast, rx_block_broadcast) = broadcast::channel(100);
-        let (tx_message_sender, _tx_message_receiver) = mpsc::channel(100);
-
-        let network_client = Arc::new(FakeNetworkClient::default());
-
-        let transactions_synchronizer = TransactionsSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier.clone(),
-        );
-
-        let header_synchronizer = HeaderSynchronizer::start(
-            network_client,
-            context.clone(),
-            core_dispatcher.clone(),
-            commit_vote_monitor.clone(),
-            transactions_synchronizer.clone(),
-            block_verifier.clone(),
-            dag_state.clone(),
-            false,
-            None,
-            Arc::new(MisbehaviorStore::new(&context)),
-        );
-
-        let authority_service = Arc::new(AuthorityService::new(
-            context.clone(),
-            block_verifier,
-            commit_vote_monitor,
-            header_synchronizer,
-            transactions_synchronizer,
-            core_dispatcher.clone(),
-            rx_block_broadcast,
-            dag_state.clone(),
-            store.clone(),
-            Arc::new(MisbehaviorStore::new(&context)),
-            tx_message_sender,
-            cordial_knowledge,
-        ));
+        let fixture = stream_fixture_with_store(context.clone(), store.clone());
+        let dag_state = fixture.dag_state.clone();
 
         // Build DAG and persist all blocks to dag_state
         let mut dag_builder = DagBuilder::new(context.clone());
@@ -6016,7 +5255,8 @@ mod tests {
         // WHEN: call handle_fetch_headers with empty highest_accepted_rounds (commit
         // sync path)
         let peer = context.committee.to_authority_index(1).unwrap();
-        let returned_headers = authority_service
+        let returned_headers = fixture
+            .authority_service
             .handle_fetch_headers(peer, interleaved_refs.clone(), vec![], None)
             .await
             .expect("Should return valid serialized block headers")
@@ -6056,7 +5296,8 @@ mod tests {
             .iter()
             .map(|block_ref| transaction_refs_by_block[block_ref])
             .collect();
-        let returned_transactions = authority_service
+        let returned_transactions = fixture
+            .authority_service
             .handle_fetch_transactions(peer, transaction_refs.clone(), None)
             .await
             .unwrap()
@@ -6153,49 +5394,7 @@ mod tests {
     async fn test_extract_shards_rejects_oversized_shard() {
         let (context, _keys) = Context::new_for_test(4);
         let context = Arc::new(context);
-        let block_verifier = Arc::new(crate::block_verifier::NoopBlockVerifier {});
-        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
-        let core_dispatcher = Arc::new(MockCoreThreadDispatcher::default());
-        let (_tx_block_broadcast, rx_block_broadcast) = broadcast::channel(100);
-        let (tx_message_sender, _tx_message_receiver) = mpsc::channel(100);
-        let network_client = Arc::new(FakeNetworkClient::default());
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store.clone())));
-        let cordial_knowledge = CordialKnowledge::start(context.clone(), dag_state.clone());
-        let transactions_synchronizer = TransactionsSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier.clone(),
-        );
-        let header_synchronizer = HeaderSynchronizer::start(
-            network_client,
-            context.clone(),
-            core_dispatcher.clone(),
-            commit_vote_monitor.clone(),
-            transactions_synchronizer.clone(),
-            block_verifier.clone(),
-            dag_state.clone(),
-            false,
-            None,
-            Arc::new(MisbehaviorStore::new(&context)),
-        );
-        let misbehavior_store = Arc::new(MisbehaviorStore::new(&context));
-        let authority_service = AuthorityService::new(
-            context.clone(),
-            block_verifier,
-            commit_vote_monitor,
-            header_synchronizer,
-            transactions_synchronizer,
-            core_dispatcher,
-            rx_block_broadcast,
-            dag_state,
-            store,
-            misbehavior_store.clone(),
-            tx_message_sender,
-            cordial_knowledge,
-        );
+        let fixture = stream_fixture(context.clone());
 
         let max_shard_bytes = {
             let limit = crate::block_verifier::serialized_transactions_size_limit(&context);
@@ -6215,7 +5414,7 @@ mod tests {
             vec![Bytes::from(bcs::to_bytes(&shard).unwrap())]
         };
 
-        let result = authority_service.extract_shards_from_bundle(
+        let result = fixture.authority_service.extract_shards_from_bundle(
             peer,
             &context.committee.authority(peer).hostname.clone(),
             shard_of_len(max_shard_bytes + 1),
@@ -6229,13 +5428,13 @@ mod tests {
             ),
             "an oversized shard must be refused, got {result:?}"
         );
-        let totals = misbehavior_store.snapshot_totals();
+        let totals = fixture.misbehavior_store.snapshot_totals();
         let counts = totals[peer.value()].as_v2();
         assert_eq!(counts.invalid_bundle_parts, 1);
 
         // At exactly the maximum length the size gate passes, so the shard is
         // only rejected by the following proof check.
-        let result = authority_service.extract_shards_from_bundle(
+        let result = fixture.authority_service.extract_shards_from_bundle(
             peer,
             &context.committee.authority(peer).hostname.clone(),
             shard_of_len(max_shard_bytes),
@@ -6247,7 +5446,7 @@ mod tests {
         );
 
         // A shard whose author is outside the committee is charged to the peer.
-        let bundle_parts_before = misbehavior_store.snapshot_totals()[peer.value()]
+        let bundle_parts_before = fixture.misbehavior_store.snapshot_totals()[peer.value()]
             .as_v2()
             .invalid_bundle_parts;
         let outside = AuthorityIndex::new_for_test(context.committee.size() as u8);
@@ -6257,7 +5456,7 @@ mod tests {
             BlockRef::new(4, outside, BlockHeaderDigest::default()),
             TransactionsCommitment::default(),
         );
-        let result = authority_service.extract_shards_from_bundle(
+        let result = fixture.authority_service.extract_shards_from_bundle(
             peer,
             &context.committee.authority(peer).hostname.clone(),
             vec![Bytes::from(bcs::to_bytes(&shard).unwrap())],
@@ -6267,7 +5466,7 @@ mod tests {
             result,
             Err(ConsensusError::InvalidShardAuthor { .. })
         ));
-        let totals = misbehavior_store.snapshot_totals();
+        let totals = fixture.misbehavior_store.snapshot_totals();
         assert_eq!(
             totals[peer.value()].as_v2().invalid_bundle_parts,
             bundle_parts_before + 1

@@ -7,6 +7,7 @@ use std::{
     fmt::{Display, Formatter},
 };
 
+use iota_sdk_move_types::iota_framework::balance::Supply;
 use iota_sdk_types::{
     Address, MoveStruct, ObjectData, ObjectId, Owner, TransactionDigest, Version,
 };
@@ -14,7 +15,6 @@ use move_core_types::annotated_value::MoveStructLayout;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    balance::Supply,
     coin::{Coin, TreasuryCap},
     error::{ExecutionError, ExecutionErrorKind},
     object::{MoveStructExt, OBJECT_START_VERSION, Object},
@@ -60,16 +60,6 @@ mod checked {
 
     use super::*;
 
-    pub struct GAS {}
-    impl GAS {
-        pub fn is_gas_type(other: &TypeTag) -> bool {
-            match other {
-                TypeTag::Struct(s) => s.is_gas(),
-                _ => false,
-            }
-        }
-    }
-
     /// Rust version of the Move iota::coin::Coin<Iota::iota::IOTA> type
     #[derive(Clone, Debug, Serialize, Deserialize)]
     pub struct GasCoin(pub Coin);
@@ -81,12 +71,6 @@ mod checked {
 
         pub fn value(&self) -> u64 {
             self.0.value()
-        }
-
-        /// Return `true` if `s` is the type of a gas balance (i.e.,
-        /// 0x2::balance::Balance<0x2::iota::IOTA>)
-        pub fn is_gas_balance(s: &StructTag) -> bool {
-            s.is_balance() && GAS::is_gas_type(&s.type_params()[0])
         }
 
         pub fn id(&self) -> &ObjectId {
@@ -167,7 +151,7 @@ mod checked {
         }
 
         /// Returns the total `Supply` of `Coin<IOTA>`.
-        pub fn total_supply(&self) -> &Supply {
+        pub fn total_supply(&self) -> &Supply<()> {
             &self.inner.total_supply
         }
     }

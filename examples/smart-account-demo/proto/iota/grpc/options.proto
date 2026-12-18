@@ -1,0 +1,48 @@
+// Copyright (c) 2026 IOTA Stiftung
+// SPDX-License-Identifier: Apache-2.0
+
+syntax = "proto3";
+
+package iota.grpc;
+
+import "google/protobuf/descriptor.proto";
+
+extend google.protobuf.MessageOptions {
+  // Default accessor types to generate for all fields in this message.
+  // Valid values: getter, getter_opt, set, with, mut, mut_opt, all
+  // Example: "with" generates with_field() for all fields
+  // Field-level field_accessors annotations override this default.
+  optional string message_accessors = 50000;
+  // When true, parent fields pointing to this message will skip this wrapper
+  // layer in field_info (read_mask paths) and FieldPathBuilders. The wrapper
+  // must contain exactly one repeated or map field.
+  optional bool field_mask_transparent = 50002;
+  // Compiles the message, and everything generated for it, only when this cfg
+  // predicate holds. Written as inside `#[cfg(...)]`, e.g. `feature = "unstable"`.
+  // Applies to the messages and enums nested in this one too.
+  optional string message_cfg = 50003;
+}
+
+extend google.protobuf.FieldOptions {
+  // Comma-separated list of accessor types to generate for this field.
+  // Valid values: getter, getter_opt, set, with, mut, mut_opt, all
+  // Example: "set,with" generates set_field() and with_field()
+  // Overrides message-level message_accessors option.
+  optional string field_accessors = 50001;
+  // Compiles the field and its accessors only when this cfg predicate holds,
+  // e.g. `feature = "unstable"`. Not supported on oneof members or in
+  // `field_mask_transparent` messages.
+  optional string field_cfg = 50004;
+}
+
+extend google.protobuf.EnumValueOptions {
+  // Compiles the enum variant only when this cfg predicate holds, e.g.
+  // `feature = "unstable"`.
+  optional string enum_variant_cfg = 50005;
+}
+
+extend google.protobuf.MethodOptions {
+  // Compiles the client method, server method and method path only when this
+  // cfg predicate holds, e.g. `feature = "unstable"`.
+  optional string method_cfg = 50006;
+}

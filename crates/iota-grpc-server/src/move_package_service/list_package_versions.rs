@@ -12,10 +12,11 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    constants::validate_max_message_size,
+    constants::effective_max_message_size,
     error::RpcError,
     metrics::RequestMetrics,
     types::GrpcReader,
+    utils::ListPageMessageSizeBudget,
     validation::{
         decode_page_token, encode_page_token, object_id_proto, page_token_mismatch,
         require_object_id, validate_page_size,
@@ -35,18 +36,22 @@ struct PageToken {
 pub(crate) fn list_package_versions(
     reader: Arc<GrpcReader>,
     metrics: &RequestMetrics,
+    operator_max_message_size_bytes: u32,
     ListPackageVersionsRequest {
         package_id,
         page_size,
         page_token,
-        max_message_size_bytes,
+        max_message_size_bytes: client_max_message_size_bytes,
         ..
     }: ListPackageVersionsRequest,
 ) -> Result<ListPackageVersionsResponse, RpcError> {
-    metrics.record_requested_max_message_size(max_message_size_bytes);
+    metrics.record_requested_max_message_size(client_max_message_size_bytes);
     let pkg_id = require_object_id(&package_id, "package_id")?;
-    let page_size = validate_page_size(page_size, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE);
-    let max_message_size = validate_max_message_size(max_message_size_bytes)?;
+    let page_size = validate_page_size(page_size, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE)?;
+    let max_message_size = effective_max_message_size(
+        client_max_message_size_bytes,
+        operator_max_message_size_bytes,
+    )?;
 
     // Resolve the original package ID so we can list all versions across
     // different storage IDs (relevant for upgraded user packages).
@@ -89,8 +94,17 @@ pub(crate) fn list_package_versions(
 
     let mut iter = reader.package_versions_iter(original_package_id, cursor_version)?;
 
+    let next_page_token = |last_version| {
+        encode_page_token(&PageToken {
+            original_package_id,
+            last_version,
+        })
+    };
+    // Every version gives a page token of the same length.
+    let mut message_size_budget =
+        ListPageMessageSizeBudget::new(max_message_size, next_page_token(0).len());
+
     let mut versions = Vec::with_capacity(page_size);
-    let mut size_bytes = 0usize;
     let mut last_version: Option<u64> = None;
 
     for result in iter.by_ref() {
@@ -103,19 +117,17 @@ pub(crate) fn list_package_versions(
 
         let item_size = version.encoded_len();
 
-        if !versions.is_empty() && size_bytes + item_size > max_message_size {
+        if !message_size_budget.try_add_item(item_size) {
             let response = ListPackageVersionsResponse::default()
                 .with_versions(versions)
-                .with_next_page_token(encode_page_token(&PageToken {
-                    original_package_id,
-                    last_version: last_version.expect("versions is non-empty"),
-                }));
+                .with_next_page_token(next_page_token(
+                    last_version.expect("versions is non-empty"),
+                ));
             return Ok(response);
         }
 
         last_version = Some(key.version);
         versions.push(version);
-        size_bytes += item_size;
 
         if versions.len() >= page_size {
             break;
@@ -134,10 +146,7 @@ pub(crate) fn list_package_versions(
     let mut response = ListPackageVersionsResponse::default().with_versions(versions);
     if has_more {
         if let Some(ver) = last_version {
-            response = response.with_next_page_token(encode_page_token(&PageToken {
-                original_package_id,
-                last_version: ver,
-            }));
+            response = response.with_next_page_token(next_page_token(ver));
         }
     }
 

@@ -174,7 +174,7 @@ members = [
 
 [workspace.package]
 # This version string will be inherited by iota-core, iota-faucet, iota-node, iota-tools, iota-sdk, iota-move-build, and iota crates.
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 
 [workspace.metadata.cargo-udeps.ignore]
 normal = ["move-package-alt"]
@@ -200,9 +200,91 @@ strip = 'none'
 # For convenience.
 strip = 'none'
 
-[profile.test.package.move-compiler]
+[profile.dev.package.move-compiler]
 # opt-level 2 for move-compiler reduces the size of some of its
 # (recursive) stack frames by up to 10x, avoiding stack overflows.
+opt-level = 2
+
+# Tests spend most of their time compiling, verifying and running Move code and
+# doing cryptography. Unoptimized, these crates make test runs much slower.
+# Set on the dev profile, which the test profile inherits, so that test builds
+# and other dev builds (`cargo build`, `cargo run`) share compiled crates.
+[profile.dev.package.move-symbol-pool]
+opt-level = 2
+
+[profile.dev.package.move-core-types]
+opt-level = 2
+
+[profile.dev.package.move-binary-format]
+opt-level = 2
+
+[profile.dev.package.move-bytecode-verifier]
+opt-level = 2
+
+[profile.dev.package.move-bytecode-verifier-meter]
+opt-level = 2
+
+[profile.dev.package.move-borrow-graph]
+opt-level = 2
+
+[profile.dev.package.move-regex-borrow-graph]
+opt-level = 2
+
+[profile.dev.package.move-abstract-interpreter]
+opt-level = 2
+
+[profile.dev.package.move-abstract-stack]
+opt-level = 2
+
+[profile.dev.package.move-vm-runtime]
+opt-level = 2
+
+[profile.dev.package.move-vm-config]
+opt-level = 2
+
+[profile.dev.package.move-unit-test]
+opt-level = 2
+
+[profile.dev.package.move-ir-types]
+opt-level = 2
+
+[profile.dev.package.move-command-line-common]
+opt-level = 2
+
+[profile.dev.package.move-bytecode-source-map]
+opt-level = 2
+
+[profile.dev.package.ark-bn254]
+opt-level = 2
+
+[profile.dev.package.ark-ec]
+opt-level = 2
+
+[profile.dev.package.ark-ff]
+opt-level = 2
+
+[profile.dev.package.ark-groth16]
+opt-level = 2
+
+[profile.dev.package.ark-poly]
+opt-level = 2
+
+[profile.dev.package.ark-serialize]
+opt-level = 2
+
+[profile.dev.package.ark-std]
+opt-level = 2
+
+[profile.dev.package.fastcrypto]
+opt-level = 2
+
+[profile.dev.package.fastcrypto-zkp]
+opt-level = 2
+
+[profile.dev.package.fastcrypto-vdf]
+opt-level = 2
+
+[profile.dev.package.iota-move-natives-latest]
 opt-level = 2
 
 [profile.simulator]
@@ -298,7 +380,7 @@ jsonrpsee = { version = "0.24", features = ["server", "macros", "client-core", "
 lru = "0.12"
 mockall = "0.11.4"
 moka = { version = "0.12.12", default-features = false, features = ["sync"] }
-msim = { git = "https://github.com/iotaledger/iota-sim.git", rev = "c1614cba95bde47819471ae90ed9207182548a40", package = "msim" }
+msim = { git = "https://github.com/iotaledger/iota-sim.git", rev = "78dcb6e81b16a772fff2579db9ed0fbf83b20ef3", package = "msim" }
 multiaddr = "0.18.2"
 nonempty = "0.9.0"
 num_cpus = "1.15.0"
@@ -311,7 +393,6 @@ passkey-authenticator = "0.4.0"
 passkey-client = "0.4.0"
 passkey-types = "0.4.0"
 pin-project-lite = "0.2.15"
-pretty_assertions = { version = "1.4.0" }
 proc-macro2 = "1.0.95"
 proptest = "1.6.0"
 prost = "0.14"
@@ -394,9 +475,9 @@ iota-graphql-config = { path = "crates/iota-graphql-config" }
 iota-graphql-rpc = { path = "crates/iota-graphql-rpc" }
 iota-graphql-rpc-client = { path = "crates/iota-graphql-rpc-client" }
 iota-graphql-rpc-headers = { path = "crates/iota-graphql-rpc-headers" }
-iota-grpc-client = { version = "1.1.0", package = "iota-sdk-grpc-client", features = ["unstable"] }
+iota-grpc-client = { version = "1.2.0", package = "iota-sdk-grpc-client", features = ["unstable"] }
 iota-grpc-server = { path = "crates/iota-grpc-server" }
-iota-grpc-types = { version = "1.1.0", package = "iota-sdk-grpc-types", features = ["unstable"] }
+iota-grpc-types = { version = "1.2.0", package = "iota-sdk-grpc-types", features = ["unstable"] }
 iota-http = { path = "crates/iota-http" }
 iota-indexer = { path = "crates/iota-indexer" }
 iota-indexer-streaming = { path = "crates/iota-indexer-streaming" }
@@ -430,10 +511,10 @@ iota-protocol-config-macros = { path = "crates/iota-protocol-config-macros" }
 iota-replay = { path = "crates/iota-replay" }
 iota-sdk = { path = "crates/iota-sdk" }
 iota-sdk-crypto = { version = "1.1.0", default-features = false, features = ["unstable"] }
-iota-sdk-graphql-client = { version = "1.1.0", default-features = false, features = ["unstable", "tls-ring"] }
-iota-sdk-move-types = { version = "1.1.0", default-features = false, features = ["unstable"] }
-iota-sdk-transaction-builder = { version = "1.1.0", default-features = false, features = ["unstable"] }
-iota-sdk-types = { version = "1.1.0", default-features = false, features = ["unstable"] }
+iota-sdk-graphql-client = { version = "1.2.0", default-features = false, features = ["unstable", "tls-ring"] }
+iota-sdk-move-types = { version = "1.2.0", default-features = false, features = ["unstable"] }
+iota-sdk-transaction-builder = { version = "1.2.0", default-features = false, features = ["unstable"] }
+iota-sdk-types = { version = "1.2.0", default-features = false, features = ["unstable"] }
 iota-simulator = { path = "crates/iota-simulator" }
 iota-snapshot = { path = "crates/iota-snapshot" }
 iota-source-validation = { path = "crates/iota-source-validation" }

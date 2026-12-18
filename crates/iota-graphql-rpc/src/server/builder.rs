@@ -1159,6 +1159,186 @@ pub mod tests {
         assert_eq!(err, vec!["Query has over 4 nodes".to_string()]);
     }
 
+    pub async fn test_introspection_query_depth_limit_impl() {
+        let service_config = ServiceConfig {
+            limits: Limits {
+                max_query_depth: 5,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let schema = prep_schema(None, Some(service_config))
+            .await
+            .context_data(PayloadSize(100))
+            .extension(QueryLimitsChecker)
+            .build_schema();
+
+        // `__Type.fields` and `__Field.type` let an introspection query nest
+        // without limit, and the size of the response grows with each level.
+        let response = schema
+            .execute("{ __schema { types { fields { type { fields { type { name } } } } } } }")
+            .await;
+        assert!(response.is_err(), "the query should fail");
+        let errs: Vec<_> = response
+            .into_result()
+            .unwrap_err()
+            .into_iter()
+            .map(|e| e.message)
+            .collect();
+        assert_eq!(errs, vec!["Query nesting is over 5".to_string()]);
+    }
+
+    pub async fn test_introspection_output_node_limit_impl() {
+        let service_config = ServiceConfig {
+            limits: Limits {
+                max_introspection_output_nodes: 500,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // The query has depth 19, so it is in the default depth limit. Each
+        // `fields { type {` pair multiplies the size of the response.
+        const QUERY: &str = "{ __schema { types { \
+            fields { type { fields { type { fields { type { fields { type { \
+            fields { type { fields { type { fields { type { fields { type { \
+            name \
+            } } } } } } } } } } } } } } } } } } }";
+
+        let schema = prep_schema(None, Some(service_config))
+            .await
+            .context_data(PayloadSize(QUERY.len() as u64))
+            .extension(QueryLimitsChecker)
+            .build_schema();
+
+        let response = schema.execute(QUERY).await;
+        assert!(response.is_err(), "the query should fail");
+        let mut errs: Vec<_> = response
+            .into_result()
+            .unwrap_err()
+            .into_iter()
+            .map(|e| e.message)
+            .collect();
+        // Each field that resolves after the limit adds the same error.
+        errs.dedup();
+        assert_eq!(
+            errs,
+            vec!["Introspection output has over 500 nodes".to_string()]
+        );
+    }
+
+    pub async fn test_standard_introspection_query_impl() {
+        // The query of `getIntrospectionQuery()` in graphql-js 16.15.0, with all
+        // boolean options set to `true` and the default `typeDepth` of 9.
+        // `experimentalDirectiveDeprecation` is the exception, because
+        // async-graphql does not support its fields. GraphiQL and client code
+        // generators send this query or a smaller variant of it:
+        // https://github.com/graphql/graphql-js/blob/v16.15.0/src/utilities/getIntrospectionQuery.ts#L102-L224
+        const QUERY: &str = r#"
+            query IntrospectionQuery {
+              __schema {
+                description
+                queryType { name kind }
+                mutationType { name kind }
+                subscriptionType { name kind }
+                types { ...FullType }
+                directives {
+                  name
+                  description
+                  isRepeatable
+                  locations
+                  args(includeDeprecated: true) { ...InputValue }
+                }
+              }
+            }
+
+            fragment FullType on __Type {
+              kind
+              name
+              description
+              specifiedByURL
+              isOneOf
+              fields(includeDeprecated: true) {
+                name
+                description
+                args(includeDeprecated: true) { ...InputValue }
+                type { ...TypeRef }
+                isDeprecated
+                deprecationReason
+              }
+              inputFields(includeDeprecated: true) { ...InputValue }
+              interfaces { ...TypeRef }
+              enumValues(includeDeprecated: true) {
+                name
+                description
+                isDeprecated
+                deprecationReason
+              }
+              possibleTypes { ...TypeRef }
+            }
+
+            fragment InputValue on __InputValue {
+              name
+              description
+              type { ...TypeRef }
+              defaultValue
+              isDeprecated
+              deprecationReason
+            }
+
+            fragment TypeRef on __Type {
+              kind
+              name
+              ofType {
+                kind
+                name
+                ofType {
+                  kind
+                  name
+                  ofType {
+                    kind
+                    name
+                    ofType {
+                      kind
+                      name
+                      ofType {
+                        kind
+                        name
+                        ofType {
+                          kind
+                          name
+                          ofType {
+                            kind
+                            name
+                            ofType {
+                              kind
+                              name
+                              ofType {
+                                kind
+                                name
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+        "#;
+
+        let schema = prep_schema(None, None)
+            .await
+            .context_data(PayloadSize(QUERY.len() as u64))
+            .extension(QueryLimitsChecker)
+            .build_schema();
+
+        let response = schema.execute(QUERY).await;
+        assert!(response.is_ok(), "{:?}", response.errors);
+    }
+
     pub async fn test_query_default_page_limit_impl(connection_config: ConnectionConfig) {
         let service_config = ServiceConfig {
             limits: Limits {

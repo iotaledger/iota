@@ -93,6 +93,9 @@ impl GasPriceFeedbackTester {
 
         let mut protocol_config =
             ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
+        // Per-object congestion control alone; some of these configurations
+        // turn off what execution-worker congestion control requires.
+        protocol_config.disable_max_concurrent_execution_workers_for_testing();
         protocol_config.set_enable_pcool_flow_for_testing(pcool);
         if pcool {
             // Consecutive commits here reuse the objects the previous commit

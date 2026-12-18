@@ -43,7 +43,7 @@ use crate::{
     },
     block_manager::BlockManager,
     block_rate_limiter::BlockRateLimiter,
-    commit::{CertifiedCommits, CommitAPI, PendingSubDag},
+    commit::{CommitAPI, PendingSubDag},
     commit_observer::{CommitObserver, CommittedSubDagSource},
     commit_syncer::fast::FastSyncOutput,
     commit_vote_monitor::CommitVoteMonitor,
@@ -570,42 +570,27 @@ impl Core {
         Ok(())
     }
 
-    // Adds the certified commits that have been synced via the commit syncer. We
-    // are using the commit info to skip running the decision
-    // rule and immediately commit the corresponding leaders and sub dags.
+    /// Adds the block headers and transactions of commits fetched by the
+    /// regular commit syncer. Returns the same as `add_block_headers`.
+    /// Only for headers of commits with verified votes: they skip the
+    /// one-header-per-slot cap and the far-future round bound.
     #[tracing::instrument(skip_all)]
-    pub(crate) fn add_certified_commits(
+    pub(crate) fn add_commit_sync_headers_and_transactions(
         &mut self,
-        certified_commits: CertifiedCommits,
+        block_headers: Vec<VerifiedBlockHeader>,
+        transactions: Vec<CommitmentVerifiedTransactions>,
     ) -> ConsensusResult<(
         BTreeSet<BlockRef>,
         BTreeMap<TransactionRef, BTreeSet<AuthorityIndex>>,
     )> {
-        let _scope = monitored_scope("Core::add_certified_commits");
+        let _scope = monitored_scope("Core::add_commit_sync_headers_and_transactions");
 
-        // First, collect and add all transactions from certified commits.
-        // Transactions must be added before processing commits to ensure they are
-        // available when creating new commits.
-        let all_transactions: Vec<CommitmentVerifiedTransactions> = certified_commits
-            .commits()
-            .iter()
-            .flat_map(|commit| commit.transactions())
-            .cloned()
-            .collect();
-
-        if !all_transactions.is_empty() {
-            self.add_transactions(all_transactions, DataSource::CommitSyncer)?;
+        // Add the transactions first: accepting the headers can create commits that need
+        // them.
+        if !transactions.is_empty() {
+            self.add_transactions(transactions, DataSource::CommitSyncer)?;
         }
 
-        // Then collect and add block headers.
-        let block_headers = certified_commits
-            .commits()
-            .iter()
-            .flat_map(|commit| commit.block_headers())
-            .cloned()
-            .collect::<Vec<_>>();
-
-        // Add block headers in certified commits to the block manager.
         self.add_block_headers(block_headers, DataSource::CommitSyncer)
     }
 
@@ -1285,9 +1270,7 @@ impl Core {
         verified_block
     }
 
-    /// Runs commit rule to attempt to commit additional blocks from the DAG. If
-    /// any `certified_commits` are provided, then it will attempt to commit
-    /// those first before trying to commit any further leaders.
+    /// Runs commit rule to attempt to commit additional blocks from the DAG.
     #[instrument(level = "trace", skip_all)]
     fn try_commit(
         &mut self,
@@ -1339,9 +1322,6 @@ impl Core {
                 fail_point!("consensus-after-leader-schedule-change");
             }
             assert!(commits_until_update > 0);
-
-            // Always try to process the synced commits first. If there are certified
-            // commits to process then the decided leaders and the commits will be returned.
 
             let mut decided_leaders = self.committer.try_decide(self.last_finalized_leader);
 
@@ -2178,17 +2158,12 @@ mod test {
     async fn test_core_recover_from_store_for_partial_round() {
         telemetry_subscribers::init_for_testing();
 
-        let (context, mut key_pairs) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let store = Arc::new(MemStore::new());
-        let (_transaction_client, tx_receiver, priority_tx_receiver) =
-            TransactionClient::new(context.clone());
-        let transaction_consumer =
-            TransactionConsumer::new(tx_receiver, priority_tx_receiver, context.clone());
+        let (context, _keys) = Context::new_for_test(4);
+        let store: Arc<dyn Store> = Arc::new(MemStore::new());
 
         // Create test blocks for all authorities except our's (index = 0). For
         // round 4 only produce f+1 blocks, so skip authority 1 as well.
-        let mut dag_builder = DagBuilder::new(context.clone());
+        let mut dag_builder = DagBuilder::new(Arc::new(context.clone()));
         let own_authority = vec![context.own_index];
         let round_4_skipped = (0..context.committee.validity_threshold() as u8)
             .map(AuthorityIndex::new_for_test)
@@ -2221,57 +2196,28 @@ mod test {
             )
             .expect("Storage error");
 
-        // create dag state after all blocks have been written to store
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store.clone())));
-        let block_manager = BlockManager::new(context.clone(), dag_state.clone());
-        let leader_schedule = Arc::new(LeaderSchedule::from_store(
+        // Now spin up core
+        let mut fixture = CoreTestFixture::new(
             context.clone(),
-            dag_state.clone(),
-        ));
-
-        let (sender, _receiver) = unbounded_channel("consensus_output");
-        let commit_observer = CommitObserver::new(
-            context.clone(),
-            CommitConsumer::new(sender.clone(), 0),
-            dag_state.clone(),
-            store.clone(),
-            leader_schedule.clone(),
+            vec![1; 4],
+            AuthorityIndex::new_for_test(0),
+            false,
+            false,
+            Some(store.clone()),
         )
         .await;
 
-        // Check no commits have been persisted to dag_state & store
-        let last_commit = store.read_last_commit().unwrap();
-        assert!(last_commit.is_none());
-        assert_eq!(dag_state.read().last_commit_index(), 0);
-
-        // Now spin up core
-        let (signals, signal_receivers) = CoreSignals::new(context.clone());
-        // Need at least one subscriber to the block broadcast channel.
-        let mut block_receiver = signal_receivers.block_broadcast_receiver();
-        let mut core = Core::new(
-            context.clone(),
-            leader_schedule,
-            transaction_consumer,
-            block_manager,
-            true,
-            commit_observer,
-            signals,
-            key_pairs.remove(context.own_index.value()).1,
-            dag_state.clone(),
-            false,
-            Arc::new(CommitVoteMonitor::new(context.clone())),
-        );
-
         // Clock round should have advanced to 5 during recovery because
         // a quorum has formed in round 4.
-        let mut new_round = signal_receivers.new_round_receiver();
+        let mut new_round = fixture.signal_receivers.new_round_receiver();
         assert_eq!(*new_round.borrow_and_update(), 5);
 
         // During recovery the core first proposes for rounds 2 and 3, which
         // the clock passed while it was down (round 1 is the local commit
         // round), then for round 4.
         for round in 2..=4 {
-            let proposed_block = block_receiver
+            let proposed_block = fixture
+                .block_receiver
                 .recv()
                 .await
                 .expect("A block should have been created");
@@ -2289,7 +2235,10 @@ mod test {
         }
 
         // Run commit rule.
-        core.try_commit(CommittedSubDagSource::Consensus).ok();
+        fixture
+            .core
+            .try_commit(CommittedSubDagSource::Consensus)
+            .ok();
         let last_commit = store
             .read_last_commit()
             .unwrap()
@@ -2299,7 +2248,7 @@ mod test {
         // rounds up to round 4. So we should commit leaders in round 1 & 2 as soon
         // as the new block for round 4 is proposed.
         assert_eq!(last_commit.index(), 2);
-        assert_eq!(dag_state.read().last_commit_index(), 2);
+        assert_eq!(fixture.core.dag_state.read().last_commit_index(), 2);
         let all_stored_commits = store.scan_commits((0..=CommitIndex::MAX).into()).unwrap();
         assert_eq!(all_stored_commits.len(), 2);
     }
@@ -2474,49 +2423,17 @@ mod test {
     #[tokio::test]
     async fn test_core_propose_once_receiving_a_quorum() {
         telemetry_subscribers::init_for_testing();
-        let (context, mut key_pairs) = Context::new_for_test(4);
-        let context = Arc::new(context);
-
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store.clone())));
-
-        let block_manager = BlockManager::new(context.clone(), dag_state.clone());
-        let leader_schedule = Arc::new(LeaderSchedule::from_store(
+        let (context, _keys) = Context::new_for_test(4);
+        let mut fixture = CoreTestFixture::new(
             context.clone(),
-            dag_state.clone(),
-        ));
-
-        let (_transaction_client, tx_receiver, priority_tx_receiver) =
-            TransactionClient::new(context.clone());
-        let transaction_consumer =
-            TransactionConsumer::new(tx_receiver, priority_tx_receiver, context.clone());
-        let (signals, signal_receivers) = CoreSignals::new(context.clone());
-        // Need at least one subscriber to the block broadcast channel.
-        let _block_receiver = signal_receivers.block_broadcast_receiver();
-
-        let (sender, _receiver) = unbounded_channel("consensus_output");
-        let commit_observer = CommitObserver::new(
-            context.clone(),
-            CommitConsumer::new(sender.clone(), 0),
-            dag_state.clone(),
-            store.clone(),
-            leader_schedule.clone(),
+            vec![1; 4],
+            AuthorityIndex::new_for_test(0),
+            false,
+            false,
+            None,
         )
         .await;
-
-        let mut core = Core::new(
-            context.clone(),
-            leader_schedule,
-            transaction_consumer,
-            block_manager,
-            true,
-            commit_observer,
-            signals,
-            key_pairs.remove(context.own_index.value()).1,
-            dag_state.clone(),
-            false,
-            Arc::new(CommitVoteMonitor::new(context.clone())),
-        );
+        let core = &mut fixture.core;
 
         let mut expected_ancestors = BTreeSet::new();
 
@@ -2572,9 +2489,9 @@ mod test {
         assert_eq!(ancestors, expected_ancestors);
 
         // Check no commits have been persisted to dag_state & store
-        let last_commit = store.read_last_commit().unwrap();
+        let last_commit = fixture.store.read_last_commit().unwrap();
         assert!(last_commit.is_none());
-        assert_eq!(dag_state.read().last_commit_index(), 0);
+        assert_eq!(core.dag_state.read().last_commit_index(), 0);
     }
 
     /// Validates `min_ancestor_round`, the helper driving
@@ -2625,52 +2542,21 @@ mod test {
     #[tokio::test]
     async fn test_core_set_min_propose_round() {
         telemetry_subscribers::init_for_testing();
-        let (context, mut key_pairs) = Context::new_for_test(4);
-        let context = Arc::new(context.with_parameters(Parameters {
+        let (context, _keys) = Context::new_for_test(4);
+        let context = context.with_parameters(Parameters {
             sync_last_known_own_block_timeout: Duration::from_millis(2_000),
             ..Default::default()
-        }));
-
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store.clone())));
-
-        let block_manager = BlockManager::new(context.clone(), dag_state.clone());
-        let leader_schedule = Arc::new(LeaderSchedule::from_store(
+        });
+        let mut fixture = CoreTestFixture::new(
             context.clone(),
-            dag_state.clone(),
-        ));
-
-        let (_transaction_client, tx_receiver, priority_tx_receiver) =
-            TransactionClient::new(context.clone());
-        let transaction_consumer =
-            TransactionConsumer::new(tx_receiver, priority_tx_receiver, context.clone());
-        let (signals, signal_receivers) = CoreSignals::new(context.clone());
-        // Need at least one subscriber to the block broadcast channel.
-        let _block_receiver = signal_receivers.block_broadcast_receiver();
-
-        let (sender, _receiver) = unbounded_channel("consensus_output");
-        let commit_observer = CommitObserver::new(
-            context.clone(),
-            CommitConsumer::new(sender, 0),
-            dag_state.clone(),
-            store,
-            leader_schedule.clone(),
+            vec![1; 4],
+            AuthorityIndex::new_for_test(0),
+            true,
+            false,
+            None,
         )
         .await;
-
-        let mut core = Core::new(
-            context.clone(),
-            leader_schedule,
-            transaction_consumer,
-            block_manager,
-            true,
-            commit_observer,
-            signals,
-            key_pairs.remove(context.own_index.value()).1,
-            dag_state,
-            true,
-            Arc::new(CommitVoteMonitor::new(context.clone())),
-        );
+        let core = &mut fixture.core;
 
         // No new block should have been produced
         assert_eq!(
@@ -2688,7 +2574,7 @@ mod test {
 
         // Create blocks for the whole network - even "our" node in order to replicate
         // an "amnesia" recovery.
-        let mut builder = DagBuilder::new(context.clone());
+        let mut builder = DagBuilder::new(Arc::new(context.clone()));
         builder.layers(1..=10).build();
 
         // Process all the blocks
@@ -3393,7 +3279,7 @@ mod test {
             .authorities(active_authorities)
             .skip_ancestor_links(authorities_to_skip_ancestors)
             .build();
-        let sub_dags_and_commits = dag_builder.get_sub_dag_and_certified_commits(1..=total_rounds);
+        let sub_dags_and_commits = dag_builder.get_sub_dag_and_commits(1..=total_rounds);
 
         let (mut core_own, mut commit_receiver_own) =
             (core_fixture_own.core, core_fixture_own.commit_receiver);
@@ -3433,16 +3319,16 @@ mod test {
                 break;
             }
         }
-        // Now the node that tries to catch up will sync the certified commits
-        // The commits contain only the headers
-        let certified_commits = sub_dags_and_commits
+        // Now the node that tries to catch up gets only the headers of the committed
+        // sub-dags.
+        let block_headers = sub_dags_and_commits
             .iter()
-            .map(|(_, c)| c.clone())
-            .collect::<Vec<_>>();
+            .flat_map(|(sub_dag, _)| sub_dag.headers.clone())
+            .collect();
         let mut core_catch_up = core_fixture_catch_up.core;
         let (missing_references, missing_transactions) = core_catch_up
-            .add_certified_commits(CertifiedCommits::new(certified_commits))
-            .expect("We should not fail with certified commits");
+            .add_commit_sync_headers_and_transactions(block_headers, Vec::new())
+            .expect("adding commit sync headers and transactions should succeed");
         assert!(missing_references.is_empty());
         let first_missing_transaction_from_skipped = *missing_transactions
             .iter()
@@ -3515,7 +3401,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_add_certified_commits() {
+    async fn test_add_commit_sync_headers_and_transactions() {
         telemetry_subscribers::init_for_testing();
 
         let (context, _key_pairs) = Context::new_for_test(4);
@@ -3560,7 +3446,7 @@ mod test {
         }
 
         // Get all the committed sub dags up to round 10
-        let sub_dags_and_commits = dag_builder.get_sub_dag_and_certified_commits(1..=10);
+        let sub_dags_and_commits = dag_builder.get_sub_dag_and_commits(1..=10);
 
         // Now try to commit up to the latest leader (round = 4). Do not provide any
         // certified commits.
@@ -3589,12 +3475,12 @@ mod test {
 
         // The commits of leader rounds 5-8 should be committed via the certified
         // commits.
-        let certified_commits = sub_dags_and_commits
+        let certified_block_headers = sub_dags_and_commits
             .iter()
             .skip(3)
             .take(5)
-            .map(|(_, c)| c.clone())
-            .collect::<Vec<_>>();
+            .flat_map(|(sub_dag, _)| sub_dag.headers.clone())
+            .collect();
 
         // Now only add the blocks of rounds 8..=12. The blocks up to round 7 should be
         // accepted via the certified commits processing.
@@ -3607,7 +3493,7 @@ mod test {
 
         // The corresponding blocks of the certified commits should be accepted and
         // stored before linearizing and committing the DAG.
-        core.add_certified_commits(CertifiedCommits::new(certified_commits))
+        core.add_commit_sync_headers_and_transactions(certified_block_headers, Vec::new())
             .expect("Should not fail");
 
         let commits = store.scan_commits((6..=10).into()).unwrap();

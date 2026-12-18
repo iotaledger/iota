@@ -10,7 +10,7 @@ use std::{
 use iota_sdk_move_types::{
     MoveType,
     iota_framework::{
-        config::Config,
+        config::{Config, Setting},
         deny_list::{AddressKey, ConfigKey, ConfigWriteCap, GlobalPauseKey},
         dynamic_object_field::Wrapper,
     },
@@ -22,7 +22,6 @@ use tracing::{error, instrument};
 use crate::{
     IOTA_DENY_LIST_OBJECT_ID,
     base_types::EpochId,
-    config::Setting,
     dynamic_field::get_dynamic_field_from_store,
     error::{
         ExecutionError, ExecutionErrorKind, IotaError, IotaResult, UserInputError, UserInputResult,
@@ -215,6 +214,12 @@ fn try_coin_type_denial(
 /// Returns 1) whether the coin deny list check passed,
 ///         2) the deny lists checked
 ///         2) the number of regulated coin owners checked.
+///
+/// # Panics
+///
+/// Panics if `object_store` fails to read the deny list. Reading the failure
+/// as not denied, or as an execution error, would give effects that differ
+/// from those of the other validators.
 pub fn check_coin_deny_list_v1_during_execution(
     written_objects: &BTreeMap<ObjectId, Object>,
     cur_epoch: EpochId,
@@ -240,7 +245,8 @@ pub fn check_coin_deny_list_v1_during_execution(
     let new_regulated_coin_owners = new_coin_owners
         .into_iter()
         .filter_map(|(coin_type, owners)| {
-            let deny_list_config = get_per_type_coin_deny_list_v1(&coin_type, object_store)?;
+            let deny_list_config = try_get_per_type_coin_deny_list_v1(&coin_type, object_store)
+                .expect("the deny list must be readable during execution")?;
             Some((coin_type, (deny_list_config, owners)))
         })
         .collect::<BTreeMap<_, _>>();
@@ -259,20 +265,38 @@ pub fn check_coin_deny_list_v1_during_execution(
     }
 }
 
+/// Fails if one of the coin types in `new_regulated_coin_owners` is paused for
+/// every address, or one of its new owners is denied for it, with the deny
+/// lists read as they stood at the start of `cur_epoch`.
+///
+/// # Panics
+///
+/// Panics if `object_store` fails to read the deny list.
 fn check_new_regulated_coin_owners(
     new_regulated_coin_owners: BTreeMap<String, (Config<ConfigWriteCap>, BTreeSet<Address>)>,
     cur_epoch: EpochId,
     object_store: &dyn ObjectStore,
 ) -> Result<(), ExecutionError> {
     for (coin_type, (deny_list, owners)) in new_regulated_coin_owners {
-        if check_global_pause(&deny_list, object_store, Some(cur_epoch)) {
+        if try_read_config_setting(
+            object_store,
+            &deny_list,
+            GlobalPauseKey::default(),
+            Some(cur_epoch),
+        )
+        .expect("the deny list must be readable during execution")
+        .unwrap_or(false)
+        {
             return Err(ExecutionError::new(
                 ExecutionErrorKind::CoinTypeGlobalPause { coin_type },
                 None,
             ));
         }
         for owner in owners {
-            if check_address_denied_by_config(&deny_list, owner, object_store, Some(cur_epoch)) {
+            if try_read_config_setting(object_store, &deny_list, AddressKey(owner), Some(cur_epoch))
+                .expect("the deny list must be readable during execution")
+                .unwrap_or(false)
+            {
                 return Err(ExecutionError::new(
                     ExecutionErrorKind::AddressDeniedForCoin {
                         address: owner,
@@ -287,10 +311,13 @@ fn check_new_regulated_coin_owners(
 }
 
 /// The deny-list config of `coin_type`, or `None` if it has none. Every error
-/// of `object_store` also reads as `None`, so as not denied. That is
-/// deliberate for the callers outside post-consensus validation at a commit,
-/// whose behaviour must not change. A read that every validator must agree
-/// on goes through [`coin_deny_list_v1_denial`], which returns those errors.
+/// of `object_store` also reads as `None`, so as not denied, which suits only
+/// a decision local to the validator, such as pre-consensus admission. A read
+/// that every validator must agree on goes through
+/// [`coin_deny_list_v1_denial()`], which returns those errors, or through
+/// [`check_coin_deny_list_v1_during_execution()`] or
+/// [`check_coin_deny_list_v1_for_sender_during_execution()`], which panic on
+/// them.
 #[instrument(level = "trace", skip_all)]
 pub fn get_per_type_coin_deny_list_v1(
     coin_type: &String,
@@ -377,7 +404,7 @@ pub fn get_deny_list_obj_initial_shared_version(object_store: &dyn ObjectStore) 
 /// Reads the value of the setting, giving `newer_value` if the current epoch is
 /// greater than `newer_value_epoch`, and `older_value_opt` otherwise.
 /// If `cur_epoch` is `None`, the `newer_value` is always returned.
-/// Every error of `object_store` reads as `None`, deliberately, as for
+/// Every error of `object_store` reads as `None`, as for
 /// [`get_per_type_coin_deny_list_v1`]; [`try_read_config_setting`] returns
 /// them.
 fn read_config_setting<K, V>(
@@ -469,8 +496,15 @@ pub fn coin_type_for_denylist_check(struct_tag: &StructTag) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
+
+    use iota_sdk_types::{MoveStruct, Owner, TransactionDigest, TypeTag};
+
     use super::*;
-    use crate::storage::error::{Error as StorageError, Result as StorageResult};
+    use crate::{
+        object::{MoveStructExt, OBJECT_START_VERSION},
+        storage::error::{Error as StorageError, Result as StorageResult},
+    };
 
     /// An object store whose every read fails, as a failing database would.
     struct FailingObjectStore;
@@ -515,5 +549,43 @@ mod tests {
             &store,
         )
         .unwrap();
+    }
+
+    /// Written objects that hold one coin of a type other than IOTA, owned by
+    /// an address, so that [`check_coin_deny_list_v1_during_execution()`]
+    /// looks up the deny list of that type.
+    fn written_regulated_coin() -> BTreeMap<ObjectId, Object> {
+        let coin_type = TypeTag::from_str("0xabc::regulated_coin::REGULATED_COIN").unwrap();
+        let coin = Object::new_move(
+            MoveStruct::new_coin(coin_type, OBJECT_START_VERSION, ObjectId::random(), 1),
+            Owner::Address(Address::random()),
+            TransactionDigest::GENESIS_MARKER,
+        );
+
+        BTreeMap::from([(coin.id(), coin)])
+    }
+
+    /// Reading the failure as not denied would let a transfer to a denied
+    /// address succeed on the node whose read failed, while the other nodes
+    /// fail it.
+    #[test]
+    #[should_panic(expected = "the deny list must be readable during execution")]
+    fn written_coin_check_panics_when_deny_list_cannot_be_read() {
+        check_coin_deny_list_v1_during_execution(&written_regulated_coin(), 1, &FailingObjectStore);
+    }
+
+    /// The coin's owner is still counted, since the gas charged for coin
+    /// transfers does not depend on whether the coin type has a deny list.
+    #[test]
+    fn written_coin_check_passes_without_deny_list() {
+        let store: BTreeMap<ObjectId, Object> = BTreeMap::new();
+
+        let DenyListResult {
+            result,
+            num_non_gas_coin_owners,
+        } = check_coin_deny_list_v1_during_execution(&written_regulated_coin(), 1, &store);
+
+        result.unwrap();
+        assert_eq!(num_non_gas_coin_owners, 1);
     }
 }

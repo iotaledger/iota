@@ -1388,10 +1388,12 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-json"
-version = "0.62.5"
+version = "0.62.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9648b0bb82a2eedd844052c6ad2a1a822d1f8e3adee5fbf668366717e428856a"
+checksum = "701a947f4797e52a911e114a898667c746c39feea467bbd1abd7b3721f702ffa"
 dependencies = [
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
  "aws-smithy-types",
 ]
 
@@ -1440,9 +1442,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-runtime-api"
-version = "1.12.0"
+version = "1.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b71a13df6ada0aafbf21a73bdfcdf9324cfa9df77d96b8446045be3cde61b42e"
+checksum = "9db177daa6ba8afb9ee1aefcf548c907abcf52065e394ee11a92780057fe0e8c"
 dependencies = [
  "aws-smithy-async",
  "aws-smithy-runtime-api-macros",
@@ -1468,10 +1470,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "aws-smithy-types"
-version = "1.4.7"
+name = "aws-smithy-schema"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d73dbfbaa8e4bc57b9045137680b958d274823509a360abfd8e1d514d40c95c"
+checksum = "7442cb268338f0eb8278140a107c046756aa01093d8ef5e99628d34ae09c94f5"
+dependencies = [
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "http 1.5.0",
+]
+
+[[package]]
+name = "aws-smithy-types"
+version = "1.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2085f9721fb3755821f8db7611a67ed15f4d6fdba6785b4db8ed7cd18eebee0f"
 dependencies = [
  "base64-simd",
  "bytes",
@@ -1483,9 +1496,7 @@ dependencies = [
  "http-body 1.0.1",
  "http-body-util",
  "itoa",
- "num-integer",
  "pin-project-lite",
- "pin-utils",
  "ryu",
  "serde",
  "time",
@@ -1863,7 +1874,7 @@ checksum = "230c5f1ca6a325a32553f8640d31ac9b49f2411e901e427570154868b46da4f7"
 
 [[package]]
 name = "bin-version"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "const-str",
  "git-version",
@@ -3178,7 +3189,7 @@ dependencies = [
 
 [[package]]
 name = "dag-visualizer-proto"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "prost 0.14.3",
  "prost-build",
@@ -3897,13 +3908,13 @@ dependencies = [
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der 0.8.2",
  "digest 0.11.2",
- "elliptic-curve 0.14.1",
+ "elliptic-curve 0.14.3",
  "rfc6979 0.6.0",
  "signature 3.0.0",
  "spki 0.8.0",
@@ -3978,9 +3989,9 @@ dependencies = [
 
 [[package]]
 name = "elliptic-curve"
-version = "0.14.1"
+version = "0.14.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d65aa39b3a5c1c9c1b745c9a019234bb7a21b77abcb4f4d266d706e2d577d65"
+checksum = "900f37e7e18d74a2347389af6cd69e3a30d5cc9e697f40004865679aa75e9c7c"
 dependencies = [
  "base16ct 1.0.0",
  "crypto-bigint 0.7.10",
@@ -5678,7 +5689,7 @@ checksum = "8bb03732005da905c88227371639bf1ad885cc712789c011c31c5fb3ab3ccf02"
 
 [[package]]
 name = "iota"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anemo",
  "anyhow",
@@ -5807,7 +5818,7 @@ dependencies = [
 
 [[package]]
 name = "iota-adapter-transactional-tests"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "datatest-stable",
  "iota-transactional-test-runner",
@@ -5815,7 +5826,7 @@ dependencies = [
 
 [[package]]
 name = "iota-analytics-indexer"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "arrow-array 54.3.1",
@@ -5859,7 +5870,7 @@ dependencies = [
 
 [[package]]
 name = "iota-analytics-indexer-derive"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5868,7 +5879,7 @@ dependencies = [
 
 [[package]]
 name = "iota-authority-aggregation"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "futures",
  "iota-metrics",
@@ -5898,7 +5909,7 @@ dependencies = [
 
 [[package]]
 name = "iota-cluster-test"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5936,7 +5947,7 @@ dependencies = [
 
 [[package]]
 name = "iota-common"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "futures",
  "getrandom 0.4.3",
@@ -5952,7 +5963,7 @@ dependencies = [
 
 [[package]]
 name = "iota-config"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anemo",
  "anyhow",
@@ -5985,7 +5996,7 @@ dependencies = [
 
 [[package]]
 name = "iota-core"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anemo",
  "anyhow",
@@ -5993,7 +6004,6 @@ dependencies = [
  "async-trait",
  "bcs 0.2.1",
  "bytes",
- "clap",
  "criterion",
  "dashmap",
  "diffy",
@@ -6013,6 +6023,7 @@ dependencies = [
  "iota-framework",
  "iota-genesis-builder",
  "iota-genesis-common",
+ "iota-http",
  "iota-json-rpc-types",
  "iota-macros",
  "iota-metrics",
@@ -6051,7 +6062,6 @@ dependencies = [
  "parking_lot 0.12.3",
  "pin-project-lite",
  "pprof",
- "pretty_assertions",
  "prometheus-filtered",
  "proptest",
  "quinn-proto",
@@ -6061,7 +6071,6 @@ dependencies = [
  "rstest",
  "scopeguard",
  "serde",
- "serde-reflection",
  "serde_json",
  "serde_yaml",
  "starfish-config",
@@ -6087,7 +6096,7 @@ dependencies = [
 
 [[package]]
 name = "iota-cost"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "bcs 0.2.1",
@@ -6108,7 +6117,7 @@ dependencies = [
 
 [[package]]
 name = "iota-data-ingestion"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6141,7 +6150,7 @@ dependencies = [
 
 [[package]]
 name = "iota-data-ingestion-core"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6164,6 +6173,7 @@ dependencies = [
  "object_store 0.14.2",
  "prometheus-filtered",
  "rand 0.10.3",
+ "rstest",
  "rustls",
  "serde",
  "serde_json",
@@ -6179,7 +6189,7 @@ dependencies = [
 
 [[package]]
 name = "iota-e2e-tests"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6236,6 +6246,7 @@ dependencies = [
  "prost-types 0.14.3",
  "rand 0.10.3",
  "rand 0.8.6",
+ "rstest",
  "serde",
  "serde_json",
  "telemetry-subscribers",
@@ -6244,12 +6255,13 @@ dependencies = [
  "tokio",
  "tonic 0.14.6",
  "tracing",
+ "typed-store",
  "url",
 ]
 
 [[package]]
 name = "iota-enum-compat-util"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "serde_yaml",
 ]
@@ -6289,7 +6301,7 @@ dependencies = [
 
 [[package]]
 name = "iota-faucet"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "async-recursion",
@@ -6336,7 +6348,7 @@ source = "git+https://github.com/iotaledger/flamegraph-svg?rev=ba681350dc9a72c9b
 
 [[package]]
 name = "iota-framework"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "bcs 0.2.1",
@@ -6360,7 +6372,7 @@ dependencies = [
 
 [[package]]
 name = "iota-framework-snapshot"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "bcs 0.2.1",
@@ -6378,7 +6390,7 @@ dependencies = [
 
 [[package]]
 name = "iota-framework-snapshot-manifest"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "iota-sdk-types",
  "serde",
@@ -6387,7 +6399,7 @@ dependencies = [
 
 [[package]]
 name = "iota-framework-tests"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "datatest-stable",
  "iota-adapter-latest",
@@ -6408,7 +6420,7 @@ dependencies = [
 
 [[package]]
 name = "iota-genesis-builder"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "bcs 0.2.1",
@@ -6437,7 +6449,7 @@ dependencies = [
 
 [[package]]
 name = "iota-genesis-common"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "iota-config",
  "iota-execution",
@@ -6449,7 +6461,7 @@ dependencies = [
 
 [[package]]
 name = "iota-graphql-config"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "quote",
  "syn 1.0.109",
@@ -6457,7 +6469,7 @@ dependencies = [
 
 [[package]]
 name = "iota-graphql-e2e-tests"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6466,11 +6478,12 @@ dependencies = [
  "iota-transactional-test-runner",
  "msim",
  "tokio",
+ "typed-store",
 ]
 
 [[package]]
 name = "iota-graphql-rpc"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "async-graphql",
@@ -6548,7 +6561,7 @@ dependencies = [
 
 [[package]]
 name = "iota-graphql-rpc-client"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "async-graphql",
@@ -6562,14 +6575,14 @@ dependencies = [
 
 [[package]]
 name = "iota-graphql-rpc-headers"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "axum 0.8.8",
 ]
 
 [[package]]
 name = "iota-grpc-server"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -6624,7 +6637,7 @@ dependencies = [
 
 [[package]]
 name = "iota-http"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "axum 0.8.8",
  "bytes",
@@ -6654,7 +6667,7 @@ dependencies = [
 
 [[package]]
 name = "iota-indexer"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -6739,7 +6752,7 @@ dependencies = [
 
 [[package]]
 name = "iota-indexer-builder"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6756,7 +6769,7 @@ dependencies = [
 
 [[package]]
 name = "iota-indexer-streaming"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "backoff",
  "diesel",
@@ -6774,7 +6787,7 @@ dependencies = [
 
 [[package]]
 name = "iota-json"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "bcs 0.2.1",
@@ -6795,7 +6808,7 @@ dependencies = [
 
 [[package]]
 name = "iota-json-rpc"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -6851,7 +6864,7 @@ dependencies = [
 
 [[package]]
 name = "iota-json-rpc-api"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "fastcrypto",
@@ -6871,7 +6884,7 @@ dependencies = [
 
 [[package]]
 name = "iota-json-rpc-tests"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6914,7 +6927,7 @@ dependencies = [
 
 [[package]]
 name = "iota-json-rpc-types"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "bcs 0.2.1",
@@ -6928,6 +6941,7 @@ dependencies = [
  "iota-names",
  "iota-package-resolver",
  "iota-protocol-config",
+ "iota-sdk-move-types",
  "iota-sdk-types",
  "iota-types",
  "itertools 0.13.0",
@@ -6949,7 +6963,7 @@ dependencies = [
 
 [[package]]
 name = "iota-keys"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "bip32",
@@ -6971,7 +6985,7 @@ dependencies = [
 
 [[package]]
 name = "iota-kvstore"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6992,7 +7006,7 @@ dependencies = [
 
 [[package]]
 name = "iota-localnet"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anemo",
  "anyhow",
@@ -7027,7 +7041,7 @@ dependencies = [
 
 [[package]]
 name = "iota-macros"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "futures",
  "iota-proc-macros",
@@ -7037,7 +7051,7 @@ dependencies = [
 
 [[package]]
 name = "iota-mainnet-unlocks"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7049,7 +7063,7 @@ dependencies = [
 
 [[package]]
 name = "iota-metric-checker"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "backoff",
@@ -7071,7 +7085,7 @@ dependencies = [
 
 [[package]]
 name = "iota-metrics"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anemo",
  "anemo-tower",
@@ -7116,7 +7130,7 @@ dependencies = [
 
 [[package]]
 name = "iota-move"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "bin-version",
@@ -7152,7 +7166,7 @@ dependencies = [
 
 [[package]]
 name = "iota-move-build"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "fastcrypto",
@@ -7175,7 +7189,7 @@ dependencies = [
 
 [[package]]
 name = "iota-move-lsp"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "bin-version",
  "clap",
@@ -7213,7 +7227,7 @@ dependencies = [
 
 [[package]]
 name = "iota-multiaddr"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anemo",
  "eyre",
@@ -7225,7 +7239,7 @@ dependencies = [
 
 [[package]]
 name = "iota-names"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "bcs 0.2.1",
@@ -7238,7 +7252,7 @@ dependencies = [
 
 [[package]]
 name = "iota-network"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anemo",
  "anemo-build",
@@ -7268,6 +7282,7 @@ dependencies = [
  "iota-types",
  "prometheus-filtered",
  "prost 0.14.3",
+ "prost-types 0.14.3",
  "rand 0.10.3",
  "rand 0.8.6",
  "serde",
@@ -7286,7 +7301,7 @@ dependencies = [
 
 [[package]]
 name = "iota-network-stack"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anemo",
  "bcs 0.2.1",
@@ -7322,7 +7337,7 @@ dependencies = [
 
 [[package]]
 name = "iota-node"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anemo",
  "anemo-tower",
@@ -7379,7 +7394,7 @@ dependencies = [
 
 [[package]]
 name = "iota-node-storage"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "async-trait",
  "iota-sdk-types",
@@ -7389,7 +7404,7 @@ dependencies = [
 
 [[package]]
 name = "iota-node-transaction-builder"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "bcs 0.2.1",
  "iota-node-storage",
@@ -7405,12 +7420,9 @@ dependencies = [
 
 [[package]]
 name = "iota-open-rpc"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
- "anyhow",
  "bcs 0.2.1",
- "clap",
- "fastcrypto",
  "iota-json",
  "iota-json-rpc",
  "iota-json-rpc-api",
@@ -7425,13 +7437,12 @@ dependencies = [
  "schemars 0.8.21",
  "serde",
  "serde_json",
- "tokio",
  "versions",
 ]
 
 [[package]]
 name = "iota-open-rpc-macros"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "derive-syn-parse",
  "itertools 0.13.0",
@@ -7443,7 +7454,7 @@ dependencies = [
 
 [[package]]
 name = "iota-package-alt"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "move-package-alt",
  "serde",
@@ -7451,7 +7462,7 @@ dependencies = [
 
 [[package]]
 name = "iota-package-dump"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "bcs 0.2.1",
@@ -7468,7 +7479,7 @@ dependencies = [
 
 [[package]]
 name = "iota-package-management"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "iota-framework-snapshot-manifest",
@@ -7481,7 +7492,7 @@ dependencies = [
 
 [[package]]
 name = "iota-package-resolver"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "async-trait",
  "bcs 0.2.1",
@@ -7503,7 +7514,7 @@ dependencies = [
 
 [[package]]
 name = "iota-proc-macros"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "msim-macros",
  "proc-macro2",
@@ -7513,7 +7524,7 @@ dependencies = [
 
 [[package]]
 name = "iota-protocol-config"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "clap",
  "insta",
@@ -7529,7 +7540,7 @@ dependencies = [
 
 [[package]]
 name = "iota-protocol-config-macros"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7538,7 +7549,7 @@ dependencies = [
 
 [[package]]
 name = "iota-proxy"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "axum 0.8.8",
@@ -7581,7 +7592,7 @@ dependencies = [
 
 [[package]]
 name = "iota-replay"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "async-recursion",
@@ -7634,7 +7645,7 @@ dependencies = [
 
 [[package]]
 name = "iota-rest-kv"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "aws-config",
@@ -7669,7 +7680,7 @@ dependencies = [
 
 [[package]]
 name = "iota-rpc-loadgen"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7695,7 +7706,7 @@ dependencies = [
 
 [[package]]
 name = "iota-rust-sdk"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "iota-sdk-crypto",
  "iota-sdk-graphql-client",
@@ -7707,7 +7718,7 @@ dependencies = [
 
 [[package]]
 name = "iota-sdk"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7728,6 +7739,7 @@ dependencies = [
  "iota-move-build",
  "iota-sdk-crypto",
  "iota-sdk-grpc-client",
+ "iota-sdk-move-types",
  "iota-sdk-types",
  "iota-transaction-builder",
  "iota-types",
@@ -7774,9 +7786,9 @@ dependencies = [
 
 [[package]]
 name = "iota-sdk-graphql-client"
-version = "1.1.0"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dad7c257d6cdb7b7cb3fe717d682a0d886719103c1f249e290034dfad4dec21c"
+checksum = "7dd014ee9e7db8b526f361e5b93bfd10c3f12ec22f4cae1f6085fd0c56910dc5"
 dependencies = [
  "async-stream",
  "base64ct",
@@ -7792,6 +7804,7 @@ dependencies = [
  "js-sys",
  "reqwest 0.13.5",
  "rustls",
+ "rustls-platform-verifier 0.7.0",
  "semver",
  "serde",
  "serde_json",
@@ -7809,18 +7822,19 @@ dependencies = [
 
 [[package]]
 name = "iota-sdk-graphql-client-build"
-version = "1.1.0"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "baa1e50c56b960af541b7e75d73b6d0453e4315b61f70837495399315a1caabb"
+checksum = "4e961ee87406f8ac14feac14615b3245af90c571a9739b94334ccc1cc20ba044"
 dependencies = [
  "cynic-codegen",
+ "cynic-parser",
 ]
 
 [[package]]
 name = "iota-sdk-grpc-client"
-version = "1.1.0"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf9cdff6e8fb58b7c473bc59ac242ea2f1b6b22a7c9ba56daa3d8e0977194388"
+checksum = "5e2338611b97451aa5675bece21a1653107f98befd312773a403c4a9af812c04"
 dependencies = [
  "async-stream",
  "base64 0.23.1",
@@ -7837,13 +7851,14 @@ dependencies = [
  "tokio",
  "tonic 0.14.6",
  "tower-service",
+ "tracing",
 ]
 
 [[package]]
 name = "iota-sdk-grpc-types"
-version = "1.1.0"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b44e6667890fec43d8deb52f35ccaf13e14b728756affae7954fa7e08b2c5e67"
+checksum = "5ecc6bad90d0e5373174a0cfea1762c56c3e118ac5bc2243d9383051c1fad550"
 dependencies = [
  "bcs 0.2.1",
  "iota-sdk-types",
@@ -7858,9 +7873,9 @@ dependencies = [
 
 [[package]]
 name = "iota-sdk-ledger"
-version = "1.0.0"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f4c045bf2723efad5a3dd2c85f5b5cfc00d77eb19d68a602322e4399e29aa63"
+checksum = "3f1b69348cb316a5a6bdcea729c6c540c8f348f6289e099260a723da37010607"
 dependencies = [
  "bcs 0.2.1",
  "futures",
@@ -7878,9 +7893,9 @@ dependencies = [
 
 [[package]]
 name = "iota-sdk-move-types"
-version = "1.1.0"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a42676398b431073fb870b13bb69b63d8fdb320a460251cc757921f2ee92887"
+checksum = "45d59a3d2917d5aaae812538073b46f2654ad597fc01ba103899f80a99948f90"
 dependencies = [
  "bcs 0.2.1",
  "iota-sdk-crypto",
@@ -7893,9 +7908,9 @@ dependencies = [
 
 [[package]]
 name = "iota-sdk-transaction-builder"
-version = "1.1.0"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a2282672c459a215af8d3f93ceec322b06c5ad6438c205af8fc242cbfebeb87"
+checksum = "22620660a845f2a903c3ce89052653a3afeacb60925b27f72e8351b2b83a7061"
 dependencies = [
  "bcs 0.2.1",
  "derive_more 2.1.1",
@@ -7903,6 +7918,9 @@ dependencies = [
  "iota-sdk-ledger",
  "iota-sdk-move-types",
  "iota-sdk-types",
+ "js-sys",
+ "reqwest 0.13.5",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
@@ -7913,9 +7931,9 @@ dependencies = [
 
 [[package]]
 name = "iota-sdk-types"
-version = "1.1.0"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "81531391b29eaa4942aa658ca9a11bc7208fbaa99209a9c0ce29019ec828311d"
+checksum = "9b1d9b8162f33dff4133afb1adf632d5978ec5faed6bd5276d4c8d6f5859ee9d"
 dependencies = [
  "base64ct",
  "bcs 0.2.1",
@@ -7943,7 +7961,7 @@ dependencies = [
 
 [[package]]
 name = "iota-simulator"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anemo",
  "anemo-tower",
@@ -7965,7 +7983,7 @@ dependencies = [
 
 [[package]]
 name = "iota-single-node-benchmark"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "async-trait",
  "clap",
@@ -7998,7 +8016,7 @@ dependencies = [
 
 [[package]]
 name = "iota-snapshot"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8032,7 +8050,7 @@ dependencies = [
 
 [[package]]
 name = "iota-source-validation"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "colored",
@@ -8067,7 +8085,7 @@ dependencies = [
 
 [[package]]
 name = "iota-source-validation-service"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "axum 0.8.8",
@@ -8106,7 +8124,7 @@ dependencies = [
 
 [[package]]
 name = "iota-storage"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8161,7 +8179,7 @@ dependencies = [
 
 [[package]]
 name = "iota-swarm"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "futures",
@@ -8188,7 +8206,7 @@ dependencies = [
 
 [[package]]
 name = "iota-swarm-config"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anemo",
  "anyhow",
@@ -8218,7 +8236,7 @@ dependencies = [
 
 [[package]]
 name = "iota-synthetic-ingestion"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "clap",
@@ -8235,7 +8253,7 @@ dependencies = [
 
 [[package]]
 name = "iota-test-transaction-builder"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "iota-genesis-builder",
  "iota-move-build",
@@ -8250,7 +8268,7 @@ dependencies = [
 
 [[package]]
 name = "iota-tls"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -8272,7 +8290,7 @@ dependencies = [
 
 [[package]]
 name = "iota-tool"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anemo",
  "anemo-cli",
@@ -8326,7 +8344,7 @@ dependencies = [
 
 [[package]]
 name = "iota-traffic-controller"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "arc-swap",
  "dashmap",
@@ -8352,7 +8370,7 @@ dependencies = [
 
 [[package]]
 name = "iota-transaction-builder"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8367,7 +8385,7 @@ dependencies = [
 
 [[package]]
 name = "iota-transaction-checks"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "iota-config",
  "iota-execution",
@@ -8380,7 +8398,7 @@ dependencies = [
 
 [[package]]
 name = "iota-transactional-test-runner"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8428,7 +8446,7 @@ dependencies = [
 
 [[package]]
 name = "iota-types"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anemo",
  "anyhow",
@@ -8451,6 +8469,7 @@ dependencies = [
  "futures",
  "hex",
  "indexmap 2.11.0",
+ "insta",
  "iota-common",
  "iota-enum-compat-util",
  "iota-macros",
@@ -8483,6 +8502,7 @@ dependencies = [
  "roaring",
  "serde",
  "serde-name",
+ "serde-reflection",
  "serde_json",
  "serde_with",
  "static_assertions",
@@ -8498,7 +8518,7 @@ dependencies = [
 
 [[package]]
 name = "iota-upgrade-compatibility-transactional-tests"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "datatest-stable",
@@ -8528,7 +8548,7 @@ dependencies = [
 
 [[package]]
 name = "iota-verifier-transactional-tests"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "datatest-stable",
  "iota-transactional-test-runner",
@@ -8536,7 +8556,7 @@ dependencies = [
 
 [[package]]
 name = "iota-vm-sdk"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "base64 0.21.7",
@@ -8965,8 +8985,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93f50113171a713f4a4231ef82eb26703607139b35dcb56241f0ceab2ae1f7d8"
 dependencies = [
  "cpubits",
- "ecdsa 0.17.0",
- "elliptic-curve 0.14.1",
+ "ecdsa 0.17.1",
+ "elliptic-curve 0.14.3",
  "primeorder 0.14.0",
  "sha2 0.11.0",
  "wnaf",
@@ -10250,7 +10270,7 @@ dependencies = [
 [[package]]
 name = "msim"
 version = "0.1.0"
-source = "git+https://github.com/iotaledger/iota-sim.git?rev=c1614cba95bde47819471ae90ed9207182548a40#c1614cba95bde47819471ae90ed9207182548a40"
+source = "git+https://github.com/iotaledger/iota-sim.git?rev=78dcb6e81b16a772fff2579db9ed0fbf83b20ef3#78dcb6e81b16a772fff2579db9ed0fbf83b20ef3"
 dependencies = [
  "ahash 0.8.11",
  "async-task",
@@ -10278,7 +10298,7 @@ dependencies = [
 [[package]]
 name = "msim-macros"
 version = "0.1.0"
-source = "git+https://github.com/iotaledger/iota-sim.git?rev=c1614cba95bde47819471ae90ed9207182548a40#c1614cba95bde47819471ae90ed9207182548a40"
+source = "git+https://github.com/iotaledger/iota-sim.git?rev=78dcb6e81b16a772fff2579db9ed0fbf83b20ef3#78dcb6e81b16a772fff2579db9ed0fbf83b20ef3"
 dependencies = [
  "darling 0.14.4",
  "proc-macro2",
@@ -11071,8 +11091,8 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2c9239b2dbc807adbbe147e8cf72ea7450c3a0aabe62cb8e75ff4ec22e1f72a"
 dependencies = [
- "ecdsa 0.17.0",
- "elliptic-curve 0.14.1",
+ "ecdsa 0.17.1",
+ "elliptic-curve 0.14.3",
  "primefield",
  "primeorder 0.14.0",
  "sha2 0.11.0",
@@ -11514,9 +11534,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.16"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b3cff922bd51709b605d9ead9aa71031d81447142d828eb4a6eba76fe619f9b"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pin-utils"
@@ -11751,7 +11771,7 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c9f42978c78a00e3d68f69fc03e57a234debae69da4020a4fb588fcdcd07b06"
 dependencies = [
- "elliptic-curve 0.14.1",
+ "elliptic-curve 0.14.3",
  "once_cell",
  "primefield",
  "serdect 0.4.3",
@@ -11852,7 +11872,7 @@ dependencies = [
 
 [[package]]
 name = "prometheus-closure-metric"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "prometheus-filtered",
@@ -11860,7 +11880,7 @@ dependencies = [
 
 [[package]]
 name = "prometheus-filtered"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "prometheus",
  "serde",
@@ -13236,9 +13256,9 @@ checksum = "a3f0bf26fd526d2a95683cd0f87bf103b8539e2ca1ef48ce002d67aad59aa0b4"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -13291,18 +13311,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -13332,10 +13352,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash 0.2.0",
  "indexmap 2.11.0",
  "itoa",
  "memchr",
@@ -13704,7 +13725,7 @@ dependencies = [
 
 [[package]]
 name = "simulacrum"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -13730,7 +13751,7 @@ dependencies = [
 
 [[package]]
 name = "simulacrum-server"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "axum 0.8.8",
@@ -13972,6 +13993,7 @@ dependencies = [
  "iota-sdk-types",
  "rand 0.8.6",
  "rs_merkle",
+ "rstest",
  "serde",
  "serde_yaml",
  "tracing",
@@ -14421,7 +14443,7 @@ dependencies = [
 
 [[package]]
 name = "telemetry-subscribers"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "atomic_float",
  "bytes",
@@ -14502,7 +14524,7 @@ checksum = "3369f5ac52d5eb6ab48c6b4ffdc8efbcad6b89c765749064ba298f2c68a16a76"
 
 [[package]]
 name = "test-cluster"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "anyhow",
  "bcs 0.2.1",
@@ -15374,7 +15396,7 @@ dependencies = [
 
 [[package]]
 name = "transaction-fuzzer"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "iota-core",
  "iota-move-build",
@@ -15449,7 +15471,7 @@ checksum = "9ea3136b675547379c4bd395ca6b938e5ad3c3d20fad76e7fe85f9e0d011419c"
 
 [[package]]
 name = "typed-store"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "backoff",
  "bcs 0.2.1",
@@ -15464,6 +15486,7 @@ dependencies = [
  "msim",
  "num_cpus",
  "once_cell",
+ "ouroboros 0.18.4",
  "prometheus-filtered",
  "rocksdb",
  "rstest",
@@ -15481,7 +15504,7 @@ dependencies = [
 
 [[package]]
 name = "typed-store-derive"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -15490,7 +15513,7 @@ dependencies = [
 
 [[package]]
 name = "typed-store-error"
-version = "1.38.0-alpha"
+version = "1.39.0-alpha"
 dependencies = [
  "serde",
  "thiserror 1.0.64",

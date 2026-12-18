@@ -498,6 +498,24 @@ impl AuthorityStore {
             .multi_get_executed_effects_digests_in_epoch(epoch, digests)
     }
 
+    /// [`Self::multi_get_executed_effects_digests()`] for transactions that
+    /// cannot have been executed before `epoch`: it reads the records of
+    /// `epoch` and later epochs alone.
+    ///
+    /// # Panics
+    ///
+    /// In debug builds, if one of `digests` was executed in a retained epoch
+    /// before `epoch`. Release builds report such a transaction as not
+    /// executed.
+    pub fn multi_get_executed_effects_digests_since_epoch(
+        &self,
+        epoch: EpochId,
+        digests: &[TransactionDigest],
+    ) -> IotaResult<Vec<Option<TransactionEffectsDigest>>> {
+        self.historic_ledger
+            .multi_get_executed_effects_digests_since_epoch(epoch, digests)
+    }
+
     /// The attestation records of transactions that can only have been
     /// executed in `epoch`, read from that epoch's records alone; `None` for
     /// an unattested transaction or one executed in another epoch.
@@ -749,6 +767,9 @@ impl AuthorityStore {
         Ok(())
     }
 
+    /// Writes `live_objects` if the sha3 digest of their object digests is
+    /// `expected_sha3_digest`. They are written in one batch, so either all of
+    /// them or none are in `perpetual_db` afterwards.
     pub fn bulk_insert_live_objects(
         perpetual_db: &AuthorityPerpetualTables,
         live_objects: impl Iterator<Item = LiveObject>,

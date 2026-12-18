@@ -581,6 +581,16 @@ impl<B: BucketReopen + Send + Sync + 'static> EpochBuckets<B> {
         }
     }
 
+    /// The retained buckets of `epoch` and later epochs, newest first.
+    pub(crate) fn iter_since(&self, epoch: EpochId) -> Vec<Arc<B>> {
+        self.buckets
+            .read()
+            .range(epoch..)
+            .rev()
+            .map(|(_, bucket)| bucket.clone())
+            .collect()
+    }
+
     /// The newest epoch holding a bucket, `None` when there is none.
     pub(crate) fn newest_epoch(&self) -> Option<EpochId> {
         self.buckets

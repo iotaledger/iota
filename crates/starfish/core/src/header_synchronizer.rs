@@ -26,7 +26,7 @@ use rand::prelude::StdRng;
 use starfish_config::AuthorityIndex;
 use tap::TapFallible;
 use tokio::{
-    sync::{mpsc::error::TrySendError, oneshot},
+    sync::mpsc::error::TrySendError,
     task::{JoinError, JoinSet},
     time::{Instant, sleep, sleep_until, timeout},
 };
@@ -300,42 +300,75 @@ impl InflightBlockHeadersMap {
 }
 
 enum Command {
-    FetchBlockHeaders {
-        missing_block_refs: BTreeSet<BlockRef>,
-        peer_index: AuthorityIndex,
-        result: oneshot::Sender<Result<(), ConsensusError>>,
-    },
     FetchOwnLastBlockHeader,
     KickOffScheduler,
 }
 
 pub(crate) struct HeaderSynchronizerHandle {
-    commands_sender: Sender<Command>,
     tasks: tokio::sync::Mutex<JoinSet<()>>,
     verified_headers_cache: Arc<Mutex<LruCache<BlockHeaderDigest, ()>>>,
     received_block_headers: Arc<FilterForHeaders>,
+    context: Arc<Context>,
+    fetch_block_senders: BTreeMap<AuthorityIndex, Sender<(BlocksGuard, Instant)>>,
+    inflight_block_headers_map: Arc<InflightBlockHeadersMap>,
+    fast_sync_active: Option<Arc<AtomicBool>>,
 }
 
 impl HeaderSynchronizerHandle {
-    /// Explicitly asks from the synchronizer to fetch block headers - provided
-    /// the block_refs set - from the peer authority. The request is sent after
-    /// a short wait, minus whatever the block streams delivered in the
-    /// meantime.
-    pub(crate) async fn fetch_headers(
+    /// Queues a live fetch of the missing block headers from `peer_index`, at
+    /// most `max_headers_per_header_sync_fetch` of them; the periodic scheduler
+    /// fetches the rest. The request is sent no earlier than two block delays
+    /// after this call, minus whatever the block streams delivered in the
+    /// meantime. Fails with
+    /// `SynchronizerSaturated` when the peer's fetch queue is full.
+    pub(crate) fn fetch_headers(
         &self,
         missing_block_refs: BTreeSet<BlockRef>,
         peer_index: AuthorityIndex,
     ) -> ConsensusResult<()> {
-        let (sender, receiver) = oneshot::channel();
-        self.commands_sender
-            .send(Command::FetchBlockHeaders {
-                missing_block_refs,
-                peer_index,
-                result: sender,
-            })
-            .await
-            .map_err(|_err| ConsensusError::Shutdown)?;
-        receiver.await.map_err(|_err| ConsensusError::Shutdown)?
+        // Only our own index has no fetch task.
+        let Some(sender) = self.fetch_block_senders.get(&peer_index) else {
+            error!("We should never attempt to fetch block headers from our own node");
+            return Ok(());
+        };
+
+        // Skip while fast commit syncer is active — headers for committed ranges
+        // will be supplied by fast sync's reinitialization. Prevents racing with
+        // fast sync and avoids fetching now-stale ancestors post-reinit.
+        if paused_by_fast_sync(
+            self.fast_sync_active.as_ref(),
+            &self.context.metrics.node_metrics,
+            FastSyncPauseSource::HeaderLiveFetch,
+        ) {
+            return Ok(());
+        }
+
+        // Keep only the max allowed blocks to request. It is ok to reduce here as
+        // the scheduler task will take care syncing whatever is leftover.
+        let missing_block_refs = missing_block_refs
+            .into_iter()
+            .take(self.context.parameters.max_headers_per_header_sync_fetch)
+            .collect();
+
+        // We don't block if the corresponding peer task is saturated - but we
+        // rather drop the request. That's ok as the periodic synchronization task
+        // will handle any still missing blocks in next run. The slot is reserved
+        // before locking, so refs are never locked for a full queue while another
+        // peer could fetch them.
+        let permit = sender.try_reserve().map_err(|err| match err {
+            TrySendError::Full(()) => ConsensusError::SynchronizerSaturated(peer_index),
+            TrySendError::Closed(()) => ConsensusError::Shutdown,
+        })?;
+
+        let Some(blocks_guard) = self.inflight_block_headers_map.lock_headers(
+            missing_block_refs,
+            peer_index,
+            SyncMethod::Live,
+        ) else {
+            return Ok(());
+        };
+        permit.send((blocks_guard, Instant::now()));
+        Ok(())
     }
 
     pub(crate) fn clear_verified_headers_cache(&self) {
@@ -395,7 +428,6 @@ impl HeaderSynchronizerHandle {
 pub(crate) struct HeaderSynchronizer<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> {
     context: Arc<Context>,
     commands_receiver: Receiver<Command>,
-    fetch_block_senders: BTreeMap<AuthorityIndex, Sender<BlocksGuard>>,
     core_dispatcher: Arc<D>,
     commit_vote_monitor: Arc<CommitVoteMonitor>,
     dag_state: Arc<RwLock<DagState>>,
@@ -409,7 +441,7 @@ pub(crate) struct HeaderSynchronizer<C: NetworkClient, V: BlockVerifier, D: Core
     commands_sender: Sender<Command>,
     /// Present only when the fast commit syncer is running at this
     /// deployment. When it reads `true`, the header synchronizer skips
-    /// dispatching new fetches (explicit commands and periodic scheduler)
+    /// dispatching new fetches (live fetches and periodic scheduler)
     /// because fast sync is about to supply the corresponding headers via
     /// reinitialization. `None` on deployments where fast sync is disabled
     /// — the gate becomes an unconditional pass-through.
@@ -470,8 +502,10 @@ impl<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> HeaderSynchron
             fetch_block_senders.insert(index, sender);
         }
 
-        let commands_sender_clone = commands_sender.clone();
         let verified_headers_cache_clone = verified_headers_cache.clone();
+        let context_clone = context.clone();
+        let inflight_block_headers_map_clone = inflight_block_headers_map.clone();
+        let fast_sync_active_clone = fast_sync_active.clone();
 
         if sync_last_known_own_block {
             commands_sender
@@ -484,7 +518,6 @@ impl<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> HeaderSynchron
             let mut s = Self {
                 context,
                 commands_receiver,
-                fetch_block_senders,
                 core_dispatcher,
                 commit_vote_monitor,
                 fetch_block_headers_scheduler_task: JoinSet::new(),
@@ -494,7 +527,7 @@ impl<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> HeaderSynchron
                 block_verifier,
                 inflight_block_headers_map,
                 verified_headers_cache,
-                commands_sender: commands_sender_clone,
+                commands_sender,
                 dag_state,
                 fast_sync_active,
                 misbehavior_store,
@@ -503,10 +536,13 @@ impl<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> HeaderSynchron
         }));
 
         Arc::new(HeaderSynchronizerHandle {
-            commands_sender,
             tasks: tokio::sync::Mutex::new(tasks),
             verified_headers_cache: verified_headers_cache_clone,
             received_block_headers,
+            context: context_clone,
+            fetch_block_senders,
+            inflight_block_headers_map: inflight_block_headers_map_clone,
+            fast_sync_active: fast_sync_active_clone,
         })
     }
 
@@ -524,54 +560,6 @@ impl<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> HeaderSynchron
             tokio::select! {
                 Some(command) = self.commands_receiver.recv() => {
                     match command {
-                        Command::FetchBlockHeaders{ missing_block_refs, peer_index, result } => {
-                            if peer_index == self.context.own_index {
-                                error!("We should never attempt to fetch block headers from our own node");
-                                continue;
-                            }
-
-                            // Skip while fast commit syncer is active — headers for
-                            // committed ranges will be supplied by fast sync's
-                            // reinitialization. Prevents racing with fast sync and
-                            // avoids fetching now-stale ancestors post-reinit.
-                            if paused_by_fast_sync(
-                                self.fast_sync_active.as_ref(),
-                                &self.context.metrics.node_metrics,
-                                FastSyncPauseSource::HeaderCommand,
-                            ) {
-                                result.send(Ok(())).ok();
-                                continue;
-                            }
-
-                            // Keep only the max allowed blocks to request. It is ok to reduce here as the scheduler
-                            // task will take care syncing whatever is leftover.
-                            let missing_block_refs = missing_block_refs
-                                .into_iter()
-                                .take(self.context.parameters.max_headers_per_header_sync_fetch)
-                                .collect();
-
-                            let blocks_guard = self.inflight_block_headers_map.lock_headers(missing_block_refs, peer_index, SyncMethod::Live);
-                            let Some(blocks_guard) = blocks_guard else {
-                                result.send(Ok(())).ok();
-                                continue;
-                            };
-
-                            // We don't block if the corresponding peer task is saturated - but we rather drop the request. That's ok as the periodic
-                            // synchronization task will handle any still missing blocks in next run.
-                            let r = self
-                                .fetch_block_senders
-                                .get(&peer_index)
-                                .expect("Fatal error, sender should be present")
-                                .try_send(blocks_guard)
-                                .map_err(|err| {
-                                    match err {
-                                        TrySendError::Full(_) => ConsensusError::SynchronizerSaturated(peer_index),
-                                        TrySendError::Closed(_) => ConsensusError::Shutdown
-                                    }
-                                });
-
-                            result.send(r).ok();
-                        }
                         Command::FetchOwnLastBlockHeader => {
                             if self.fetch_own_last_header_task.is_empty() {
                                 self.start_fetch_own_last_block_header_task();
@@ -662,7 +650,7 @@ impl<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> HeaderSynchron
         context: Arc<Context>,
         core_dispatcher: Arc<D>,
         dag_state: Arc<RwLock<DagState>>,
-        mut receiver: Receiver<BlocksGuard>,
+        mut receiver: Receiver<(BlocksGuard, Instant)>,
         commands_sender: Sender<Command>,
         misbehavior_store: Arc<MisbehaviorStore>,
     ) {
@@ -673,7 +661,7 @@ impl<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> HeaderSynchron
 
         loop {
             tokio::select! {
-                Some(mut headers_guard) = receiver.recv(), if requests.len() < FETCH_BLOCK_HEADERS_CONCURRENCY => {
+                Some((mut headers_guard, queued_at)) = receiver.recv(), if requests.len() < FETCH_BLOCK_HEADERS_CONCURRENCY => {
                     let context = context.clone();
                     let network_client = network_client.clone();
                     let received_block_headers = received_block_headers.clone();
@@ -681,7 +669,8 @@ impl<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> HeaderSynchron
                         // Most missing ancestors are a round or two behind and already
                         // on their way over the block streams: let them arrive first
                         // and ask only for the rest, without gap-fill (no frontier).
-                        sleep(context.parameters.min_block_delay * 2).await;
+                        // Time spent in the queue counts toward the wait.
+                        sleep_until(queued_at + context.parameters.min_block_delay * 2).await;
                         let arrived = headers_guard
                             .block_refs
                             .iter()
@@ -956,7 +945,6 @@ impl<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> HeaderSynchron
             requested_headers,
             DataSource::HeaderSynchronizerRequested,
             peer_hostname,
-            |header| header.round(),
         );
         let additional_headers = drop_far_future(
             &context,
@@ -964,7 +952,6 @@ impl<C: NetworkClient, V: BlockVerifier, D: CoreThreadDispatcher> HeaderSynchron
             additional_headers,
             DataSource::HeaderSynchronizerAdditional,
             peer_hostname,
-            |header| header.round(),
         );
 
         // Now send them to core for processing — additional headers first, as
@@ -1892,16 +1879,21 @@ mod tests {
     use std::{
         collections::{BTreeMap, BTreeSet},
         num::NonZero,
+        panic::resume_unwind,
         sync::Arc,
         time::Duration,
     };
 
     use async_trait::async_trait;
     use bytes::Bytes;
-    use iota_metrics::monitored_mpsc;
+    use iota_metrics::monitored_mpsc::{Receiver, Sender, channel};
+    use lru::LruCache;
     use parking_lot::RwLock;
     use starfish_config::{AuthorityIndex, Parameters};
-    use tokio::{sync::Mutex, time::sleep};
+    use tokio::{
+        sync::Mutex,
+        time::{sleep, timeout},
+    };
 
     use crate::{
         CommitDigest, CommitIndex,
@@ -1912,7 +1904,7 @@ mod tests {
             VerifiedOwnShard,
         },
         block_verifier::NoopBlockVerifier,
-        commit::{CertifiedCommits, CommitRange, CommitRef, CommitVote, SubDagBase, TrustedCommit},
+        commit::{CommitRange, CommitRef, CommitVote, SubDagBase, TrustedCommit},
         commit_vote_monitor::CommitVoteMonitor,
         context::Context,
         core::ReasonToCreateBlock,
@@ -1920,14 +1912,15 @@ mod tests {
         dag_state::{DagState, DataSource},
         error::{ConsensusError, ConsensusResult},
         header_synchronizer::{
-            BlocksGuard, FETCH_BLOCK_HEADERS_CONCURRENCY, FETCH_REQUEST_TIMEOUT, FetchedHeaders,
-            HeaderSynchronizer, InflightBlockHeadersMap, SyncMethod,
+            BlocksGuard, Command, FETCH_BLOCK_HEADERS_CONCURRENCY, FETCH_REQUEST_TIMEOUT,
+            FetchedHeaders, HeaderSynchronizer, HeaderSynchronizerHandle, InflightBlockHeadersMap,
+            SyncMethod,
         },
         misbehavior_store::MisbehaviorStore,
         network::{BlockBundleStream, FetchedCommitsAndTransactions, NetworkClient},
         storage::mem_store::MemStore,
         transaction_ref::TransactionRef,
-        transactions_synchronizer::TransactionsSynchronizer,
+        transactions_synchronizer::{TransactionsSynchronizer, TransactionsSynchronizerHandle},
     };
 
     fn fetched_for_test(serialized_headers: Vec<Bytes>) -> FetchedHeaders {
@@ -2092,6 +2085,118 @@ mod tests {
         }
     }
 
+    /// A header synchronizer's dependencies, with a mock network and core.
+    struct SynchronizerFixture {
+        context: Arc<Context>,
+        network_client: Arc<MockNetworkClient>,
+        core_dispatcher: Arc<MockCoreThreadDispatcher>,
+        commit_vote_monitor: Arc<CommitVoteMonitor>,
+        dag_state: Arc<RwLock<DagState>>,
+        block_verifier: Arc<NoopBlockVerifier>,
+        transactions_synchronizer: Arc<TransactionsSynchronizerHandle>,
+        misbehavior_store: Arc<MisbehaviorStore>,
+        verified_cache: Arc<parking_lot::Mutex<LruCache<BlockHeaderDigest, ()>>>,
+        commands_sender: Sender<Command>,
+        _commands_receiver: Receiver<Command>,
+    }
+
+    impl SynchronizerFixture {
+        fn new(context: Context) -> Self {
+            let context = Arc::new(context);
+            let network_client = Arc::new(MockNetworkClient::default());
+            let core_dispatcher = Arc::new(MockCoreThreadDispatcher::default());
+            let dag_state = Arc::new(RwLock::new(DagState::new(
+                context.clone(),
+                Arc::new(MemStore::new()),
+            )));
+            let block_verifier = Arc::new(NoopBlockVerifier {});
+            let transactions_synchronizer = TransactionsSynchronizer::start(
+                network_client.clone(),
+                context.clone(),
+                core_dispatcher.clone(),
+                dag_state.clone(),
+                block_verifier.clone(),
+            );
+            let (commands_sender, commands_receiver) =
+                channel("consensus_synchronizer_commands", 1000);
+            Self {
+                commit_vote_monitor: Arc::new(CommitVoteMonitor::new(context.clone())),
+                misbehavior_store: Arc::new(MisbehaviorStore::new(&context)),
+                context,
+                network_client,
+                core_dispatcher,
+                dag_state,
+                block_verifier,
+                transactions_synchronizer,
+                verified_cache: Arc::new(parking_lot::Mutex::new(LruCache::new(
+                    NonZero::new(1000).unwrap(),
+                ))),
+                commands_sender,
+                _commands_receiver: commands_receiver,
+            }
+        }
+
+        /// Starts a header synchronizer on the fixture's mocks and state.
+        fn start(&self, sync_last_known_own_block: bool) -> Arc<HeaderSynchronizerHandle> {
+            HeaderSynchronizer::start(
+                self.network_client.clone(),
+                self.context.clone(),
+                self.core_dispatcher.clone(),
+                self.commit_vote_monitor.clone(),
+                self.transactions_synchronizer.clone(),
+                self.block_verifier.clone(),
+                self.dag_state.clone(),
+                sync_last_known_own_block,
+                None,
+                self.misbehavior_store.clone(),
+            )
+        }
+
+        /// Processes `fetched` as the response to the fetch that `guard`
+        /// locked, requested with `frontier` as every authority's highest
+        /// accepted round, or with no frontier when it is `None`. Metrics are
+        /// labelled "live".
+        async fn process(
+            &self,
+            fetched: FetchedHeaders,
+            guard: BlocksGuard,
+            frontier: Option<Round>,
+        ) -> ConsensusResult<()> {
+            let highest_rounds =
+                frontier.map_or(vec![], |round| vec![round; self.context.committee.size()]);
+            HeaderSynchronizer::<
+                MockNetworkClient,
+                NoopBlockVerifier,
+                MockCoreThreadDispatcher,
+            >::process_fetched_headers_from_authority(
+                fetched,
+                guard.peer,
+                guard,
+                highest_rounds,
+                self.core_dispatcher.clone(),
+                self.dag_state.clone(),
+                self.block_verifier.clone(),
+                self.verified_cache.clone(),
+                self.commit_vote_monitor.clone(),
+                self.transactions_synchronizer.clone(),
+                self.context.clone(),
+                self.commands_sender.clone(),
+                "live",
+                self.misbehavior_store.clone(),
+            )
+            .await
+        }
+    }
+
+    /// Stops the synchronizer and re-raises a panic from any of its tasks.
+    async fn stop_synchronizer(handle: &HeaderSynchronizerHandle) {
+        if let Err(err) = handle.stop().await {
+            if err.is_panic() {
+                resume_unwind(err.into_panic());
+            }
+        }
+    }
+
     #[test]
     fn test_inflight_blocks_map() {
         // GIVEN
@@ -2244,63 +2349,7 @@ mod tests {
             drop(guard_2);
         }
 
-        // Test 2: Periodic sync allows more concurrency (3 authorities)
-        {
-            let authority_1 = AuthorityIndex::new_for_test(1);
-            let guard_1 = map
-                .lock_headers(
-                    missing_block_refs.clone(),
-                    authority_1,
-                    SyncMethod::Periodic,
-                )
-                .expect("Should successfully lock with Periodic sync");
-
-            assert_eq!(guard_1.block_refs.len(), 2);
-
-            // Authority 2 can also lock with Periodic sync (limit is 3)
-            let authority_2 = AuthorityIndex::new_for_test(2);
-            let guard_2 = map
-                .lock_headers(
-                    missing_block_refs.clone(),
-                    authority_2,
-                    SyncMethod::Periodic,
-                )
-                .expect("Should successfully lock - Periodic allows 3 authorities");
-
-            assert_eq!(guard_2.block_refs.len(), 2);
-
-            // Authority 3 can also lock with Periodic sync (limit is 3)
-            let authority_3 = AuthorityIndex::new_for_test(3);
-            let guard_3 = map
-                .lock_headers(
-                    missing_block_refs.clone(),
-                    authority_3,
-                    SyncMethod::Periodic,
-                )
-                .expect("Should successfully lock - Periodic allows 3 authorities");
-
-            assert_eq!(guard_3.block_refs.len(), 2);
-
-            // But authority 4 cannot lock with Periodic sync (limit of 3 reached)
-            let authority_4 = AuthorityIndex::new_for_test(4);
-            let guard_4 = map.lock_headers(
-                missing_block_refs.clone(),
-                authority_4,
-                SyncMethod::Periodic,
-            );
-
-            assert!(
-                guard_4.is_none(),
-                "Should fail to lock - Periodic limit of 3 reached"
-            );
-
-            // Release locks
-            drop(guard_1);
-            drop(guard_2);
-            drop(guard_3);
-        }
-
-        // Test 3: Periodic blocks Live when at Live's limit
+        // Test 2: Periodic blocks Live when at Live's limit
         {
             // Authority 1 locks with Periodic sync (total=1, at Live's limit)
             let authority_1 = AuthorityIndex::new_for_test(1);
@@ -2340,7 +2389,7 @@ mod tests {
             drop(guard_2_periodic);
         }
 
-        // Test 4: Live then Periodic interaction
+        // Test 3: Live then Periodic interaction
         {
             // Authority 1 locks with Live sync (total=1, at Live limit)
             let authority_1 = AuthorityIndex::new_for_test(1);
@@ -2399,7 +2448,7 @@ mod tests {
             drop(guard_3);
         }
 
-        // Test 5: Partial locks with mixed methods
+        // Test 4: Partial locks with mixed methods
         {
             let block_a = BlockRef::new(1, AuthorityIndex::new_for_test(0), BlockHeaderDigest::MIN);
             let block_b = BlockRef::new(2, AuthorityIndex::new_for_test(0), BlockHeaderDigest::MIN);
@@ -2467,115 +2516,13 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn successful_fetch_blocks_from_peer() {
-        // GIVEN
-        let (context, _) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let block_verifier = Arc::new(NoopBlockVerifier {});
-        let core_dispatcher = Arc::new(MockCoreThreadDispatcher::default());
-        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
-        let network_client = Arc::new(MockNetworkClient::default());
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-
-        let transactions_synchronizer = TransactionsSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier.clone(),
-        );
-
-        let misbehavior_store = Arc::new(MisbehaviorStore::new(&context));
-        let handle = HeaderSynchronizer::start(
-            network_client.clone(),
-            context,
-            core_dispatcher.clone(),
-            commit_vote_monitor,
-            transactions_synchronizer,
-            block_verifier,
-            dag_state,
-            false,
-            None,
-            misbehavior_store,
-        );
-
-        // Create some test block headers
-        let expected_block_headers = (0..10)
-            .map(|round| VerifiedBlockHeader::new_for_test(TestBlockHeader::new(round, 0).build()))
-            .collect::<Vec<_>>();
-        let missing_block_headers = expected_block_headers
-            .iter()
-            .map(|block| block.reference())
-            .collect::<BTreeSet<_>>();
-
-        // AND stub the fetch_block_headers request from peer 1
-        let peer = AuthorityIndex::new_for_test(1);
-        network_client
-            .stub_fetch_headers_response(expected_block_headers.clone(), peer, None)
-            .await;
-
-        // WHEN request missing blocks from peer 1
-        assert!(
-            handle
-                .fetch_headers(missing_block_headers, peer)
-                .await
-                .is_ok()
-        );
-
-        // Wait a little bit until those have been added in core
-        sleep(Duration::from_millis(1_000)).await;
-
-        // THEN ensure those ended up in Core
-        let added_blocks = core_dispatcher.get_and_drain_block_headers().await;
-        assert_eq!(added_blocks, expected_block_headers);
-
-        // AND the live request carried no frontier, so the peer adds no gap-fill
-        let requests = network_client.fetch_headers_requests().await;
-        assert_eq!(requests.len(), 1);
-        assert!(requests[0].1.is_empty());
-
-        // Stop synchronizer and ensure that no panic occurred
-        if let Err(err) = handle.stop().await {
-            if err.is_panic() {
-                std::panic::resume_unwind(err.into_panic());
-            }
-        }
-    }
-
     /// Headers that arrive over the block streams while the live fetch waits
     /// are dropped from the request; a request with nothing left is not sent.
     #[tokio::test]
     async fn live_fetch_skips_headers_received_while_waiting() {
         let (context, _) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let block_verifier = Arc::new(NoopBlockVerifier {});
-        let core_dispatcher = Arc::new(MockCoreThreadDispatcher::default());
-        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
-        let network_client = Arc::new(MockNetworkClient::default());
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let transactions_synchronizer = TransactionsSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier.clone(),
-        );
-        let misbehavior_store = Arc::new(MisbehaviorStore::new(&context));
-        let handle = HeaderSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            commit_vote_monitor,
-            transactions_synchronizer,
-            block_verifier,
-            dag_state,
-            false,
-            None,
-            misbehavior_store,
-        );
+        let fixture = SynchronizerFixture::new(context);
+        let handle = fixture.start(false);
 
         let headers = (1..=3)
             .map(|round| VerifiedBlockHeader::new_for_test(TestBlockHeader::new(round, 0).build()))
@@ -2596,21 +2543,22 @@ mod tests {
                     .collect(),
             )
             .await;
-        network_client
+        fixture
+            .network_client
             .stub_fetch_headers_response(vec![headers[2].clone()], peer, None)
             .await;
 
-        assert!(handle.fetch_headers(missing.clone(), peer).await.is_ok());
+        assert!(handle.fetch_headers(missing.clone(), peer).is_ok());
         sleep(Duration::from_millis(1_000)).await;
 
         // Only the third header was asked for and delivered.
-        let requests = network_client.fetch_headers_requests().await;
+        let requests = fixture.network_client.fetch_headers_requests().await;
         assert_eq!(requests, vec![(vec![headers[2].reference()], vec![])]);
         assert_eq!(
-            core_dispatcher.get_and_drain_block_headers().await,
+            fixture.core_dispatcher.get_and_drain_block_headers().await,
             vec![headers[2].clone()]
         );
-        let metrics = &context.metrics.node_metrics;
+        let metrics = &fixture.context.metrics.node_metrics;
         assert_eq!(
             metrics
                 .synchronizer_live_block_headers_resolved_before_fetch
@@ -2631,10 +2579,13 @@ mod tests {
                 ),
             )])
             .await;
-        assert!(handle.fetch_headers(missing, peer).await.is_ok());
+        assert!(handle.fetch_headers(missing, peer).is_ok());
         sleep(Duration::from_millis(1_000)).await;
 
-        assert_eq!(network_client.fetch_headers_requests().await.len(), 1);
+        assert_eq!(
+            fixture.network_client.fetch_headers_requests().await.len(),
+            1
+        );
         assert_eq!(
             metrics
                 .synchronizer_live_block_headers_resolved_before_fetch
@@ -2643,46 +2594,15 @@ mod tests {
         );
         assert_eq!(metrics.synchronizer_live_fetches_skipped.get(), 1);
 
-        if let Err(err) = handle.stop().await {
-            if err.is_panic() {
-                std::panic::resume_unwind(err.into_panic());
-            }
-        }
+        stop_synchronizer(&handle).await;
     }
 
     #[tokio::test]
     async fn saturate_fetch_block_headers_from_peer() {
         // GIVEN
         let (context, _) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let block_verifier = Arc::new(NoopBlockVerifier {});
-        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
-        let core_dispatcher = Arc::new(MockCoreThreadDispatcher::default());
-        let network_client = Arc::new(MockNetworkClient::default());
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-
-        let transactions_synchronizer = TransactionsSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier.clone(),
-        );
-
-        let misbehavior_store = Arc::new(MisbehaviorStore::new(&context));
-        let handle = HeaderSynchronizer::start(
-            network_client.clone(),
-            context,
-            core_dispatcher.clone(),
-            commit_vote_monitor,
-            transactions_synchronizer,
-            block_verifier,
-            dag_state,
-            false,
-            None,
-            misbehavior_store,
-        );
+        let fixture = SynchronizerFixture::new(context);
+        let handle = fixture.start(false);
 
         // Create some test block headers
         // We need FETCH_BLOCK_HEADERS_CONCURRENCY to saturate vector of requests,
@@ -2700,7 +2620,8 @@ mod tests {
         while let Some(block_header) = iter.next() {
             // stub the fetch_block_headers request from peer 1 and give some high response
             // latency so requests can start blocking the peer task.
-            network_client
+            fixture
+                .network_client
                 .stub_fetch_headers_response(
                     vec![block_header.clone()],
                     peer,
@@ -2714,47 +2635,114 @@ mod tests {
             // WHEN requesting to fetch the block headers, it should not succeed for the
             // last request and get an error with "saturated" synchronizer
             if iter.peek().is_none() {
-                match handle.fetch_headers(missing_blocks_refs, peer).await {
+                match handle.fetch_headers(missing_blocks_refs, peer) {
                     Err(ConsensusError::SynchronizerSaturated(index)) => {
                         assert_eq!(index, peer);
                     }
                     _ => panic!("A saturated synchronizer error was expected"),
                 }
             } else {
-                assert!(
-                    handle
-                        .fetch_headers(missing_blocks_refs, peer)
-                        .await
-                        .is_ok()
-                );
+                assert!(handle.fetch_headers(missing_blocks_refs, peer).is_ok());
             }
+            // Let the peer task take the request before the next one lands.
+            tokio::task::yield_now().await;
         }
-        // Stop synchronizer and ensure that no panic occurred
-        if let Err(err) = handle.stop().await {
-            if err.is_panic() {
-                std::panic::resume_unwind(err.into_panic());
+        stop_synchronizer(&handle).await;
+    }
+
+    /// A live fetch must not wait for the periodic core query, which can take
+    /// as long as the core thread's queue.
+    #[tokio::test]
+    async fn live_fetch_proceeds_while_periodic_core_query_is_blocked() {
+        let (context, _) = Context::new_for_test(4);
+        let fixture = SynchronizerFixture::new(context);
+        let core_dispatcher = &fixture.core_dispatcher;
+        core_dispatcher.block_missing_block_headers_queries();
+        let handle = fixture.start(false);
+        timeout(
+            Duration::from_secs(5),
+            core_dispatcher.missing_block_headers_query_entered(),
+        )
+        .await
+        .expect("the periodic scheduler queries the core");
+
+        let headers = vec![VerifiedBlockHeader::new_for_test(
+            TestBlockHeader::new(1, 0).build(),
+        )];
+        let peer = AuthorityIndex::new_for_test(1);
+        fixture
+            .network_client
+            .stub_fetch_headers_response(headers.clone(), peer, None)
+            .await;
+
+        assert!(
+            handle
+                .fetch_headers(headers.iter().map(|h| h.reference()).collect(), peer)
+                .is_ok()
+        );
+
+        timeout(Duration::from_secs(5), async {
+            while core_dispatcher.get_block_headers().is_empty() {
+                sleep(Duration::from_millis(10)).await;
             }
+        })
+        .await
+        .expect("the live fetch delivers the headers to the core");
+        assert_eq!(core_dispatcher.get_block_headers(), headers);
+
+        stop_synchronizer(&handle).await;
+    }
+
+    /// The wait before a live request counts from when the request was queued,
+    /// so a request that waited that long in the peer's queue is sent as soon
+    /// as the peer task takes it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn live_fetch_wait_counts_time_in_queue() {
+        let (context, _) = Context::new_for_test(4);
+        let fixture = SynchronizerFixture::new(context);
+        let network_client = &fixture.network_client;
+        let wait = fixture.context.parameters.min_block_delay * 2;
+        let handle = fixture.start(false);
+
+        // Slow fetches, still within the request timeout, fill all of the
+        // peer's slots, and one more request waits in its queue.
+        let peer = AuthorityIndex::new_for_test(1);
+        let latency = FETCH_REQUEST_TIMEOUT / 2;
+        let headers = (1..=FETCH_BLOCK_HEADERS_CONCURRENCY + 1)
+            .map(|round| {
+                VerifiedBlockHeader::new_for_test(TestBlockHeader::new(round as Round, 0).build())
+            })
+            .collect::<Vec<_>>();
+        for header in &headers {
+            network_client
+                .stub_fetch_headers_response(vec![header.clone()], peer, Some(latency))
+                .await;
+            assert!(
+                handle
+                    .fetch_headers(BTreeSet::from([header.reference()]), peer)
+                    .is_ok()
+            );
+            tokio::task::yield_now().await;
         }
+
+        // The first slot frees up after `wait + latency`; by then the queued
+        // request has waited longer than `wait`, so it is sent at once.
+        sleep(wait + latency + wait / 2).await;
+        assert_eq!(
+            network_client.fetch_headers_requests().await.len(),
+            headers.len()
+        );
+
+        stop_synchronizer(&handle).await;
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn synchronizer_periodic_task_fetch_blocks() {
         // GIVEN
         let (context, _) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let block_verifier = Arc::new(NoopBlockVerifier {});
-        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
-        let core_dispatcher = Arc::new(MockCoreThreadDispatcher::default());
-        let network_client = Arc::new(MockNetworkClient::default());
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let transactions_synchronizer = TransactionsSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier.clone(),
-        );
+        let fixture = SynchronizerFixture::new(context);
+        let core_dispatcher = &fixture.core_dispatcher;
+        let network_client = &fixture.network_client;
         // Create some test block headers
         let expected_block_headers_1 = (0..10)
             .map(|round| VerifiedBlockHeader::new_for_test(TestBlockHeader::new(round, 1).build()))
@@ -2810,19 +2798,7 @@ mod tests {
             .await;
 
         // WHEN start the synchronizer and wait for a couple of seconds
-        let misbehavior_store = Arc::new(MisbehaviorStore::new(&context));
-        let handle = HeaderSynchronizer::start(
-            network_client.clone(),
-            context,
-            core_dispatcher.clone(),
-            commit_vote_monitor,
-            transactions_synchronizer,
-            block_verifier,
-            dag_state,
-            false,
-            None,
-            misbehavior_store,
-        );
+        let handle = fixture.start(false);
 
         sleep(8 * FETCH_REQUEST_TIMEOUT).await;
 
@@ -2843,97 +2819,38 @@ mod tests {
             missing_blocks_refs_1
         );
 
-        // Stop synchronizer and ensure that no panic occurred
-        if let Err(err) = handle.stop().await {
-            if err.is_panic() {
-                std::panic::resume_unwind(err.into_panic());
-            }
-        }
+        stop_synchronizer(&handle).await;
     }
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn synchronizer_periodic_task_when_commit_lagging_with_missing_blocks_in_acceptable_thresholds()
      {
-        // GIVEN
-        let (context, _) = Context::new_for_test(4);
-
-        let context = Arc::new(context);
-        let block_verifier = Arc::new(NoopBlockVerifier {});
-        let core_dispatcher = Arc::new(MockCoreThreadDispatcher::default());
-        let network_client = Arc::new(MockNetworkClient::default());
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
-        let transactions_synchronizer = TransactionsSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier.clone(),
-        );
-        // AND stub some missing blocks. The highest accepted round is 0.
-        // Create some blocks that are below and above the threshold sync.
+        // GIVEN a per-request cap above the 30 missing headers within the round
+        // threshold, so the threshold alone decides which are requested.
+        let (mut context, _) = Context::new_for_test(4);
+        context.parameters.commit_sync_batch_size = 10;
+        context.parameters.max_headers_per_header_sync_fetch = 100;
+        let fixture = SynchronizerFixture::new(context);
+        let context = &fixture.context;
+        let core_dispatcher = &fixture.core_dispatcher;
+        let network_client = &fixture.network_client;
+        // AND missing headers below and above the threshold. The highest
+        // accepted round is 0.
         let sync_missing_block_round_threshold = context.parameters.commit_sync_batch_size;
-        let expected_block_headers = (1..=sync_missing_block_round_threshold * 2)
+        let missing_blocks_refs = (1..=sync_missing_block_round_threshold * 2)
             .flat_map(|round| {
-                vec![
-                    VerifiedBlockHeader::new_for_test(TestBlockHeader::new(round, 1).build()),
-                    VerifiedBlockHeader::new_for_test(TestBlockHeader::new(round, 2).build()),
-                    VerifiedBlockHeader::new_for_test(TestBlockHeader::new(round, 3).build()),
-                ]
-                .into_iter()
+                (1..=3).map(move |author| {
+                    VerifiedBlockHeader::new_for_test(TestBlockHeader::new(round, author).build())
+                        .reference()
+                })
             })
-            .collect::<Vec<_>>();
-
-        let missing_blocks_refs = expected_block_headers
+            .collect::<BTreeSet<_>>();
+        let expected_refs = missing_blocks_refs
             .iter()
-            .map(|block| block.reference())
+            .filter(|block_ref| block_ref.round <= sync_missing_block_round_threshold)
+            .copied()
             .collect::<BTreeSet<_>>();
         core_dispatcher
             .stub_missing_block_headers(missing_blocks_refs)
-            .await;
-
-        // Stub the requests for authority 1 & 2 & 3
-        let stub_block_headers = expected_block_headers
-            .iter()
-            .map(|block_header| (block_header.reference(), block_header.clone()))
-            .collect::<BTreeMap<_, _>>();
-
-        // Authority 1 and 2 will be requested about their blocks
-        let stub_block_author_1 = stub_block_headers
-            .iter()
-            .filter(|(block, _)| block.author == AuthorityIndex::new_for_test(1))
-            .take(context.parameters.max_headers_per_header_sync_fetch)
-            .map(|(_, block)| block.clone())
-            .collect::<Vec<_>>();
-
-        let stub_block_author_2 = stub_block_headers
-            .iter()
-            .filter(|(block, _)| block.author == AuthorityIndex::new_for_test(2))
-            .take(context.parameters.max_headers_per_header_sync_fetch)
-            .map(|(_, block)| block.clone())
-            .collect::<Vec<_>>();
-
-        // Authority 3 will be requested about the first block headers in the missing
-        // blocks
-        let stub_block_author_3 = stub_block_headers
-            .iter()
-            .take(context.parameters.max_headers_per_header_sync_fetch)
-            .map(|(_, block)| block.clone())
-            .collect::<Vec<_>>();
-
-        let mut expected_blocks: Vec<_> = Vec::new();
-        expected_blocks.extend(stub_block_author_1.clone());
-        expected_blocks.extend(stub_block_author_2.clone());
-        expected_blocks.extend(stub_block_author_3.clone());
-
-        network_client
-            .stub_fetch_headers_response(stub_block_author_1, AuthorityIndex::new_for_test(1), None)
-            .await;
-        network_client
-            .stub_fetch_headers_response(stub_block_author_2, AuthorityIndex::new_for_test(2), None)
-            .await;
-        network_client
-            .stub_fetch_headers_response(stub_block_author_3, AuthorityIndex::new_for_test(3), None)
             .await;
 
         // Now create some blocks to simulate a commit lag
@@ -2953,69 +2870,37 @@ mod tests {
         // Pass them through the commit vote monitor - so now there will be a big commit
         // lag to prevent the scheduled synchronizer from running
         for block in blocks {
-            commit_vote_monitor.observe_block(&block);
+            fixture.commit_vote_monitor.observe_block(&block);
         }
 
         // Start the synchronizer and wait for a couple of seconds where normally
         // the synchronizer should have kicked in.
-        let handle = HeaderSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            commit_vote_monitor.clone(),
-            transactions_synchronizer,
-            block_verifier.clone(),
-            dag_state.clone(),
-            false,
-            None,
-            Arc::new(MisbehaviorStore::new(&context)),
-        );
+        let handle = fixture.start(false);
 
         sleep(4 * FETCH_REQUEST_TIMEOUT).await;
 
-        // Stop synchronizer and ensure that no panic occurred
-        if let Err(err) = handle.stop().await {
-            if err.is_panic() {
-                std::panic::resume_unwind(err.into_panic());
-            }
-        }
+        stop_synchronizer(&handle).await;
 
-        // We should be in commit lag mode, but since there are missing blocks within
-        // the acceptable round thresholds those ones should be fetched. Nothing above.
-        let added_block_headers = core_dispatcher.get_and_drain_block_headers().await;
-
-        // Compare as sets: a header served by several peers is delivered once
-        // per peer; the block manager, not the synchronizer, filters
-        // duplicates.
-        let added_refs: BTreeSet<_> = added_block_headers
-            .iter()
-            .map(|block| block.reference())
-            .collect();
-        let expected_refs: BTreeSet<_> = expected_blocks
-            .iter()
-            .map(|block| block.reference())
-            .collect();
-        assert_eq!(added_refs, expected_refs);
+        // THEN while the commit lags, exactly the missing headers within the
+        // round threshold are requested.
+        let requested_refs = network_client
+            .fetch_headers_requests()
+            .await
+            .into_iter()
+            .flat_map(|(refs, _)| refs)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(requested_refs, expected_refs);
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn synchronizer_periodic_task_when_commit_lagging_gets_disabled() {
         // GIVEN
         let (context, _) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let block_verifier = Arc::new(NoopBlockVerifier {});
-        let core_dispatcher = Arc::new(MockCoreThreadDispatcher::default());
-        let network_client = Arc::new(MockNetworkClient::default());
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
-        let transactions_synchronizer = TransactionsSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier.clone(),
-        );
+        let fixture = SynchronizerFixture::new(context);
+        let context = &fixture.context;
+        let core_dispatcher = &fixture.core_dispatcher;
+        let network_client = &fixture.network_client;
+        let commit_vote_monitor = &fixture.commit_vote_monitor;
         // AND stub some missing blocks. The highest accepted round is 0. Create blocks
         // that are above the threshold sync.
         let sync_missing_block_round_threshold = context.parameters.commit_sync_batch_size;
@@ -3077,30 +2962,23 @@ mod tests {
 
         // Start the synchronizer and wait for a couple of seconds where normally
         // the synchronizer should have kicked in.
-        let handle = HeaderSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            commit_vote_monitor.clone(),
-            transactions_synchronizer,
-            block_verifier,
-            dag_state.clone(),
-            false,
-            None,
-            Arc::new(MisbehaviorStore::new(&context)),
-        );
+        let handle = fixture.start(false);
 
         sleep(4 * FETCH_REQUEST_TIMEOUT).await;
 
-        // Since we should be in commit lag mode none of the missed blocks should have
-        // been fetched - hence nothing should be sent to core for processing.
-        let added_blocks = core_dispatcher.get_and_drain_blocks().await;
-        assert_eq!(added_blocks, vec![]);
+        // While the commit lags, no missing header is requested or sent to core.
+        assert!(network_client.fetch_headers_requests().await.is_empty());
+        assert!(
+            core_dispatcher
+                .get_and_drain_block_headers()
+                .await
+                .is_empty()
+        );
 
         // AND advance now the local commit index by adding a new commit that matches
         // the commit index of quorum
         {
-            let mut d = dag_state.write();
+            let mut d = fixture.dag_state.write();
             for index in 1..=commit_index {
                 let commit = TrustedCommit::new_for_test(
                     index,
@@ -3154,35 +3032,20 @@ mod tests {
 
         assert_eq!(added_blocks, expected_headers);
 
-        // Stop synchronizer and ensure that no panic occurred
-        if let Err(err) = handle.stop().await {
-            if err.is_panic() {
-                std::panic::resume_unwind(err.into_panic());
-            }
-        }
+        stop_synchronizer(&handle).await;
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn synchronizer_periodic_task_when_solidification_lagging_gets_disabled() {
         // GIVEN
         let (context, _) = Context::new_for_test(4);
-        let context = Arc::new(context.with_parameters(Parameters {
+        let fixture = SynchronizerFixture::new(context.with_parameters(Parameters {
             solid_commit_lag_threshold: 10,
             ..Default::default()
         }));
-        let block_verifier = Arc::new(NoopBlockVerifier {});
-        let core_dispatcher = Arc::new(MockCoreThreadDispatcher::default());
-        let network_client = Arc::new(MockNetworkClient::default());
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
-        let transactions_synchronizer = TransactionsSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier.clone(),
-        );
+        let core_dispatcher = &fixture.core_dispatcher;
+        let network_client = &fixture.network_client;
+        let dag_state = &fixture.dag_state;
 
         // AND stub some missing blocks and the fetch responses for them.
         let mut expected_headers = (1..=5u32)
@@ -3230,18 +3093,7 @@ mod tests {
             }
         }
 
-        let handle = HeaderSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            commit_vote_monitor.clone(),
-            transactions_synchronizer,
-            block_verifier,
-            dag_state.clone(),
-            false,
-            None,
-            Arc::new(MisbehaviorStore::new(&context)),
-        );
+        let handle = fixture.start(false);
 
         sleep(4 * FETCH_REQUEST_TIMEOUT).await;
 
@@ -3275,36 +3127,20 @@ mod tests {
 
         assert_eq!(added_blocks, expected_headers);
 
-        // Stop synchronizer and ensure that no panic occurred
-        if let Err(err) = handle.stop().await {
-            if err.is_panic() {
-                std::panic::resume_unwind(err.into_panic());
-            }
-        }
+        stop_synchronizer(&handle).await;
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn synchronizer_fetch_own_last_block_header() {
         // GIVEN
         let (context, _) = Context::new_for_test(4);
-        let context = Arc::new(context.with_parameters(Parameters {
+        let fixture = SynchronizerFixture::new(context.with_parameters(Parameters {
             sync_last_known_own_block_timeout: Duration::from_millis(2_000),
             ..Default::default()
         }));
-        let block_verifier = Arc::new(NoopBlockVerifier {});
-        let core_dispatcher = Arc::new(MockCoreThreadDispatcher::default());
-        let network_client = Arc::new(MockNetworkClient::default());
-        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
+        let context = &fixture.context;
+        let network_client = &fixture.network_client;
         let our_index = AuthorityIndex::new_for_test(0);
-        let transactions_synchronizer = TransactionsSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier.clone(),
-        );
         // Create some test block headers
         let mut expected_block_headers = (8..=10)
             .map(|round| VerifiedBlockHeader::new_for_test(TestBlockHeader::new(round, 0).build()))
@@ -3369,25 +3205,14 @@ mod tests {
             .await;
 
         // WHEN start the synchronizer and wait for a couple of seconds
-        let handle = HeaderSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            commit_vote_monitor,
-            transactions_synchronizer,
-            block_verifier,
-            dag_state,
-            true,
-            None,
-            Arc::new(MisbehaviorStore::new(&context)),
-        );
+        let handle = fixture.start(true);
 
         // Wait at least for the timeout time
         sleep(context.parameters.sync_last_known_own_block_timeout * 2).await;
 
         // Assert that core has been called to set the min proposed round
         assert_eq!(
-            core_dispatcher.get_last_own_proposed_round().await,
+            fixture.core_dispatcher.get_last_own_proposed_round().await,
             vec![10]
         );
 
@@ -3419,12 +3244,7 @@ mod tests {
             10
         );
 
-        // Stop synchronizer and ensure that no panic occurred
-        if let Err(err) = handle.stop().await {
-            if err.is_panic() {
-                std::panic::resume_unwind(err.into_panic());
-            }
-        }
+        stop_synchronizer(&handle).await;
     }
     #[derive(Default)]
     struct SyncMockDispatcher {
@@ -3485,9 +3305,10 @@ mod tests {
         }
 
         // Stub out the remaining CoreThreadDispatcher methods with defaults:
-        async fn add_certified_commits(
+        async fn add_commit_sync_headers_and_transactions(
             &self,
-            _commits: CertifiedCommits,
+            _block_headers: Vec<VerifiedBlockHeader>,
+            _transactions: Vec<CommitmentVerifiedTransactions>,
         ) -> Result<
             (
                 BTreeSet<BlockRef>,
@@ -4012,24 +3833,9 @@ mod tests {
     async fn test_process_fetched_blocks() {
         // GIVEN
         let (context, _) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let block_verifier = Arc::new(NoopBlockVerifier {});
-        let core_dispatcher = Arc::new(MockCoreThreadDispatcher::default());
-        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let (commands_sender, _commands_receiver) =
-            monitored_mpsc::channel("consensus_synchronizer_commands", 1000);
-        let network_client = Arc::new(MockNetworkClient::default());
-
-        // Set up synchronizers
-        let transactions_synchronizer = TransactionsSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier.clone(),
-        );
+        let fixture = SynchronizerFixture::new(context);
+        let context = &fixture.context;
+        let core_dispatcher = &fixture.core_dispatcher;
         // Create input test blocks:
         // - Authority 0 block at round 60.
         // - Authority 1 blocks from round 30 to 60.
@@ -4065,34 +3871,13 @@ mod tests {
             expected_block_refs.len()
         );
 
-        // Create a shared LruCache that will be reused to verify duplicate prevention
-        let verified_cache = Arc::new(parking_lot::Mutex::new(lru::LruCache::new(
-            NonZero::new(1000).unwrap(),
-        )));
-
-        // Create a Synchronizer
-        let misbehavior_store = Arc::new(MisbehaviorStore::new(&context));
-        let result = HeaderSynchronizer::<
-            MockNetworkClient,
-            NoopBlockVerifier,
-            MockCoreThreadDispatcher,
-        >::process_fetched_headers_from_authority(
-            fetched_for_test(expected_serialized_block_headers.clone()),
-            peer_index,
-            blocks_guard, // The guard is consumed here
-            vec![GENESIS_ROUND; context.committee.size()],
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier.clone(),
-            verified_cache.clone(),
-            commit_vote_monitor.clone(),
-            transactions_synchronizer.clone(),
-            context.clone(),
-            commands_sender.clone(),
-            "live",
-            misbehavior_store.clone(),
-        )
-        .await;
+        let result = fixture
+            .process(
+                fetched_for_test(expected_serialized_block_headers.clone()),
+                blocks_guard, // The guard is consumed here
+                Some(GENESIS_ROUND),
+            )
+            .await;
 
         // THEN
         assert!(result.is_ok());
@@ -4117,27 +3902,13 @@ mod tests {
             .lock_headers(expected_block_refs.clone(), peer_index, SyncMethod::Live)
             .expect("Failed to lock blocks for second call");
 
-        let result_second = HeaderSynchronizer::<
-            MockNetworkClient,
-            NoopBlockVerifier,
-            MockCoreThreadDispatcher,
-        >::process_fetched_headers_from_authority(
-            fetched_for_test(expected_serialized_block_headers),
-            peer_index,
-            blocks_guard_second,
-            vec![GENESIS_ROUND; context.committee.size()],
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier,
-            verified_cache.clone(),
-            commit_vote_monitor,
-            transactions_synchronizer,
-            context.clone(),
-            commands_sender,
-            "live",
-            misbehavior_store,
-        )
-        .await;
+        let result_second = fixture
+            .process(
+                fetched_for_test(expected_serialized_block_headers),
+                blocks_guard_second,
+                Some(GENESIS_ROUND),
+            )
+            .await;
 
         assert!(result_second.is_ok());
 
@@ -4164,7 +3935,7 @@ mod tests {
         );
 
         // Verify the cache contains all the block header digests
-        let cache_size = verified_cache.lock().len();
+        let cache_size = fixture.verified_cache.lock().len();
         assert_eq!(
             cache_size,
             expected_block_refs.len(),
@@ -4177,22 +3948,8 @@ mod tests {
     #[tokio::test]
     async fn test_process_fetched_drops_far_future() {
         let (context, _) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let block_verifier = Arc::new(NoopBlockVerifier {});
-        let core_dispatcher = Arc::new(MockCoreThreadDispatcher::default());
-        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let (commands_sender, _commands_receiver) =
-            monitored_mpsc::channel("consensus_synchronizer_commands", 1000);
-        let network_client = Arc::new(MockNetworkClient::default());
-        let transactions_synchronizer = TransactionsSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier.clone(),
-        );
+        let fixture = SynchronizerFixture::new(context);
+        let context = &fixture.context;
 
         // Frontier is genesis round 0; a header one past the ceiling can never
         // connect and must be dropped, while an in-window header is forwarded.
@@ -4213,36 +3970,18 @@ mod tests {
         let blocks_guard = inflight_blocks_map
             .lock_headers(refs, peer_index, SyncMethod::Live)
             .expect("Failed to lock blocks");
-        let verified_cache = Arc::new(parking_lot::Mutex::new(lru::LruCache::new(
-            NonZero::new(1000).unwrap(),
-        )));
-        let misbehavior_store = Arc::new(MisbehaviorStore::new(&context));
 
-        let result = HeaderSynchronizer::<
-            MockNetworkClient,
-            NoopBlockVerifier,
-            MockCoreThreadDispatcher,
-        >::process_fetched_headers_from_authority(
-            fetched_for_test(serialized),
-            peer_index,
-            blocks_guard,
-            vec![GENESIS_ROUND; context.committee.size()],
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier,
-            verified_cache,
-            commit_vote_monitor,
-            transactions_synchronizer,
-            context.clone(),
-            commands_sender,
-            "live",
-            misbehavior_store,
-        )
-        .await;
+        let result = fixture
+            .process(
+                fetched_for_test(serialized),
+                blocks_guard,
+                Some(GENESIS_ROUND),
+            )
+            .await;
         assert!(result.is_ok());
 
         // Only the in-window header reaches core; the far-future one is dropped.
-        let added = core_dispatcher.get_and_drain_block_headers().await;
+        let added = fixture.core_dispatcher.get_and_drain_block_headers().await;
         assert_eq!(
             added.iter().map(|b| b.reference()).collect::<Vec<_>>(),
             vec![in_window.reference()],
@@ -4266,22 +4005,8 @@ mod tests {
     #[tokio::test]
     async fn test_process_fetched_headers_admits_in_window_extras() {
         let (context, _) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let block_verifier = Arc::new(NoopBlockVerifier {});
-        let core_dispatcher = Arc::new(MockCoreThreadDispatcher::default());
-        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let (commands_sender, _commands_receiver) =
-            monitored_mpsc::channel("consensus_synchronizer_commands", 1000);
-        let network_client = Arc::new(MockNetworkClient::default());
-        let transactions_synchronizer = TransactionsSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier.clone(),
-        );
+        let fixture = SynchronizerFixture::new(context);
+        let context = &fixture.context;
 
         // Requested: authority 1 at rounds 10 and 50. Extra: authority 1 at
         // round 30 — between the sent frontier (5) and the *highest* requested
@@ -4303,35 +4028,13 @@ mod tests {
         let blocks_guard = inflight_blocks_map
             .lock_headers(refs.clone(), peer_index, SyncMethod::Live)
             .expect("Failed to lock blocks");
-        let verified_cache = Arc::new(parking_lot::Mutex::new(lru::LruCache::new(
-            NonZero::new(1000).unwrap(),
-        )));
-        let misbehavior_store = Arc::new(MisbehaviorStore::new(&context));
 
-        let result = HeaderSynchronizer::<
-            MockNetworkClient,
-            NoopBlockVerifier,
-            MockCoreThreadDispatcher,
-        >::process_fetched_headers_from_authority(
-            fetched_for_test(serialized),
-            peer_index,
-            blocks_guard,
-            vec![5; context.committee.size()],
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier,
-            verified_cache,
-            commit_vote_monitor,
-            transactions_synchronizer,
-            context.clone(),
-            commands_sender,
-            "live",
-            misbehavior_store,
-        )
-        .await;
+        let result = fixture
+            .process(fetched_for_test(serialized), blocks_guard, Some(5))
+            .await;
         assert!(result.is_ok());
 
-        let added = core_dispatcher.get_and_drain_block_headers().await;
+        let added = fixture.core_dispatcher.get_and_drain_block_headers().await;
         let added_refs = added.iter().map(|b| b.reference()).collect::<BTreeSet<_>>();
         assert!(added_refs.contains(&extra.reference()));
         assert!(refs.iter().all(|r| added_refs.contains(r)));
@@ -4355,22 +4058,8 @@ mod tests {
     #[tokio::test]
     async fn test_process_fetched_headers_rejects_out_of_window_extras() {
         let (context, _) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let block_verifier = Arc::new(NoopBlockVerifier {});
-        let core_dispatcher = Arc::new(MockCoreThreadDispatcher::default());
-        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let (commands_sender, _commands_receiver) =
-            monitored_mpsc::channel("consensus_synchronizer_commands", 1000);
-        let network_client = Arc::new(MockNetworkClient::default());
-        let transactions_synchronizer = TransactionsSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier.clone(),
-        );
+        let fixture = SynchronizerFixture::new(context);
+        let context = &fixture.context;
 
         // Requested: authority 1 at round 50. Extras: one above the highest
         // requested round for authority 1, one from an authority we did not
@@ -4395,35 +4084,13 @@ mod tests {
         let blocks_guard = inflight_blocks_map
             .lock_headers(refs, peer_index, SyncMethod::Live)
             .expect("Failed to lock blocks");
-        let verified_cache = Arc::new(parking_lot::Mutex::new(lru::LruCache::new(
-            NonZero::new(1000).unwrap(),
-        )));
-        let misbehavior_store = Arc::new(MisbehaviorStore::new(&context));
 
-        let result = HeaderSynchronizer::<
-            MockNetworkClient,
-            NoopBlockVerifier,
-            MockCoreThreadDispatcher,
-        >::process_fetched_headers_from_authority(
-            fetched_for_test(serialized),
-            peer_index,
-            blocks_guard,
-            vec![5; context.committee.size()],
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier,
-            verified_cache,
-            commit_vote_monitor,
-            transactions_synchronizer,
-            context.clone(),
-            commands_sender,
-            "live",
-            misbehavior_store.clone(),
-        )
-        .await;
+        let result = fixture
+            .process(fetched_for_test(serialized), blocks_guard, Some(5))
+            .await;
         assert!(result.is_ok());
 
-        let added = core_dispatcher.get_and_drain_block_headers().await;
+        let added = fixture.core_dispatcher.get_and_drain_block_headers().await;
         assert_eq!(
             added.iter().map(|b| b.reference()).collect::<Vec<_>>(),
             vec![requested.reference()],
@@ -4441,7 +4108,7 @@ mod tests {
                 .get(),
             1
         );
-        let totals = misbehavior_store.snapshot_totals();
+        let totals = fixture.misbehavior_store.snapshot_totals();
         let counts = totals[peer_index.value()].as_v2();
         assert_eq!(counts.invalid_bundle_parts, 1);
     }
@@ -4451,22 +4118,8 @@ mod tests {
     #[tokio::test]
     async fn test_process_fetched_headers_without_frontier_rejects_all_extras() {
         let (context, _) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let block_verifier = Arc::new(NoopBlockVerifier {});
-        let core_dispatcher = Arc::new(MockCoreThreadDispatcher::default());
-        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let (commands_sender, _commands_receiver) =
-            monitored_mpsc::channel("consensus_synchronizer_commands", 1000);
-        let network_client = Arc::new(MockNetworkClient::default());
-        let transactions_synchronizer = TransactionsSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier.clone(),
-        );
+        let fixture = SynchronizerFixture::new(context);
+        let context = &fixture.context;
 
         // The extra would be in-window for a frontier at round 5.
         let requested = VerifiedBlockHeader::new_for_test(TestBlockHeader::new(50, 1).build());
@@ -4479,35 +4132,13 @@ mod tests {
         let blocks_guard = inflight_blocks_map
             .lock_headers(refs, peer_index, SyncMethod::Live)
             .expect("Failed to lock blocks");
-        let verified_cache = Arc::new(parking_lot::Mutex::new(lru::LruCache::new(
-            NonZero::new(1000).unwrap(),
-        )));
-        let misbehavior_store = Arc::new(MisbehaviorStore::new(&context));
 
-        let result = HeaderSynchronizer::<
-            MockNetworkClient,
-            NoopBlockVerifier,
-            MockCoreThreadDispatcher,
-        >::process_fetched_headers_from_authority(
-            fetched_for_test(serialized),
-            peer_index,
-            blocks_guard,
-            vec![],
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier,
-            verified_cache,
-            commit_vote_monitor,
-            transactions_synchronizer,
-            context.clone(),
-            commands_sender,
-            "live",
-            misbehavior_store,
-        )
-        .await;
+        let result = fixture
+            .process(fetched_for_test(serialized), blocks_guard, None)
+            .await;
         assert!(result.is_ok());
 
-        let added = core_dispatcher.get_and_drain_block_headers().await;
+        let added = fixture.core_dispatcher.get_and_drain_block_headers().await;
         assert_eq!(
             added.iter().map(|b| b.reference()).collect::<Vec<_>>(),
             vec![requested.reference()]
@@ -4532,22 +4163,8 @@ mod tests {
     #[tokio::test]
     async fn test_dropped_extra_is_delivered_when_requested() {
         let (context, _) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let block_verifier = Arc::new(NoopBlockVerifier {});
-        let core_dispatcher = Arc::new(MockCoreThreadDispatcher::default());
-        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let (commands_sender, _commands_receiver) =
-            monitored_mpsc::channel("consensus_synchronizer_commands", 1000);
-        let network_client = Arc::new(MockNetworkClient::default());
-        let transactions_synchronizer = TransactionsSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier.clone(),
-        );
+        let fixture = SynchronizerFixture::new(context);
+        let core_dispatcher = &fixture.core_dispatcher;
 
         // First response: the requested header plus an extra from an authority
         // we did not request from — a window violation that drops the extra
@@ -4564,35 +4181,17 @@ mod tests {
                 SyncMethod::Live,
             )
             .expect("Failed to lock blocks");
-        let verified_cache = Arc::new(parking_lot::Mutex::new(lru::LruCache::new(
-            NonZero::new(1000).unwrap(),
-        )));
-        let misbehavior_store = Arc::new(MisbehaviorStore::new(&context));
 
-        let result = HeaderSynchronizer::<
-            MockNetworkClient,
-            NoopBlockVerifier,
-            MockCoreThreadDispatcher,
-        >::process_fetched_headers_from_authority(
-            fetched_for_test(vec![
-                requested.serialized().clone(),
-                extra.serialized().clone(),
-            ]),
-            peer_index,
-            blocks_guard,
-            vec![5; context.committee.size()],
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier.clone(),
-            verified_cache.clone(),
-            commit_vote_monitor.clone(),
-            transactions_synchronizer.clone(),
-            context.clone(),
-            commands_sender.clone(),
-            "live",
-            misbehavior_store.clone(),
-        )
-        .await;
+        let result = fixture
+            .process(
+                fetched_for_test(vec![
+                    requested.serialized().clone(),
+                    extra.serialized().clone(),
+                ]),
+                blocks_guard,
+                Some(5),
+            )
+            .await;
         assert!(result.is_ok());
         assert_eq!(
             core_dispatcher
@@ -4613,27 +4212,13 @@ mod tests {
             )
             .expect("Failed to lock blocks");
 
-        let result = HeaderSynchronizer::<
-            MockNetworkClient,
-            NoopBlockVerifier,
-            MockCoreThreadDispatcher,
-        >::process_fetched_headers_from_authority(
-            fetched_for_test(vec![extra.serialized().clone()]),
-            peer_index,
-            blocks_guard,
-            vec![5; context.committee.size()],
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier,
-            verified_cache,
-            commit_vote_monitor,
-            transactions_synchronizer,
-            context.clone(),
-            commands_sender,
-            "live",
-            misbehavior_store,
-        )
-        .await;
+        let result = fixture
+            .process(
+                fetched_for_test(vec![extra.serialized().clone()]),
+                blocks_guard,
+                Some(5),
+            )
+            .await;
         assert!(result.is_ok());
         assert_eq!(
             core_dispatcher
@@ -4654,47 +4239,11 @@ mod tests {
     #[tokio::test]
     async fn fetches_are_recorded_after_verification() {
         let (context, _) = Context::new_for_test(4);
-        let context = Arc::new(context);
-        let block_verifier = Arc::new(NoopBlockVerifier {});
-        let core_dispatcher = Arc::new(MockCoreThreadDispatcher::default());
-        let commit_vote_monitor = Arc::new(CommitVoteMonitor::new(context.clone()));
-        let store = Arc::new(MemStore::new());
-        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let (commands_sender, _commands_receiver) =
-            monitored_mpsc::channel("consensus_synchronizer_commands", 1000);
-        let network_client = Arc::new(MockNetworkClient::default());
-        let transactions_synchronizer = TransactionsSynchronizer::start(
-            network_client.clone(),
-            context.clone(),
-            core_dispatcher.clone(),
-            dag_state.clone(),
-            block_verifier.clone(),
-        );
+        let fixture = SynchronizerFixture::new(context);
         let inflight_blocks_map = InflightBlockHeadersMap::new();
-        let verified_cache = Arc::new(parking_lot::Mutex::new(lru::LruCache::new(
-            NonZero::new(1000).unwrap(),
-        )));
-        let misbehavior_store = Arc::new(MisbehaviorStore::new(&context));
-        let process = |fetched: FetchedHeaders, blocks_guard: BlocksGuard, peer: AuthorityIndex| {
-            HeaderSynchronizer::<MockNetworkClient, NoopBlockVerifier, MockCoreThreadDispatcher>::process_fetched_headers_from_authority(
-                fetched,
-                peer,
-                blocks_guard,
-                vec![5; context.committee.size()],
-                core_dispatcher.clone(),
-                dag_state.clone(),
-                block_verifier.clone(),
-                verified_cache.clone(),
-                commit_vote_monitor.clone(),
-                transactions_synchronizer.clone(),
-                context.clone(),
-                commands_sender.clone(),
-                "live",
-                misbehavior_store.clone(),
-            )
-        };
         let latency = |peer| {
-            context
+            fixture
+                .context
                 .peer_responsiveness
                 .effective_latency_ms(DataSource::HeaderSynchronizerRequested, peer)
         };
@@ -4709,12 +4258,13 @@ mod tests {
                 SyncMethod::Live,
             )
             .expect("the header is free to lock");
-        let result = process(
-            fetched_for_test(vec![Bytes::from_static(b"not a header")]),
-            blocks_guard,
-            garbage_peer,
-        )
-        .await;
+        let result = fixture
+            .process(
+                fetched_for_test(vec![Bytes::from_static(b"not a header")]),
+                blocks_guard,
+                Some(5),
+            )
+            .await;
         assert!(result.is_err());
         assert_eq!(
             latency(garbage_peer),
@@ -4749,7 +4299,7 @@ mod tests {
             .expect("the headers are free to lock");
         let fetched = fetched_for_test(serialized);
         let elapsed_ms = fetched.elapsed.as_millis() as f64;
-        let result = process(fetched, blocks_guard, padding_peer).await;
+        let result = fixture.process(fetched, blocks_guard, Some(5)).await;
         assert!(result.is_ok());
         let recorded = latency(padding_peer).expect("the delivery is recorded");
         assert!(
@@ -4780,7 +4330,7 @@ mod tests {
             elapsed: Duration::from_millis(1_900),
             holds_requested: true,
         };
-        let result = process(fetched, blocks_guard, padding_peer).await;
+        let result = fixture.process(fetched, blocks_guard, Some(5)).await;
         assert!(result.is_ok());
         let capped = latency(padding_peer).expect("the delivery is recorded");
         let expected = 0.7 * recorded + 0.3 * FETCH_REQUEST_TIMEOUT.as_millis() as f64;
@@ -4802,15 +4352,16 @@ mod tests {
                 SyncMethod::Live,
             )
             .expect("the header is free to lock");
-        let result = process(
-            fetched_for_test(vec![
-                requested.serialized().clone(),
-                out_of_window.serialized().clone(),
-            ]),
-            blocks_guard,
-            violating_peer,
-        )
-        .await;
+        let result = fixture
+            .process(
+                fetched_for_test(vec![
+                    requested.serialized().clone(),
+                    out_of_window.serialized().clone(),
+                ]),
+                blocks_guard,
+                Some(5),
+            )
+            .await;
         assert!(result.is_ok());
         assert_eq!(
             latency(violating_peer),

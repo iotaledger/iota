@@ -144,6 +144,33 @@ impl<'backing> TemporaryStore<'backing> {
         }
     }
 
+    /// Gives the receiving references of the transaction to a store that
+    /// [`Self::new`] got none. The store is then the one `new` builds from
+    /// the same input objects and these references.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a reference is at a version that is not valid and, in debug
+    /// builds, if it names an input object.
+    pub fn set_receiving_objects(&mut self, receiving_objects: Vec<ObjectReference>) {
+        debug_assert!(
+            receiving_objects
+                .iter()
+                .all(|object_ref| !self.input_objects.contains_key(&object_ref.object_id)),
+            "input objects and receiving objects must not overlap"
+        );
+        // One more than the largest version among the input objects and the
+        // receiving references is the larger of one more than each largest.
+        let above_receiving_objects = Version::lamport_increment(
+            receiving_objects
+                .iter()
+                .map(|object_ref| object_ref.version),
+        )
+        .expect("the input checks should refuse a receiving reference at an invalid version");
+        self.lamport_timestamp = self.lamport_timestamp.max(above_receiving_objects);
+        self.receiving_objects = receiving_objects;
+    }
+
     // Helpers to access private fields
     pub fn objects(&self) -> &BTreeMap<ObjectId, Object> {
         &self.input_objects

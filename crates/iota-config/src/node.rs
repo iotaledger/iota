@@ -283,6 +283,11 @@ pub struct NodeConfig {
     )]
     pub grpc_api_config: Option<GrpcApiConfig>,
 
+    /// Configuration of the RPC indexes the JSON-RPC and gRPC APIs read from,
+    /// read when the node maintains them.
+    #[serde(default, skip_serializing_if = "is_default_rpc_indexes_config")]
+    pub rpc_indexes_config: RpcIndexesConfig,
+
     /// Allow overriding the chain for testing purposes. For instance, it allows
     /// you to create a test network that believes it is mainnet or testnet.
     /// Attempting to override this value on production networks will result
@@ -490,6 +495,94 @@ pub struct GrpcApiConfig {
     /// are clamped to this value.
     #[serde(default = "default_grpc_api_max_checkpoint_inclusion_timeout_ms")]
     pub max_checkpoint_inclusion_timeout_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct RpcIndexesConfig {
+    /// How long a paginated query can read all its pages from the same
+    /// snapshot of the indexes.
+    #[serde(default)]
+    pub page_snapshots: PageSnapshotConfig,
+}
+
+fn is_default_rpc_indexes_config(config: &RpcIndexesConfig) -> bool {
+    *config == RpcIndexesConfig::default()
+}
+
+/// How long the node keeps the snapshot of the indexes that a paginated query
+/// reads its pages from. Each snapshot keeps RocksDB from compacting away the
+/// rows overwritten or deleted since it was taken, so the disk the indexes
+/// take grows with these limits.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct PageSnapshotConfig {
+    /// How long a snapshot is kept after its last page that was followed by
+    /// another one. A client that takes longer for its next page gets that
+    /// page from a new snapshot. A snapshot no next page follows is dropped
+    /// once its page is built. A snapshot is never kept longer than
+    /// `max_lifetime_ms`, whatever this is. `0` turns snapshots off.
+    #[serde(default = "default_page_snapshot_idle_timeout_ms")]
+    pub idle_timeout_ms: u64,
+
+    /// How long a snapshot is kept at most after it was taken, however often
+    /// it is used. At most [`MAX_PAGE_SNAPSHOT_LIFETIME`]. `0` turns
+    /// snapshots off.
+    #[serde(default = "default_page_snapshot_max_lifetime_ms")]
+    pub max_lifetime_ms: u64,
+
+    /// How many snapshots the node keeps at most. Once that many are kept, a
+    /// page of a new query reads the current state, and its next page tries
+    /// again. `0` turns snapshots off.
+    #[serde(default = "default_max_page_snapshots")]
+    pub max_snapshots: usize,
+}
+
+/// The highest [`PageSnapshotConfig::max_lifetime_ms`] a node accepts.
+pub const MAX_PAGE_SNAPSHOT_LIFETIME: Duration = Duration::from_secs(10 * 60);
+
+fn default_page_snapshot_idle_timeout_ms() -> u64 {
+    10_000
+}
+
+fn default_page_snapshot_max_lifetime_ms() -> u64 {
+    5 * 60_000
+}
+
+fn default_max_page_snapshots() -> usize {
+    4096
+}
+
+impl Default for PageSnapshotConfig {
+    fn default() -> Self {
+        Self {
+            idle_timeout_ms: default_page_snapshot_idle_timeout_ms(),
+            max_lifetime_ms: default_page_snapshot_max_lifetime_ms(),
+            max_snapshots: default_max_page_snapshots(),
+        }
+    }
+}
+
+impl PageSnapshotConfig {
+    pub fn idle_timeout(&self) -> Duration {
+        Duration::from_millis(self.idle_timeout_ms)
+    }
+
+    pub fn max_lifetime(&self) -> Duration {
+        Duration::from_millis(self.max_lifetime_ms)
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        if self.max_lifetime() > MAX_PAGE_SNAPSHOT_LIFETIME {
+            anyhow::bail!(
+                "`rpc-indexes-config.page-snapshots.max-lifetime-ms` is {}, more than the {} \
+                 a node accepts",
+                self.max_lifetime_ms,
+                MAX_PAGE_SNAPSHOT_LIFETIME.as_millis()
+            );
+        }
+        Ok(())
+    }
 }
 
 fn default_grpc_api_address() -> SocketAddr {
@@ -896,7 +989,7 @@ impl NodeConfig {
     /// Whether this node builds the RPC indexes: only a fullnode with the
     /// JSON-RPC or gRPC API enabled does.
     pub fn maintains_rpc_indexes(&self) -> bool {
-        self.consensus_config().is_none() && (self.enable_jsonrpc_api || self.enable_grpc_api)
+        self.serves_jsonrpc_api() || self.serves_grpc_api()
     }
 
     pub fn genesis(&self) -> Result<&genesis::Genesis> {
@@ -933,6 +1026,18 @@ impl NodeConfig {
         self.consensus_config.is_some()
     }
 
+    /// Whether the node serves the JSON-RPC API: only a fullnode with
+    /// `enable-jsonrpc-api` set does.
+    pub fn serves_jsonrpc_api(&self) -> bool {
+        !self.is_validator() && self.enable_jsonrpc_api
+    }
+
+    /// Whether the node serves the gRPC API: only a fullnode with
+    /// `enable-grpc-api` set does.
+    pub fn serves_grpc_api(&self) -> bool {
+        !self.is_validator() && self.enable_grpc_api
+    }
+
     /// Validate the node config. The checks reject a config a node could
     /// not start with. They also reject the known cases where a node would
     /// start and ignore part of the config.
@@ -967,6 +1072,7 @@ impl NodeConfig {
                  remove the key to take the default config, or turn off `enable-grpc-api`"
             );
         }
+        self.rpc_indexes_config.page_snapshots.validate()?;
         // The uploader builds the store at startup, which needs a backend.
         if self
             .state_snapshot_write_config
@@ -1522,6 +1628,29 @@ pub struct AuthorityOverloadConfig {
     /// [`IotaError::ValidatorOverloadedRetryAfter`]: iota_types::error::IotaError::ValidatorOverloadedRetryAfter
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_attestation_wait: Option<Duration>,
+
+    /// Maximum number of `get_tx_status` queries of one client that the
+    /// validator serves at once. A request that would exceed it is rejected
+    /// with gRPC status `RESOURCE_EXHAUSTED`. A client is the address that
+    /// traffic control charges the request to, or the address the request
+    /// arrives from when traffic control names none. When traffic control
+    /// takes the client from the `x-forwarded-for` header, this limit is only
+    /// as reliable as that header: a peer that reaches the validator around
+    /// the proxy can name any client. IPv6 addresses are grouped by the
+    /// `ipv6-prefix-len` of the validator gRPC listener. Nodes behind one
+    /// address share the limit. A fullnode holds at most as many queries as
+    /// its connection has streams, 1,000 by default. Unset means 4,000,
+    /// enough for four such fullnodes. `null` turns the limit off.
+    #[serde(default, skip_serializing_if = "Setting::is_unset")]
+    pub max_pending_tx_status_queries_per_client: Setting<NonZeroUsize>,
+
+    /// Maximum number of `get_tx_status` queries of all clients that the
+    /// validator serves at once. A request that would exceed it is rejected
+    /// with gRPC status `RESOURCE_EXHAUSTED`. Unset means 64,000, which 16
+    /// clients at the default limit per client fill. `null` turns the limit
+    /// off.
+    #[serde(default, skip_serializing_if = "Setting::is_unset")]
+    pub max_pending_tx_status_queries: Setting<NonZeroUsize>,
 }
 
 impl AuthorityOverloadConfig {
@@ -1598,6 +1727,8 @@ impl Default for AuthorityOverloadConfig {
             max_concurrent_attestations: None,
             max_queued_attestations: None,
             max_attestation_wait: None,
+            max_pending_tx_status_queries_per_client: Setting::Unset,
+            max_pending_tx_status_queries: Setting::Unset,
         }
     }
 }
@@ -2128,6 +2259,28 @@ mod tests {
         config.consensus_config = Some(consensus_config());
         let err = config.validate().unwrap_err().to_string();
         assert!(err.contains("validators do not expose"), "{err}");
+    }
+
+    #[test]
+    fn validate_bounds_the_page_snapshot_lifetimes() {
+        let mut config = template_config();
+        let snapshots = &mut config.rpc_indexes_config.page_snapshots;
+        snapshots.max_lifetime_ms = super::MAX_PAGE_SNAPSHOT_LIFETIME.as_millis() as u64;
+        config.validate().unwrap();
+
+        config.rpc_indexes_config.page_snapshots.max_lifetime_ms += 1;
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("max-lifetime-ms"), "{err}");
+
+        // A lifetime shorter than the idle timeout ends a snapshot's life
+        // earlier, so it is accepted, as is a zero lifetime, which turns
+        // snapshots off.
+        let snapshots = &mut config.rpc_indexes_config.page_snapshots;
+        snapshots.max_lifetime_ms = 1_000;
+        snapshots.idle_timeout_ms = 1_001;
+        config.validate().unwrap();
+        config.rpc_indexes_config.page_snapshots.max_lifetime_ms = 0;
+        config.validate().unwrap();
     }
 
     #[test]

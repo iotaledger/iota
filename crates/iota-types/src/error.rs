@@ -427,11 +427,15 @@ pub enum UserInputError {
         "Account {address} is explicit, so it must sign with a MoveAuthenticator, not a plain signature"
     )]
     PlainSignatureForExplicitAccount { address: Address },
-    #[error("Account {address} has another claim pending on this validator: {pending_transaction}")]
+    #[error("Account {address} has a claim pending: {pending_transaction}")]
     AccountClaimPending {
         address: Address,
         pending_transaction: TransactionDigest,
     },
+    #[error(
+        "Account {address} cannot be claimed again in this epoch: {limit} claims of it have failed"
+    )]
+    TooManyFailedAccountClaims { address: Address, limit: u64 },
 }
 
 /// Formats `version` as " at version {version}", or as nothing when it is
@@ -1008,8 +1012,10 @@ impl IotaError {
                     UserInputError::InputObjectNotAvailableAtCommit { .. } => false,
                     // The dependency may still be submitted or executed.
                     UserInputError::TransactionDependencyNotFound { .. } => true,
-                    // As a lock conflict on an owned object.
-                    UserInputError::AccountClaimPending { .. } => false,
+                    // The pending claim may still fail, which leaves the
+                    // address claimable and able to sign with a plain
+                    // signature.
+                    UserInputError::AccountClaimPending { .. } => true,
                     _ => false,
                 }
             }
@@ -1050,6 +1056,8 @@ impl IotaError {
             IotaError::IncorrectSigner { .. } => false,
             IotaError::UnknownSigner { .. } => false,
             IotaError::InvalidAuthenticator => false,
+            IotaError::InvalidMoveAuthenticatorDigest => false,
+            IotaError::MoveAuthenticatorExecutionFailure { .. } => false,
 
             // Transaction lifecycle — non-retryable
             IotaError::TransactionExpired => false,
@@ -1123,7 +1131,7 @@ pub fn categorize(error: &IotaError) -> ErrorCategory {
                 ErrorCategory::InvalidTransaction
             }
             UserInputError::TransactionDependencyNotFound { .. } => ErrorCategory::Aborted,
-            UserInputError::AccountClaimPending { .. } => ErrorCategory::LockConflict,
+            UserInputError::AccountClaimPending { .. } => ErrorCategory::Aborted,
             _ => ErrorCategory::InvalidTransaction,
         },
         IotaError::InvalidSignature { .. }
@@ -1131,6 +1139,9 @@ pub fn categorize(error: &IotaError) -> ErrorCategory {
         | IotaError::SignerSignatureNumberMismatch { .. }
         | IotaError::IncorrectSigner { .. }
         | IotaError::UnknownSigner { .. }
+        | IotaError::InvalidAuthenticator
+        | IotaError::InvalidMoveAuthenticatorDigest
+        | IotaError::MoveAuthenticatorExecutionFailure { .. }
         | IotaError::TransactionExpired => ErrorCategory::InvalidTransaction,
 
         IotaError::ObjectLockConflict { .. } => ErrorCategory::LockConflict,

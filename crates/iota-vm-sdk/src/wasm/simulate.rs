@@ -62,7 +62,6 @@ pub fn simulate(req: JsValue, fetch_object: js_sys::Function) -> Result<JsValue,
         reference_gas_price: req.reference_gas_price,
         epoch_id: req.epoch_id,
         epoch_timestamp_ms: req.epoch_timestamp_ms,
-        chain: chain_identifier.chain(),
         chain_identifier,
     };
     let mut vm = LocalVm::new(ctx, store).map_err(err_to_js)?;

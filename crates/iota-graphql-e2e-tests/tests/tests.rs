@@ -71,6 +71,9 @@ datatest_stable::harness!(run_test, TEST_DIR, r".*\.(mvir|move)$");
 #[cfg_attr(not(msim), tokio::main)]
 #[cfg_attr(msim, msim::main)]
 async fn run_test(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    // Each test opens several databases, and each write-ahead log would
+    // otherwise take hundreds of MiB on disk.
+    typed_store::rocks::disable_fallocate();
     if cfg!(feature = "pg_integration") {
         // start the adapter first to start the executor (simulacrum)
         let (output, mut adapter) =

@@ -13,6 +13,9 @@ use std::sync::Arc;
 use common::{
     MockGrpcStateReader, connect_move_package_service_client, object_id_proto, start_test_server,
 };
+use iota_grpc_server::constants::{
+    IOTA_SDK_GRPC_CLIENT_VERSION_MIN, X_IOTA_SDK_GRPC_CLIENT_VERSION_MIN,
+};
 use iota_grpc_types::v1::move_package_service::{
     ListPackageVersionsRequest, ListPackageVersionsResponse,
 };
@@ -109,5 +112,37 @@ async fn paginate_one_at_a_time() {
     assert_eq!(
         returned, expected,
         "every version must be returned exactly once, in order",
+    );
+}
+
+/// A page size of 0 is rejected, and the error still carries the minimum SDK
+/// version, so an outdated client reports that instead.
+#[tokio::test]
+async fn zero_page_size_is_rejected() {
+    let original_package_id = ObjectId::random();
+    let mock = make_package_version_mock(original_package_id, 3);
+
+    let (handle, _reader) = start_test_server(Arc::new(mock), |_| {}).await;
+    let mut client = connect_move_package_service_client(&handle).await;
+
+    let status = client
+        .list_package_versions(
+            ListPackageVersionsRequest::default()
+                .with_package_id(object_id_proto(original_package_id))
+                .with_page_size(0),
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    assert!(status.message().contains("page_size"), "{status:?}");
+    assert_eq!(
+        status
+            .metadata()
+            .get(X_IOTA_SDK_GRPC_CLIENT_VERSION_MIN)
+            .expect("the error carries the minimum SDK version")
+            .to_str()
+            .unwrap(),
+        IOTA_SDK_GRPC_CLIENT_VERSION_MIN
     );
 }
