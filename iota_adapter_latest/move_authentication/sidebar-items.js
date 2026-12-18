@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["authenticate_then_execute_transaction_to_effects","authenticate_transaction"],"struct":["AuthenticatedTransaction"]};
