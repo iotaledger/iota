@@ -792,7 +792,7 @@ impl RpcExampleProvider {
             transaction_module: Identifier::from_static("test_module"),
             sender: Address::from(ObjectId::new(self.rng.random())),
             struct_tag: parse_iota_struct_tag("0x9::test::TestEvent").unwrap(),
-            parsed_json: json!({"test": "example value"}),
+            parsed_json: json!({"test": "example value"}).into(),
             bcs: BcsEvent::new(vec![]),
             timestamp_ms: None,
         };
@@ -1335,7 +1335,7 @@ impl RpcExampleProvider {
                 transaction_module: identifier.clone(),
                 sender: Address::from(ObjectId::new(self.rng.random())),
                 struct_tag: StructTag::from_str("0x3::test::Test<0x3::test::Test>").unwrap(),
-                parsed_json: serde_json::Value::String("some_value".to_string()),
+                parsed_json: serde_json::Value::String("some_value".to_string()).into(),
                 bcs: BcsEvent::new(vec![]),
                 timestamp_ms: None,
             })

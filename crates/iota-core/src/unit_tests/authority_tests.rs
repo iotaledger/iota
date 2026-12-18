@@ -8856,7 +8856,10 @@ async fn test_for_inc_201_dev_inspect() {
         "PublishEvent".to_string(),
         events.data[0].struct_tag.name().to_string()
     );
-    assert_eq!(json!({"foo":"bar"}), events.data[0].parsed_json);
+    assert_eq!(
+        json!({"foo":"bar"}),
+        serde_json::Value::try_from(&events.data[0].parsed_json).unwrap()
+    );
 }
 
 #[tokio::test]
@@ -8901,7 +8904,10 @@ async fn test_for_inc_201_dry_run() {
         "PublishEvent".to_string(),
         events.data[0].struct_tag.name().to_string()
     );
-    assert_eq!(json!({"foo":"bar"}), events.data[0].parsed_json);
+    assert_eq!(
+        json!({"foo":"bar"}),
+        serde_json::Value::try_from(&events.data[0].parsed_json).unwrap()
+    );
 }
 
 /// A query for a transaction's events is answered from the transaction

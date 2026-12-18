@@ -2128,17 +2128,15 @@ async fn validator_epoch_scores(
     events
         .data
         .iter()
-        .filter(|event| json_u64(&event.parsed_json["epoch"]) == epoch)
-        .map(|event| {
-            let address = event.parsed_json["validator_address"]
+        .map(|event| serde_json::Value::try_from(&event.parsed_json).unwrap())
+        .filter(|fields| json_u64(&fields["epoch"]) == epoch)
+        .map(|fields| {
+            let address = fields["validator_address"]
                 .as_str()
                 .unwrap()
                 .parse()
                 .unwrap();
-            (
-                address,
-                json_u64(&event.parsed_json["tallying_rule_global_score"]),
-            )
+            (address, json_u64(&fields["tallying_rule_global_score"]))
         })
         .collect()
 }

@@ -363,7 +363,10 @@ fn dry_run_publish_resolves_events_of_the_published_package() {
         let event = &response.events.data[0];
         assert_eq!(event.struct_tag.name().to_string(), "PublishEvent");
         // An unresolved type would leave the payload undecoded.
-        assert_eq!(event.parsed_json, serde_json::json!({ "foo": "bar" }));
+        assert_eq!(
+            serde_json::Value::try_from(&event.parsed_json).unwrap(),
+            serde_json::json!({ "foo": "bar" })
+        );
     });
 }
 
@@ -1098,7 +1101,7 @@ fn test_repeatedly_update_display() {
 
         let (res, package_id) = deploy_bear_pkg(sender, &sender_key, client).await;
         let display_obj_id = ObjectId::from_prefixed_short_hex(
-            res.events.unwrap().data[0].parsed_json.as_object().unwrap()["id"]
+            serde_json::Value::try_from(&res.events.unwrap().data[0].parsed_json).unwrap()["id"]
                 .as_str()
                 .unwrap(),
         )
@@ -1621,15 +1624,14 @@ async fn deploy_display_no_version_update_pkg_and_mint_nft(
 
     // The only event emitted by the publish transaction is `DisplayCreated`,
     // which carries the id of the created `Display<Nft>` object.
-    let display_obj_id = ObjectId::from_prefixed_short_hex(
-        publish_res.events.unwrap().data[0]
-            .parsed_json
-            .as_object()
-            .unwrap()["id"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
+    let display_obj_id =
+        ObjectId::from_prefixed_short_hex(
+            serde_json::Value::try_from(&publish_res.events.unwrap().data[0].parsed_json).unwrap()
+                ["id"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
 
     let res = execute_move_call(
         client,
