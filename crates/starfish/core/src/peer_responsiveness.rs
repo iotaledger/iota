@@ -252,8 +252,8 @@ struct ShardTracks {
     /// commit lag or solid commit lag, so its shards never reached the shard
     /// reconstructor, indexed by peer.
     bundle_rejected_ms: Vec<Option<BlockTimestampMs>>,
-    /// Round of each author's latest payload reconstructed from shards and
-    /// verified, or received in full in the author's own block, indexed by
+    /// Highest round of each author's payloads reconstructed from shards and
+    /// verified, or received in full in the author's own blocks, indexed by
     /// author. 0 until one is recorded.
     payload_rounds: Vec<Round>,
 }
@@ -261,15 +261,15 @@ struct ShardTracks {
 /// The peers asked to push one author's shards.
 #[derive(Clone, Default)]
 struct AskedShardPeers {
-    /// Each asked peer and the author's round, as
-    /// [`PeerResponsiveness::select_shard_peers`] takes it, when it was first
-    /// asked.
+    /// Each asked peer and the round it was first asked as of, as
+    /// [`PeerResponsiveness::select_shard_peers`] sets it.
     peers: BTreeMap<AuthorityIndex, Round>,
-    /// A peer picked at random among the unselected ones and the author's
-    /// round when it was picked. It is ranked in place of the
-    /// last-ranked selected peer until a shard delivery or a missed shard is
-    /// recorded for it, it ranks among the selected peers on its own, it stops
-    /// being a candidate, or [`MAX_SHARD_EXPLORATION_ROUNDS`] pass.
+    /// A peer picked at random among the unselected ones and the round it was
+    /// picked as of, as [`PeerResponsiveness::select_shard_peers`] sets it.
+    /// It is ranked in place of the last-ranked selected peer until a shard
+    /// delivery or a missed shard is recorded for it, it ranks among the
+    /// selected peers on its own, it stops being a candidate, or
+    /// [`MAX_SHARD_EXPLORATION_ROUNDS`] pass.
     explored: Option<(AuthorityIndex, Round)>,
 }
 
@@ -329,9 +329,10 @@ impl PeerResponsiveness {
         *latency = None;
     }
 
-    /// Selects the peers to push `author`'s shards and remembers the peers
-    /// newly asked with the author's round: the higher of `author_round` and
-    /// the round [`Self::record_payload_round`] last recorded for `author`.
+    /// Selects the peers to push `author`'s shards and remembers each peer
+    /// newly asked with the round it is asked as of: the higher of
+    /// `author_round` and the highest round [`Self::record_payload_round`]
+    /// recorded for `author`.
     ///
     /// Peers whose last shard recorded for `author` was delivered come first,
     /// fastest first, then peers with none recorded, by block-stream latency,
@@ -359,7 +360,7 @@ impl PeerResponsiveness {
             payload_rounds,
             ..
         } = &mut *shards;
-        let author_round = payload_rounds
+        let asked_round = payload_rounds
             .get(author.value())
             .map_or(author_round, |payload_round| {
                 author_round.max(*payload_round)
@@ -411,13 +412,13 @@ impl PeerResponsiveness {
         let unselected = &candidates[peer_count..];
         if asked.explored.is_some_and(|(explored, explored_round)| {
             !unselected.iter().any(|(peer, _)| *peer == explored)
-                || author_round >= explored_round.saturating_add(MAX_SHARD_EXPLORATION_ROUNDS)
+                || asked_round >= explored_round.saturating_add(MAX_SHARD_EXPLORATION_ROUNDS)
         }) {
             asked.explored = None;
         }
         if asked.explored.is_none() && !unselected.is_empty() && self.should_explore(rng) {
             let (explored, _) = unselected[rng.random_range(0..unselected.len())];
-            asked.explored = Some((explored, author_round));
+            asked.explored = Some((explored, asked_round));
         }
         if let Some((explored, _)) = asked.explored {
             if let Some(position) = candidates.iter().position(|(peer, _)| *peer == explored) {
@@ -432,7 +433,7 @@ impl PeerResponsiveness {
         let peers = ranked_peers(&candidates[..peer_count]);
         asked.peers.retain(|peer, _| peers.contains(peer));
         for peer in &peers {
-            asked.peers.entry(*peer).or_insert(author_round);
+            asked.peers.entry(*peer).or_insert(asked_round);
         }
 
         Some(ShardPeerSelection {
@@ -884,9 +885,9 @@ impl PeerResponsiveness {
     }
 
     /// Returns the peers asked to push `author`'s shards early enough to be
-    /// expected to send their shard of its block at `round`: while the author's
-    /// round, as [`Self::select_shard_peers`] takes it, was more than
-    /// [`SHARD_REQUEST_MARGIN_ROUNDS`] below `round`. Empty while shard peer
+    /// expected to send their shard of its block at `round`: those first asked
+    /// as of a round more than [`SHARD_REQUEST_MARGIN_ROUNDS`] below `round`,
+    /// as [`Self::select_shard_peers`] sets it. Empty while shard peer
     /// selection is disabled.
     pub(crate) fn shard_peers_expected_to_send(
         &self,
@@ -993,7 +994,8 @@ impl PeerResponsiveness {
     }
 
     /// Records that `author`'s payload at `round` was reconstructed from shards
-    /// and verified, or arrived in full in `author`'s own block.
+    /// and verified, or arrived in full in `author`'s own block. Only the
+    /// highest round recorded for `author` is kept.
     pub(crate) fn record_payload_round(&self, author: AuthorityIndex, round: Round) {
         if let Some(payload_round) = self.shards.lock().payload_rounds.get_mut(author.value()) {
             *payload_round = (*payload_round).max(round);
@@ -1724,11 +1726,11 @@ mod tests {
         );
     }
 
-    /// Peers are asked as of the author's latest recorded payload round when it
-    /// is ahead of the round the caller passes, and peers already asked keep
+    /// Peers are asked as of the author's highest recorded payload round when
+    /// it is ahead of the round the caller passes, and peers already asked keep
     /// their round.
     #[test]
-    fn shard_peers_are_asked_as_of_the_latest_payload_round() {
+    fn shard_peers_are_asked_as_of_the_highest_payload_round() {
         let (committee, _) = starfish_config::local_committee_and_keys(0, vec![1; 7]);
         let pr = PeerResponsiveness::new(&committee, test_metrics());
         let author = idx(6);
