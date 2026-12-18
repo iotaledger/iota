@@ -239,6 +239,8 @@ impl IotaSystemState {
             iota_framework::{
                 bag::Bag,
                 balance::{Balance, Supply},
+                coin::TreasuryCap,
+                iota::IotaTreasuryCap,
                 object::UID,
                 system_admin_cap::IotaSystemAdminCap,
                 table::Table,
@@ -249,12 +251,8 @@ impl IotaSystemState {
         };
         use iota_sdk_types::ObjectId;
 
-        use crate::{
-            coin::TreasuryCap,
-            gas_coin::IotaTreasuryCap,
-            iota_system_state::iota_system_state_inner_v1::{
-                IotaSystemStateV1, StorageFundV1, ValidatorSetV1,
-            },
+        use crate::iota_system_state::iota_system_state_inner_v1::{
+            IotaSystemStateV1, StorageFundV1, ValidatorSetV1,
         };
         IotaSystemState::V1(IotaSystemStateV1 {
             epoch,

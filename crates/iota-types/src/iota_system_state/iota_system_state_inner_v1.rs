@@ -8,8 +8,15 @@ use iota_multiaddr::Multiaddr;
 use iota_protocol_config::PROTOCOL_VERSION_IIP8;
 use iota_sdk_move_types::{
     iota_framework::{
-        bag::Bag, balance::Balance, iota::IOTA, object::ID, system_admin_cap::IotaSystemAdminCap,
-        table::Table, table_vec::TableVec, vec_map::VecMap, vec_set::VecSet,
+        bag::Bag,
+        balance::Balance,
+        iota::{IOTA, IotaTreasuryCap},
+        object::ID,
+        system_admin_cap::IotaSystemAdminCap,
+        table::Table,
+        table_vec::TableVec,
+        vec_map::VecMap,
+        vec_set::VecSet,
     },
     iota_system::{iota_system_state_inner::SystemParametersV1, validator_wrapper::Validator},
 };
@@ -34,7 +41,6 @@ use crate::{
         network_pubkey_from_bytes, verify_proof_of_possession,
     },
     error::IotaError,
-    gas_coin::IotaTreasuryCap,
     storage::ObjectStore,
 };
 
@@ -651,7 +657,7 @@ impl IotaSystemStateTrait for IotaSystemStateV1 {
             epoch,
             protocol_version,
             system_state_version,
-            iota_total_supply: iota_treasury_cap.total_supply().value,
+            iota_total_supply: iota_treasury_cap.total_supply(),
             iota_treasury_cap_id: iota_treasury_cap.id().to_owned(),
             storage_fund_total_object_storage_rebates: storage_fund
                 .total_object_storage_rebates

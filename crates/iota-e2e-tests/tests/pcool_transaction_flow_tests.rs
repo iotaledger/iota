@@ -36,7 +36,6 @@ use iota_sdk_types::{ObjectDigest, ObjectId, ObjectReference, StructTag, TypeTag
 use iota_test_transaction_builder::TestTransactionBuilder;
 use iota_types::{
     base_types::dbg_addr,
-    coin::CoinMetadata,
     transaction::{CallArg, TransactionEnvelope},
 };
 use jsonrpsee::{core::ClientError, types::ErrorObject};
@@ -254,8 +253,7 @@ async fn run_immutable_object_read_twice(test_cluster: &TestCluster) {
         .iter()
         .find(|object| {
             object.data.as_opt_struct().is_some_and(|move_struct| {
-                CoinMetadata::is_coin_metadata_with_coin_type(move_struct.struct_tag())
-                    .is_some_and(StructTag::is_gas)
+                *move_struct.struct_tag() == StructTag::new_coin_metadata(StructTag::new_gas())
             })
         })
         .expect("the IOTA coin metadata object exists at genesis")

@@ -17,11 +17,10 @@ use iota_mainnet_unlocks::MainnetUnlocksStore;
 use iota_metrics::{spawn_monitored_blocking, spawn_monitored_task};
 use iota_open_rpc::Module;
 use iota_protocol_config::Chain;
-use iota_sdk_move_types::iota_framework::balance::Supply;
+use iota_sdk_move_types::iota_framework::{balance::Supply, coin::TreasuryCap};
 use iota_sdk_types::{Address, ObjectId, StructTag, TypeTag};
 use iota_storage::key_value_store::TransactionKeyValueStore;
 use iota_types::{
-    coin::TreasuryCap,
     coin_manager::CoinManager,
     effects::TransactionEffectsAPI,
     iota_system_state::{
@@ -219,7 +218,7 @@ impl CoinReadApiServer for CoinReadApi {
                     Ok(manager_object.and_then(|v| {
                         CoinManager::try_from(v).ok().and_then(|m| {
                             match (m.metadata, m.immutable_metadata) {
-                                (Some(metadata), _) => Some(metadata.into()),
+                                (Some(metadata), _) => metadata.try_into().ok(),
                                 (_, Some(immutable_metadata)) => Some(IotaCoinMetadata {
                                     decimals: immutable_metadata.decimals,
                                     name: immutable_metadata.name,
@@ -398,12 +397,7 @@ where
         )
         .await
     {
-        let data = obj
-            .data
-            .as_opt_struct()
-            .ok_or_else(|| Error::Unexpected("Cannot get move contents".into()))?
-            .contents();
-        let tc = TreasuryCap::from_bcs_bytes(data).map_err(Error::from)?;
+        let tc = TreasuryCap::<()>::try_from(obj).map_err(Error::from)?;
         return Ok(Some(tc.total_supply));
     }
     Ok(None)
@@ -561,7 +555,6 @@ mod tests {
         key_value_store_metrics::KeyValueStoreMetrics,
     };
     use iota_types::{
-        coin::TreasuryCap,
         effects::TransactionEffectsExtForTesting,
         error::{IotaError, IotaResult},
         messages_checkpoint::CheckpointSequenceNumber,
@@ -716,7 +709,7 @@ mod tests {
 
     fn get_test_treasury_cap_peripherals(
         package_id: ObjectId,
-    ) -> (String, StructTag, StructTag, TreasuryCap, Object) {
+    ) -> (String, StructTag, StructTag, TreasuryCap<()>, Object) {
         let coin_name = get_test_coin_type(package_id);
         let input_coin_struct = parse_iota_struct_tag(&coin_name).expect("should not fail");
         let treasury_cap_struct = StructTag::new_treasury_cap(input_coin_struct.clone());
@@ -1392,7 +1385,10 @@ mod tests {
     }
 
     mod get_coin_metadata_tests {
-        use iota_types::coin::CoinMetadata;
+        use iota_sdk_move_types::{
+            iota_framework::{coin::CoinMetadata, url::Url},
+            move_stdlib::{ascii, string},
+        };
         use mockall::predicate;
 
         use super::{super::*, *};
@@ -1404,14 +1400,14 @@ mod tests {
             let coin_name = get_test_coin_type(package_id);
             let input_coin_struct = parse_iota_struct_tag(&coin_name).expect("should not fail");
             let coin_metadata_struct = StructTag::new_coin_metadata(input_coin_struct.clone());
-            let coin_metadata = CoinMetadata {
-                id: UID::new(get_test_package_id()),
-                decimals: 2,
-                name: "test_coin".to_string(),
-                symbol: "TEST".to_string(),
-                description: "test coin".to_string(),
-                icon_url: Some("unit.test.io".to_string()),
-            };
+            let coin_metadata = CoinMetadata::<()>::new(
+                UID::new(get_test_package_id()),
+                2,
+                string::String::new(b"test_coin".to_vec()),
+                ascii::String::new(b"TEST".to_vec()),
+                string::String::new(b"test coin".to_vec()),
+                Some(Url::try_from_ascii("unit.test.io").unwrap()),
+            );
             let coin_metadata_object =
                 Object::coin_metadata_for_testing(input_coin_struct.clone(), coin_metadata);
             let metadata = IotaCoinMetadata::try_from(coin_metadata_object.clone()).unwrap();
@@ -1506,19 +1502,16 @@ mod tests {
     mod get_total_supply_tests {
         use iota_sdk_move_types::{
             iota_framework::{
-                bag::Bag, balance::Balance, object::UID, table::Table, table_vec::TableVec,
-                vec_map::VecMap,
+                bag::Bag, balance::Balance, coin::CoinMetadata, iota::IotaTreasuryCap, object::UID,
+                table::Table, table_vec::TableVec, vec_map::VecMap,
             },
             iota_system::iota_system_state_inner::SystemParametersV1,
+            move_stdlib::{ascii, string},
         };
-        use iota_types::{
-            coin::CoinMetadata,
-            gas_coin::IotaTreasuryCap,
-            iota_system_state::{
-                IotaSystemState,
-                iota_system_state_inner_v1::StorageFundV1,
-                iota_system_state_inner_v2::{IotaSystemStateV2, ValidatorSetV2},
-            },
+        use iota_types::iota_system_state::{
+            IotaSystemState,
+            iota_system_state_inner_v1::StorageFundV1,
+            iota_system_state_inner_v2::{IotaSystemStateV2, ValidatorSetV2},
         };
         use mockall::predicate;
 
@@ -1620,14 +1613,14 @@ mod tests {
             let package_id = get_test_package_id();
             let (coin_name, input_coin_struct, treasury_cap_struct, _, _) =
                 get_test_treasury_cap_peripherals(package_id);
-            let coin_metadata = CoinMetadata {
-                id: UID::new(get_test_package_id()),
-                decimals: 2,
-                name: "test_coin".to_string(),
-                symbol: "TEST".to_string(),
-                description: "test coin".to_string(),
-                icon_url: None,
-            };
+            let coin_metadata = CoinMetadata::<()>::new(
+                UID::new(get_test_package_id()),
+                2,
+                string::String::new(b"test_coin".to_vec()),
+                ascii::String::new(b"TEST".to_vec()),
+                string::String::new(b"test coin".to_vec()),
+                None,
+            );
             let coin_metadata_object =
                 Object::coin_metadata_for_testing(input_coin_struct.clone(), coin_metadata);
             let mut mock_internal = MockCoinReadInternal::new();
@@ -1656,10 +1649,13 @@ mod tests {
                 error_result.code(),
                 jsonrpsee::types::error::CALL_EXECUTION_FAILED_CODE
             );
-            let expected = expect![
-                "Failure deserializing object in the requested format: Unable to deserialize TreasuryCap object: remaining input"
-            ];
-            expected.assert_eq(error_result.message());
+            assert!(
+                error_result.message().starts_with(
+                    "Type error while binding function arguments: Object type is not a TreasuryCap"
+                ),
+                "{}",
+                error_result.message()
+            );
         }
 
         fn default_system_state() -> IotaSystemStateV2 {
