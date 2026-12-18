@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Failure-mode coverage for the public `iota-vm-sdk` API: signature-status
-//! reporting for standard signature schemes, missing input objects, and
-//! unsupported protocol versions.
+//! reporting for standard signature schemes, missing input objects, store
+//! lookups that fail during a run, and unsupported protocol versions.
 
-use iota_sdk_types::{MoveStruct, ObjectId, Owner, Transaction, TransactionDigest, Version};
+use iota_sdk_types::{
+    MoveStruct, ObjectId, Owner, Transaction, TransactionDigest, TypeTag, Version,
+};
 use iota_types::{
     crypto::{AccountPrivateKey, get_key_pair},
     object::{MoveStructExt, Object},
@@ -17,7 +19,7 @@ use iota_types::{
 use iota_vm_sdk::DebugConfig;
 use iota_vm_sdk::{
     Address, Chain, ChainContext, ExecuteOptions, InMemoryStore, LocalVm, ProtocolVersion,
-    SignatureStatus, Store, VmSdkError,
+    SignatureStatus, Store, StoreError, VmSdkError,
 };
 
 const GAS_PRICE: u64 = 1000;
@@ -204,6 +206,137 @@ fn missing_input_object_is_reported_with_its_id() {
     match err {
         VmSdkError::MissingObject { id, .. } => assert_eq!(id, phantom_id),
         other => panic!("expected MissingObject, got {other:?}"),
+    }
+}
+
+/// The message of every lookup that fails in an [`UnreachableNodeStore`].
+const NODE_UNREACHABLE: &str = "node unreachable";
+
+/// An [`InMemoryStore`] that fails the lookup of every object it does not
+/// hold, as a networked store does when its node cannot be reached.
+struct UnreachableNodeStore(InMemoryStore);
+
+impl Store for UnreachableNodeStore {
+    fn get_object(
+        &self,
+        id: &ObjectId,
+        version: Option<Version>,
+    ) -> Result<Option<Object>, StoreError> {
+        self.0
+            .get_object(id, version)?
+            .ok_or_else(|| StoreError::new(format!("fetch object {id}"), NODE_UNREACHABLE))
+            .map(Some)
+    }
+
+    fn get_child_object(
+        &self,
+        parent: &ObjectId,
+        child: &ObjectId,
+        version_upper_bound: Version,
+    ) -> Result<Option<Object>, StoreError> {
+        self.0
+            .get_child_object(parent, child, version_upper_bound)?
+            .ok_or_else(|| StoreError::new(format!("fetch object {child}"), NODE_UNREACHABLE))
+            .map(Some)
+    }
+
+    fn insert(&mut self, object: Object) {
+        self.0.insert(object);
+    }
+
+    fn remove(&mut self, id: &ObjectId) {
+        self.0.remove(id);
+    }
+}
+
+/// A `Coin<u64>` owned by `owner`. It needs no package besides the framework,
+/// and it is not a gas coin, so the coin deny list check at execution looks up
+/// the deny list entry of `u64` when the coin is transferred.
+fn u64_coin(owner: Address) -> Object {
+    Object::new_move(
+        MoveStruct::new_coin(
+            TypeTag::U64,
+            Version::from(1),
+            ObjectId::random(),
+            TRANSFER_AMOUNT,
+        ),
+        Owner::Address(owner),
+        TransactionDigest::ZERO,
+    )
+}
+
+/// `transfer_object(recipient, coin)`: transfers the whole `coin`.
+fn coin_transfer_tx(
+    sender: Address,
+    gas: &Object,
+    coin: &Object,
+    recipient: Address,
+) -> Transaction {
+    let mut b = ProgrammableTransactionBuilder::new();
+    b.transfer_object(recipient, coin.object_ref())
+        .expect("add the transfer");
+    Transaction::new_programmable(
+        sender,
+        vec![gas.object_ref()],
+        b.finish(),
+        TEST_ONLY_GAS_UNIT_FOR_HEAVY_COMPUTATION_STORAGE * GAS_PRICE,
+        GAS_PRICE,
+    )
+}
+
+/// The deny list entry of `u64` is the only object the run looks up that the
+/// store does not hold, so the failed lookup is the one the coin deny list
+/// check makes at execution. On a node, that check panics on such a failure.
+#[test]
+fn failed_deny_list_lookup_in_dry_run_returns_store_error() {
+    let sender = Address::random();
+    let gas = gas_coin(sender);
+    let coin = u64_coin(sender);
+    let tx = coin_transfer_tx(sender, &gas, &coin, Address::random());
+
+    let mut store = InMemoryStore::with_framework();
+    store.insert(gas);
+    store.insert(coin);
+    let mut vm = LocalVm::new(chain_context(), UnreachableNodeStore(store)).expect("build LocalVm");
+
+    let err = vm
+        .execute(tx, ExecuteOptions::dry_run())
+        .expect_err("a failed lookup must fail the call");
+    assert!(
+        matches!(&err, VmSdkError::Store(error) if error.message == NODE_UNREACHABLE),
+        "expected the store's error, got {err:?}"
+    );
+}
+
+/// The call returns the store's error, as a dry run does, before it commits
+/// anything: the store keeps the coin and the gas coin as they were.
+#[test]
+fn failed_deny_list_lookup_in_execute_commits_nothing() {
+    let sender = Address::random();
+    let gas = gas_coin(sender);
+    let coin = u64_coin(sender);
+    let tx = coin_transfer_tx(sender, &gas, &coin, Address::random());
+
+    let mut store = InMemoryStore::with_framework();
+    store.insert(gas.clone());
+    store.insert(coin.clone());
+    let mut vm = LocalVm::new(chain_context(), UnreachableNodeStore(store)).expect("build LocalVm");
+
+    let err = vm
+        .execute(tx, ExecuteOptions::execute())
+        .expect_err("a failed lookup must fail the call");
+    assert!(
+        matches!(&err, VmSdkError::Store(error) if error.message == NODE_UNREACHABLE),
+        "expected the store's error, got {err:?}"
+    );
+    for object in [gas, coin] {
+        assert_eq!(
+            vm.store()
+                .get_object(&object.id(), None)
+                .expect("the store holds the object"),
+            Some(object),
+            "the failed call must leave the object unchanged"
+        );
     }
 }
 
