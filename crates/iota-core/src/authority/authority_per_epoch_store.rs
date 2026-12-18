@@ -6825,6 +6825,7 @@ impl AuthorityPerEpochStore {
             output,
             end_of_publish_transactions,
             commit_has_deferred_txns,
+            consensus_commit_info.committed_at,
         )?;
 
         Ok((
@@ -6843,6 +6844,7 @@ impl AuthorityPerEpochStore {
         output: &mut ConsensusCommitOutput,
         transactions: &[VerifiedSequencedConsensusTransaction],
         commit_has_deferred_txns: bool,
+        committed_at: Option<std::time::Instant>,
     ) -> IotaResult<(
         Option<RwLockWriteGuard<'_, ReconfigState>>,
         bool, // true if final round
@@ -6899,6 +6901,10 @@ impl AuthorityPerEpochStore {
                     let mut l = self.get_reconfig_state_write_lock_guard();
                     l.close_all_certs();
                     output.store_reconfig_state(l.clone());
+                    if let Some(committed_at) = committed_at {
+                        self.metrics
+                            .record_end_of_publish_quorum(self.epoch(), committed_at);
+                    }
                     // Holding this lock until end of
                     // process_consensus_transactions_and_commit_boundary() where we write batch to
                     // DB

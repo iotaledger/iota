@@ -3294,6 +3294,7 @@ mod test {
                 base,
                 transactions,
                 misbehavior_counts,
+                ..
             } = sub_dag;
             assert_eq!(misbehavior_counts.len(), committee_size);
 

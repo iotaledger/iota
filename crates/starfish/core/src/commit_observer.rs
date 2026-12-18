@@ -84,6 +84,9 @@ pub(crate) struct CommitObserver {
     /// Tracks the last commit index sent through the channel. Only solid
     /// commits are sent. Used to prevent resending already sent commits.
     last_sent_commit_index: CommitIndex,
+    /// The last commit in storage when this node started or finished fast
+    /// sync. Later commits were made by this node in this process.
+    last_recovered_commit_index: CommitIndex,
 }
 
 impl CommitObserver {
@@ -109,6 +112,7 @@ impl CommitObserver {
             dag_state,
             leader_schedule,
             last_sent_commit_index: last_processed_commit_index,
+            last_recovered_commit_index: 0,
         };
 
         observer
@@ -173,9 +177,15 @@ impl CommitObserver {
         // First, add the commits to the commit solidifier to make sure that the data is
         // available. This function returns not only the just-created commits but also
         // any pending ones that'd become solid since the last commit.
-        let (solid_sub_dags, missing_transactions) = self
+        let (mut solid_sub_dags, missing_transactions) = self
             .commit_solidifier
             .try_get_solid_sub_dags(&pending_sub_dags);
+        let committed_at = std::time::Instant::now();
+        for sub_dag in &mut solid_sub_dags {
+            if sub_dag.commit_ref.index > self.last_recovered_commit_index {
+                sub_dag.committed_at = Some(committed_at);
+            }
+        }
 
         tracing::trace!("Missing committed transactions {missing_transactions:#?}");
 
@@ -281,6 +291,7 @@ impl CommitObserver {
             last_commit_index >= last_processed_commit_index,
             "The consensus DB is behind the node DB!"
         );
+        self.last_recovered_commit_index = last_commit_index;
         if last_commit_index == 0 {
             info!("No commits to recover in commit observer");
             return Ok(());
@@ -823,6 +834,7 @@ mod tests {
         while let Ok(subdag) = receiver.try_recv() {
             assert_eq!(subdag.base, commits[processed_subdag_index].base);
             assert_eq!(subdag.reputation_scores_desc, vec![]);
+            assert!(subdag.committed_at.is_some());
             processed_subdag_index = subdag.commit_ref.index as usize;
             if processed_subdag_index == leaders.len() {
                 break;
@@ -932,6 +944,7 @@ mod tests {
             );
             assert_eq!(subdag.timestamp_ms, expected_base.timestamp_ms);
             assert_eq!(subdag.reputation_scores_desc, vec![]);
+            assert!(subdag.committed_at.is_none());
             processed_subdag_index = subdag.commit_ref.index as usize;
             if processed_subdag_index == expected_last_sent_index {
                 break;
@@ -1047,10 +1060,10 @@ mod tests {
         // Re-create commit observer starting from index 0 to simulate full recovery.
         // Recovery should resend commits up to (but not including) the first commit
         // with missing transactions.
-        let observer = CommitObserver::new(
+        let mut observer = CommitObserver::new(
             context,
             CommitConsumer::new(sender, 0),
-            dag_state,
+            dag_state.clone(),
             mem_store,
             leader_schedule,
         )
@@ -1105,6 +1118,23 @@ mod tests {
 
         // Verify no additional subdags were sent
         verify_channel_empty(&mut receiver);
+
+        // Commits that were in storage at recovery and become solid later
+        // have no commit time either.
+        for transactions in builder.transactions(4..=num_rounds) {
+            dag_state
+                .write()
+                .add_transactions(transactions, DataSource::Test);
+        }
+        observer
+            .handle_committed_leaders(Vec::new(), CommittedSubDagSource::Consensus)
+            .unwrap();
+        let mut sent_after_transactions = 0;
+        while let Ok(subdag) = receiver.try_recv() {
+            assert!(subdag.committed_at.is_none());
+            sent_after_transactions += 1;
+        }
+        assert_eq!(sent_after_transactions, num_rounds - resent_count);
     }
 
     /// Recovery resend must pace itself on consumer progress: once the
