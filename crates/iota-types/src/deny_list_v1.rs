@@ -265,6 +265,13 @@ pub fn check_coin_deny_list_v1_during_execution(
     }
 }
 
+/// Fails if one of the coin types in `new_regulated_coin_owners` is paused for
+/// every address, or one of its new owners is denied for it, with the deny
+/// lists read as they stood at the start of `cur_epoch`.
+///
+/// # Panics
+///
+/// Panics if `object_store` fails to read the deny list.
 fn check_new_regulated_coin_owners(
     new_regulated_coin_owners: BTreeMap<String, (Config<ConfigWriteCap>, BTreeSet<Address>)>,
     cur_epoch: EpochId,
