@@ -123,7 +123,7 @@ use iota_storage::{
 use iota_types::{
     base_types::{AuthorityName, ConciseableName, EpochId},
     committee::Committee,
-    crypto::{AuthoritySignature, IotaAuthoritySignature, KeypairTraits},
+    crypto::{AuthoritySignature, IotaAuthoritySignature},
     digests::ChainIdentifier,
     error::{IotaError, IotaResult, UserInputError},
     executable_transaction::VerifiedExecutableTransaction,
@@ -678,7 +678,7 @@ impl IotaNode {
         #[cfg(not(msim))]
         Self::start_runtime_monitors(&prometheus_registry, &serving_rt_handle);
 
-        let secret = Arc::pin(config.authority_key_pair().copy());
+        let secret = Arc::pin(config.authority_key_pair().clone());
         let (stores, epoch_store, migration_tx_data) =
             Self::open_database(&config, &genesis, chain_identifier, &prometheus_registry).await?;
 
