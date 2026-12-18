@@ -37,7 +37,8 @@ async fn test_check_randomness_state_object_exists() {
 /// `DEFAULT_USE_EXECUTION_SCHEDULER` (`ENABLE_TRANSACTION_MANAGER` is the
 /// opt-out and takes precedence). Read at node construction under the
 /// simulator (single process), so this selects the scheduler cluster-wide;
-/// nextest/simtest isolate each test in its own process, so it does not leak.
+/// nextest/simtest isolate each test in its own process, so it does not leak
+/// there. Under plain `cargo test` it would.
 async fn build_cluster_with_scheduler(use_execution_scheduler: bool) -> TestCluster {
     if use_execution_scheduler {
         std::env::set_var("ENABLE_EXECUTION_SCHEDULER", "1");

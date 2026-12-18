@@ -287,6 +287,11 @@ opt-level = 2
 [profile.dev.package.iota-move-natives-latest]
 opt-level = 2
 
+# The C++ code of RocksDB is compiled at the opt-level of this package, so at
+# opt-level 0 every test that opens a store runs an unoptimized RocksDB.
+[profile.dev.package.librocksdb-sys]
+opt-level = 2
+
 [profile.simulator]
 debug = true
 debug-assertions = true

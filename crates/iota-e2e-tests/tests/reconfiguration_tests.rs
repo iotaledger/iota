@@ -117,7 +117,8 @@ async fn basic_reconfig_end_to_end_test() {
 async fn test_reconfig_with_execution_scheduler() {
     // Selected at node construction; set before the cluster is built. The
     // opt-out variable is cleared too since it takes precedence.
-    // Process-per-test isolation keeps this from leaking to other tests.
+    // nextest and simtest run each test in its own process, so this doesn't leak
+    // to other tests there. Under plain `cargo test` it would.
     std::env::set_var("ENABLE_EXECUTION_SCHEDULER", "1");
     std::env::remove_var("ENABLE_TRANSACTION_MANAGER");
     let test_cluster = TestClusterBuilder::new().build().await;

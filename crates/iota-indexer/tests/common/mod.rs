@@ -16,15 +16,20 @@ use std::{
 use iota_sdk_crypto::{Signer, simple::SimpleKeypair};
 use iota_sdk_types::{Address, ObjectId, ObjectReference, Version};
 
-const PRUNING_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
-const READER_READY_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a test waits for the indexer or its reader to reach a state.
+///
+/// Each wait returns as soon as its condition holds, so this only bounds a
+/// wait that never ends. CI runs these tests unoptimized (cargo's test
+/// profile) and next to other tests, where the indexer can take several times
+/// longer than in a local run.
+pub const INDEXER_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// How long to wait for a reported watermark to catch up with the pruner.
 ///
 /// The reader refreshes its watermarks from the database periodically, so after
 /// pruning it can still report the old checkpoint for up to one refresh
 /// interval.
-pub const WATERMARK_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
+pub const WATERMARK_REFRESH_TIMEOUT: Duration = INDEXER_WAIT_TIMEOUT;
 
 use diesel::{ExpressionMethods, OptionalExtension, QueryDsl, RunQueryDsl};
 use iota_config::local_ip_utils::{get_available_port, new_local_tcp_socket_for_testing};
@@ -263,7 +268,7 @@ pub async fn indexer_wait_for_checkpoint(
     pg_store: &PgIndexerStore,
     checkpoint_sequence_number: u64,
 ) {
-    retry_with_timeout(Duration::from_secs(30), || async move {
+    retry_with_timeout(INDEXER_WAIT_TIMEOUT, || async move {
         pg_store
             .get_latest_checkpoint_sequence_number()
             .await
@@ -289,7 +294,7 @@ pub async fn indexer_wait_for_latest_checkpoint(pg_store: &PgIndexerStore, clust
 
 /// Wait for the indexer to index a checkpoint from the specified epoch or later
 pub async fn indexer_wait_for_epoch(pg_store: &PgIndexerStore, expected_epoch: u64) {
-    retry_with_timeout(Duration::from_secs(30), || async move {
+    retry_with_timeout(INDEXER_WAIT_TIMEOUT, || async move {
         let blocking_cp = pg_store.blocking_cp();
         spawn_blocking_task(move || {
             read_only_blocking!(&blocking_cp, |conn| {
@@ -327,7 +332,7 @@ async fn wait_for_object(
     object_id: ObjectId,
     version: Version,
 ) -> anyhow::Result<()> {
-    retry_with_timeout(Duration::from_secs(30), || async move {
+    retry_with_timeout(INDEXER_WAIT_TIMEOUT, || async move {
         client
             .get_object(object_id, None)
             .await
@@ -371,7 +376,7 @@ pub async fn indexer_wait_for_optimistic_transactions_count(
     pg_store: &PgIndexerStore,
     expected_transactions_count: u64,
 ) {
-    if retry_with_timeout(PRUNING_WAIT_TIMEOUT, || async move {
+    if retry_with_timeout(INDEXER_WAIT_TIMEOUT, || async move {
         (get_optimistic_transactions_count(pg_store).await == expected_transactions_count)
             .then_some(())
     })
@@ -397,7 +402,7 @@ pub async fn indexer_wait_for_checkpoint_pruned(
     pg_store: &PgIndexerStore,
     checkpoint_sequence_number: u64,
 ) {
-    retry_with_timeout(PRUNING_WAIT_TIMEOUT, || async move {
+    retry_with_timeout(INDEXER_WAIT_TIMEOUT, || async move {
         let (min, _max) = pg_store
             .get_available_checkpoint_range()
             .await
@@ -414,7 +419,7 @@ pub async fn indexer_wait_for_transaction(
     pg_store: &PgIndexerStore,
     indexer_client: &HttpClient,
 ) {
-    let checkpoint = retry_with_timeout(Duration::from_secs(30), || async move {
+    let checkpoint = retry_with_timeout(INDEXER_WAIT_TIMEOUT, || async move {
         indexer_client
             .get_transaction_block(tx_digest, Some(IotaTransactionBlockResponseOptions::new()))
             .await
@@ -507,7 +512,7 @@ async fn start_indexer_reader(
     });
 
     // Wait for the reader to start accepting connections.
-    retry_with_timeout(READER_READY_TIMEOUT, || async {
+    retry_with_timeout(INDEXER_WAIT_TIMEOUT, || async {
         if reader.is_finished() {
             panic!("indexer reader exited before accepting connections");
         }

@@ -271,9 +271,12 @@ async fn start_validator_with_fullnode(
     test_cluster_builder.build().await
 }
 
-/// Repeatedly ping the GraphQL server for 10s, until it responds
+/// Repeatedly ping the GraphQL server until it responds, for at most 60 s.
+///
+/// The limit only bounds a server that never starts: on a busy CI runner,
+/// where many of these tests start at once, a server can take tens of seconds.
 async fn wait_for_graphql_server(client: &SimpleClient) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         while client.ping().await.is_err() {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
