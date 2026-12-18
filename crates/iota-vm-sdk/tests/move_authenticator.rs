@@ -21,15 +21,13 @@ use iota_sdk_types::{
     TransactionKind, UserSignature, Version,
 };
 use iota_types::{
-    error::ExecutionErrorKind,
-    execution::unwrap_move_authentication_error,
     move_authenticator::MoveAuthenticatorExt,
     object::{Object, ObjectInner},
     transaction::TransactionAPI,
 };
 use iota_vm_sdk::{
-    Chain, ChainContext, ExecuteOptions, ExecutionResult, InMemoryStore, LocalVm, ProtocolConfig,
-    ProtocolVersion, SignatureStatus, Store, VmSdkError,
+    Chain, ChainContext, ExecuteOptions, ExecutionResult, InMemoryStore, LocalVm, ProtocolVersion,
+    SignatureStatus, Store, VmSdkError,
 };
 #[cfg(feature = "tracing")]
 use iota_vm_sdk::{DebugConfig, ProfileOutput, ProfileSink};
@@ -484,6 +482,8 @@ fn latest_signing_failure(
     validator_attestation: bool,
     max_auth_gas: Option<u64>,
 ) -> iota_types::error::ExecutionError {
+    use iota_vm_sdk::ProtocolConfig;
+
     let mut store = InMemoryStore::with_framework();
     for fixture in fixtures {
         for obj in fixture.objects() {
@@ -515,6 +515,8 @@ fn latest_signing_failure(
 
 /// The package of the Move function that aborted with `error`.
 fn aborting_package(error: &iota_types::error::ExecutionError) -> ObjectId {
+    use iota_types::{error::ExecutionErrorKind, execution::unwrap_move_authentication_error};
+
     match unwrap_move_authentication_error(error.kind()) {
         ExecutionErrorKind::MoveAbort { location, .. } => location.package,
         kind => panic!("expected a Move abort, got {kind:?}"),
@@ -527,6 +529,8 @@ fn aborting_package(error: &iota_types::error::ExecutionError) -> ObjectId {
 /// `max_auth_gas`, which the error names when attestation is on.
 #[test]
 fn check_signing_authentication_runs_the_authenticators_as_execution_does() {
+    use iota_types::{error::ExecutionErrorKind, execution::unwrap_move_authentication_error};
+
     // Both accounts' `authenticate_ed25519` abort on a transaction they did not
     // sign, each from its own package.
     let first = load("move_auth_ed25519_invalid.json");
