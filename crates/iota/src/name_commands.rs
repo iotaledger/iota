@@ -1619,7 +1619,10 @@ fn format_subname_nft(f: &mut std::fmt::Formatter, nft: &SubnameRegistration) ->
 
 impl std::fmt::Debug for NameCommandResult {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = crate::unwrap_err_to_string(|| Ok(serde_json::to_string_pretty(self)?));
+        // Events hold their JSON as text, which the pretty printer writes as is.
+        let s = crate::unwrap_err_to_string(|| {
+            Ok(serde_json::to_string_pretty(&serde_json::to_value(self)?)?)
+        });
         write!(f, "{s}")
     }
 }
@@ -2206,6 +2209,8 @@ impl CouponHouse {
 
 #[cfg(test)]
 mod test {
+    use iota_json_rpc_types::{IotaEvent, IotaTransactionBlockEvents};
+
     use super::*;
 
     #[test]
@@ -2236,6 +2241,30 @@ mod test {
         assert_eq!(
             "1424304969123".parse::<Timestamp>().unwrap().0,
             1424304969123
+        );
+    }
+
+    /// The JSON output of a wrapped client result indents the fields of an event.
+    #[test]
+    fn test_json_output_indents_event_fields() {
+        let response = IotaTransactionBlockResponse {
+            events: Some(IotaTransactionBlockEvents {
+                data: vec![IotaEvent {
+                    parsed_json: serde_json::json!({ "value": "42" }).into(),
+                    ..IotaEvent::random_for_testing()
+                }],
+            }),
+            ..Default::default()
+        };
+        let result = NameCommandResult::CommandResult(Box::new(
+            IotaClientCommandResult::TransactionBlock(response),
+        ));
+
+        let output = format!("{result:?}");
+
+        assert!(
+            output.lines().any(|line| line.trim() == r#""value": "42""#),
+            "{output}"
         );
     }
 }
