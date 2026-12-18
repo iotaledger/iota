@@ -27,6 +27,7 @@ use diesel::{
 };
 use fastcrypto::encoding::{Encoding, Hex};
 use futures::FutureExt;
+use iota_json_rpc::axum_router::MAX_RESPONSE_SIZE;
 use iota_json_rpc_types::{
     AddressMetrics, Balance, CheckpointId, Coin as IotaCoin, DisplayFieldsResponse, EpochInfo,
     EventFilter, IotaCoinMetadata, IotaEvent, IotaMoveValue, IotaObjectDataFilter,
@@ -104,11 +105,21 @@ use crate::{
 pub const TX_SEQUENCE_NUMBER_STR: &str = "tx_sequence_number";
 pub const EVENT_SEQUENCE_NUMBER_STR: &str = "event_sequence_number";
 
-/// The number of bytes one transactions request may load and return.
-const MAX_RESPONSE_BUDGET: usize = 1 << 30;
+/// Number of times a response is in memory while the `jsonrpsee` server serializes it. The
+/// transactions returned by the indexer stay in memory until the server has written all of them
+/// into the JSON string it sends to the client, and that string takes roughly the same memory.
+const RESPONSE_COPIES_IN_MEMORY: usize = 2;
 
-/// The bytes a request has loaded from storage and written as JSON text,
-/// against the maximum it may use.
+/// Maximum bytes a single transactions request may load and convert, so peak memory stays within
+/// the RPC limit.
+const MAX_RESPONSE_BUDGET: usize = MAX_RESPONSE_SIZE as usize / RESPONSE_COPIES_IN_MEMORY;
+
+/// Tracks the bytes a single request has used against its maximum.
+///
+/// The budget of a request is made of the rows loaded from storage, such as
+/// [`StoredTransaction`], and the values converted from them that the indexer returns, such as
+/// [`IotaTransactionBlockResponse`]. Both take memory, so both must be counted. The rows are
+/// counted by their BCS size and the returned values by the size of their JSON string.
 #[derive(Clone, Copy, Debug)]
 pub struct ResponseBudget {
     /// Bytes counted so far.
