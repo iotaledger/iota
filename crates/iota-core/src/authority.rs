@@ -4,7 +4,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    cell::Cell,
     collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     io::Write,
@@ -3295,56 +3294,81 @@ impl AuthorityState {
                 None => MoveAuthenticatorsForExecution::Resolved(resolved_authenticators),
             };
 
+            let authenticated = epoch_store.executor().authenticate_transaction(
+                backing_store,
+                protocol_config,
+                self.metrics.limits_metrics.clone(),
+                self.config
+                    .expensive_safety_check_config
+                    .enable_deep_per_tx_iota_conservation_check(),
+                epoch_store.get_chain_identifier(),
+                &epoch_id,
+                epoch_start_timestamp,
+                gas_data,
+                gas_status,
+                authenticators,
+                authenticator_and_tx_checked_input_objects,
+                kind,
+                signer,
+                tx_digest,
+                auth_context_data,
+                &mut None,
+            );
+
+            // Only an attested transaction whose authentication failed is
+            // judged, on the authentication error itself rather than on the
+            // status in the effects, which the body's own checks may replace.
+            // The answer goes both to the engine and to the record.
+            let blame = match (
+                &attestation_verdict_context,
+                authenticated.authentication_result(),
+            ) {
+                (Some(context), Err(error)) => {
+                    Some(context.decide_authentication_failure_blame(error.kind()))
+                }
+                _ => None,
+            };
+
             // Whether the gas owner pays for a failed authentication: the judge
             // answers for an attested transaction, the certified record when
             // executing from a checkpoint, and the engine decides otherwise.
-            // The judge's answer is kept for the record.
-            let blame = Cell::new(None);
-            let judge_decides;
-            let record_decides;
-            let gas_owner_pays: Option<&GasOwnerPays<'_>> =
-                match (attestation, &attestation_verdict_context) {
-                    (AttestationSource::Attestation { .. }, Some(context)) => {
-                        judge_decides = |kind: &ExecutionErrorKind| {
-                            let answer = context.decide_authentication_failure_blame(kind);
-                            blame.set(Some(answer));
-
-                            match answer {
-                                attestation_verdict::AuthenticationFailureBlame::Account {
-                                    rerun_computation_units,
-                                } => Some(rerun_computation_units),
-                                attestation_verdict::AuthenticationFailureBlame::Attestor {
-                                    ..
-                                }
-                                | attestation_verdict::AuthenticationFailureBlame::Undecided
-                                | attestation_verdict::AuthenticationFailureBlame::Nobody => None,
+            let gas_owner_pays = match attestation {
+                AttestationSource::Attestation { .. } => blame.map(|blame| match blame {
+                    attestation_verdict::AuthenticationFailureBlame::Account {
+                        rerun_computation_units,
+                    } => GasOwnerPays::Yes {
+                        rerun_computation_units,
+                    },
+                    attestation_verdict::AuthenticationFailureBlame::Attestor { .. }
+                    | attestation_verdict::AuthenticationFailureBlame::Undecided
+                    | attestation_verdict::AuthenticationFailureBlame::Nobody => GasOwnerPays::No,
+                }),
+                AttestationSource::Certified(record)
+                    if protocol_config.enable_validator_attestation() =>
+                {
+                    // Only the records other than `Valid` are certified, and
+                    // consensus requires an attestation on every user
+                    // transaction while the flag is on, so no record means
+                    // the attestation was valid. The gas owner pays unless
+                    // the judge blamed the attestor or could not decide,
+                    // and pays for the judge's re-run when the record
+                    // certifies one that passed.
+                    Some(match record.map(|record| record.verdict) {
+                        Some(
+                            AttestationVerdict::Refuted { .. } | AttestationVerdict::Undecided,
+                        ) => GasOwnerPays::No,
+                        Some(AttestationVerdict::ValidAfterRerun { units }) => GasOwnerPays::Yes {
+                            rerun_computation_units: units,
+                        },
+                        Some(AttestationVerdict::Valid | AttestationVerdict::Inaccurate) | None => {
+                            GasOwnerPays::Yes {
+                                rerun_computation_units: 0,
                             }
-                        };
-                        Some(&judge_decides)
-                    }
-                    (AttestationSource::Certified(record), _)
-                        if protocol_config.enable_validator_attestation() =>
-                    {
-                        // Only the records other than `Valid` are certified, and
-                        // consensus requires an attestation on every user
-                        // transaction while the flag is on, so no record means
-                        // the attestation was valid. The gas owner pays unless
-                        // the judge blamed the attestor or could not decide,
-                        // and pays for the judge's re-run when the record
-                        // certifies one that passed.
-                        let pays = match record.map(|record| record.verdict) {
-                            Some(
-                                AttestationVerdict::Refuted { .. } | AttestationVerdict::Undecided,
-                            ) => None,
-                            Some(AttestationVerdict::ValidAfterRerun { units }) => Some(units),
-                            Some(AttestationVerdict::Valid | AttestationVerdict::Inaccurate)
-                            | None => Some(0),
-                        };
-                        record_decides = move |_: &ExecutionErrorKind| pays;
-                        Some(&record_decides)
-                    }
-                    _ => None,
-                };
+                        }
+                    })
+                }
+                AttestationSource::Unattested | AttestationSource::Certified(_) => None,
+            };
 
             let (
                 inner_temp_store,
@@ -3353,42 +3377,11 @@ impl AuthorityState {
                 _timings,
                 execution_error_opt,
                 authentication_error,
-            ) = epoch_store
-                .executor()
-                .authenticate_then_execute_transaction_to_effects(
-                    backing_store,
-                    protocol_config,
-                    self.metrics.limits_metrics.clone(),
-                    self.config
-                        .expensive_safety_check_config
-                        .enable_deep_per_tx_iota_conservation_check(),
-                    self.config.certificate_deny_config.certificate_deny_set(),
-                    epoch_store.get_chain_identifier(),
-                    &epoch_id,
-                    epoch_start_timestamp,
-                    gas_data,
-                    gas_status,
-                    authenticators,
-                    authenticator_and_tx_checked_input_objects,
-                    gas_owner_pays,
-                    kind,
-                    signer,
-                    tx_digest,
-                    auth_context_data,
-                    &mut None,
-                );
-            // Only an attested transaction whose authentication failed is
-            // judged, on the authentication error itself: the body's own
-            // checks may have replaced it in the effects. A failure the engine
-            // did not ask the judge about is judged here, for the record.
-            let blame = blame.get().or_else(|| {
-                match (&attestation_verdict_context, &authentication_error) {
-                    (Some(context), Some(kind)) => {
-                        Some(context.decide_authentication_failure_blame(kind))
-                    }
-                    _ => None,
-                }
-            });
+            ) = authenticated.execute_to_effects(
+                self.config.certificate_deny_config.certificate_deny_set(),
+                gas_owner_pays,
+                &mut None,
+            );
             let outcome = attestation_verdict::ExecutionOutcome {
                 blame,
                 consumed_units: attestation_verdict::consumed_units(gas_status),

@@ -725,7 +725,7 @@ async fn sponsored_failed_authentication_charges_nobody_and_is_recorded_refuted(
 }
 
 /// Without `refuted_attestation_charges_nobody`, the engine charges such a
-/// sponsor without asking the judge, which is asked afterwards for the record
+/// sponsor whatever the judge answers, and the answer goes to the record
 /// alone.
 #[tokio::test]
 async fn sponsored_failed_authentication_charges_the_sponsor_without_the_flag() {

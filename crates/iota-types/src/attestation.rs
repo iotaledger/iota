@@ -8,10 +8,7 @@ use iota_sdk_types::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    error::ExecutionErrorKind, move_authenticator::MoveAuthenticatorExt,
-    transaction::TransactionEnvelope,
-};
+use crate::{move_authenticator::MoveAuthenticatorExt, transaction::TransactionEnvelope};
 
 /// Index of a validator in the current epoch's consensus committee. Kept as a
 /// plain `u8` so `iota-types` does not depend on `starfish-config`, whose
@@ -167,11 +164,17 @@ pub fn computation_units(gas_cost_summary: &GasCostSummary, gas_price: u64) -> u
         .unwrap_or(0)
 }
 
-/// Answers, for the kind of a failed Move authentication of an attested
-/// transaction, whether the gas owner pays: `None` when it does not, otherwise
-/// the computation units of the judge's re-run it pays on top of execution's
-/// run, zero without one.
-pub type GasOwnerPays<'a> = dyn Fn(&ExecutionErrorKind) -> Option<u64> + 'a;
+/// Whether the gas owner pays for a failed Move authentication of an attested
+/// transaction, as the judge or the certified record answers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GasOwnerPays {
+    /// The gas owner does not pay, and nobody does.
+    No,
+    /// The gas owner pays, as for any failed transaction, and
+    /// `rerun_computation_units` for the judge's re-run on top, zero without
+    /// one.
+    Yes { rerun_computation_units: u64 },
+}
 
 /// The verdict on an attested, executed transaction. The variant order is
 /// protocol-significant: append, never reorder.

@@ -119,7 +119,7 @@ mod checked {
         // Authentication
         authenticators: MoveAuthenticatorsForExecution,
         authenticator_and_transaction_input_objects: CheckedInputObjects,
-        gas_owner_pays: Option<&GasOwnerPays<'_>>,
+        gas_owner_pays: Option<GasOwnerPays>,
         // Transaction
         transaction_kind: TransactionKind,
         transaction_signer: Address,
@@ -432,7 +432,7 @@ mod checked {
         pub fn execute_to_effects<Mode: ExecutionMode>(
             self,
             certificate_deny_set: &HashSet<TransactionDigest>,
-            gas_owner_pays: Option<&GasOwnerPays<'_>>,
+            gas_owner_pays: Option<GasOwnerPays>,
             trace_builder_opt: &mut Option<MoveTraceBuilder>,
         ) -> AuthenticateThenExecuteOutput<Mode::ExecutionResults> {
             let Self {
@@ -833,7 +833,7 @@ mod checked {
 
     /// Whether the gas owner pays for a failed authentication: `None` when it
     /// does not, otherwise the computation units of the judge's re-run it pays
-    /// on top of execution's run. `gas_owner_pays` decides under
+    /// on top of execution's run. The `gas_owner_pays` answer decides under
     /// `enable_validator_attestation`, except for a cancellation or an
     /// invariant violation, and for a gas owner that authorized the
     /// transaction only under `refuted_attestation_charges_nobody`. Otherwise
@@ -844,23 +844,26 @@ mod checked {
         protocol_config: &ProtocolConfig,
         error: &ExecutionError,
         gas_owner_authorized: bool,
-        gas_owner_pays: Option<&GasOwnerPays<'_>>,
+        gas_owner_pays: Option<GasOwnerPays>,
     ) -> Option<u64> {
         let kind = unwrap_move_authentication_error(error.kind());
 
-        let asked = protocol_config.enable_validator_attestation()
+        let decides = protocol_config.enable_validator_attestation()
             && !is_cancellation(kind)
             && !is_any_invariant_violation(kind)
             && (!gas_owner_authorized || protocol_config.refuted_attestation_charges_nobody());
         match gas_owner_pays {
-            Some(pays) if asked => pays(kind).map(|rerun_computation_units| {
-                if protocol_config.charge_gas_owner_for_judge_rerun() {
-                    rerun_computation_units
-                } else {
-                    0
-                }
+            Some(GasOwnerPays::Yes {
+                rerun_computation_units,
+            }) if decides => Some(if protocol_config.charge_gas_owner_for_judge_rerun() {
+                rerun_computation_units
+            } else {
+                0
             }),
-            _ => gas_owner_authorized.then_some(0),
+            Some(GasOwnerPays::No) if decides => None,
+            Some(GasOwnerPays::Yes { .. } | GasOwnerPays::No) | None => {
+                gas_owner_authorized.then_some(0)
+            }
         }
     }
 

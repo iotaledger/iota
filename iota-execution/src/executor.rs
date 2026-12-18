@@ -51,7 +51,7 @@ pub trait AuthenticatedTransaction {
     fn execute_to_effects(
         self: Box<Self>,
         certificate_deny_set: &HashSet<TransactionDigest>,
-        gas_owner_pays: Option<&GasOwnerPays<'_>>,
+        gas_owner_pays: Option<GasOwnerPays>,
         trace_builder_opt: &mut Option<MoveTraceBuilder>,
     ) -> AuthenticateThenExecuteOutput<()>;
 }
@@ -141,18 +141,17 @@ pub trait Executor {
         // failed.
         authenticators: MoveAuthenticatorsForExecution,
         authenticator_and_transaction_input_objects: CheckedInputObjects,
-        // Decides whether the gas owner pays for a failed Move authentication,
-        // under `enable_validator_attestation`; for a gas owner that authorized
-        // the transaction, only under `refuted_attestation_charges_nobody`. Not
-        // called for a cancellation at the consensus commit or an invariant
-        // violation; a denied certificate is judged, since the deny list applies
-        // after authentication. It gets the authentication error's kind, with a
-        // wrapping `MoveAuthentication` status removed, and returns `None` when
-        // the gas owner does not pay, otherwise the computation units of the
-        // judge's re-run, zero without one, which the gas owner also pays under
-        // `charge_gas_owner_for_judge_rerun`. When not called, or `None`, a gas
-        // owner pays only if it authorized the transaction.
-        gas_owner_pays: Option<&GasOwnerPays<'_>>,
+        // Whether the gas owner pays for a failed Move authentication, as the
+        // judge or the certified record answers it. The answer decides under
+        // `enable_validator_attestation`; for a gas owner that authorized the
+        // transaction, only under `refuted_attestation_charges_nobody`. It
+        // does not for a cancellation at the consensus commit or an invariant
+        // violation; it does for a denied certificate, since the deny list
+        // applies after authentication. The judge's re-run units are charged
+        // only under `charge_gas_owner_for_judge_rerun`. When the answer does
+        // not decide, or is `None`, a gas owner pays only if it authorized the
+        // transaction.
+        gas_owner_pays: Option<GasOwnerPays>,
         // Transaction
         transaction_kind: TransactionKind,
         transaction_signer: Address,
