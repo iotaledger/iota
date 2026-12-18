@@ -272,9 +272,9 @@ async fn test_admission_applies_deny_list_changes_at_once_without_the_pcool_flow
 
 // A dry run checks the sender against the latest deny list, as admission does.
 // A dev inspect leaves that check out and runs the transfer, since execution
-// reads the deny list as the epoch started. The P-COOL flow is off, so that the
-// setup can execute outside consensus commits; the check does not depend on the
-// flow.
+// does not check the sender against the coins among the inputs. The P-COOL flow
+// is off, so that the setup can execute outside consensus commits; the check
+// does not depend on the flow.
 #[tokio::test]
 async fn dry_run_refuses_sender_denied_this_epoch() {
     let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {

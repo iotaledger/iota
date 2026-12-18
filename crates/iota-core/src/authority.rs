@@ -3485,6 +3485,11 @@ impl AuthorityState {
     /// argument values (a dev inspect). Both report the per-command return
     /// values in [`SimulateTransactionResult::execution_result`].
     ///
+    /// A dry run also checks the sender against the coin deny list, as
+    /// admission does, and rejects the transaction with
+    /// [`UserInputError::AddressDeniedForCoin`] or
+    /// [`UserInputError::CoinTypeGlobalPause`]; a dev inspect skips that check.
+    ///
     /// Under either `checks`, the simulation fills in whatever gas the
     /// transaction leaves unset, so that a caller with no gas to declare can
     /// leave all of it out: no gas payment mints a mock gas coin, whose ID is
