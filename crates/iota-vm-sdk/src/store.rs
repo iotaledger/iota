@@ -190,17 +190,22 @@ impl<'a> StoreBackend<'a> {
         }
     }
 
-    /// Looks up an object in the store with `lookup`. The backend that
-    /// [`run_keeping_failed_lookup()`] creates reads a failed lookup as absent,
-    /// and keeps the error of the first one.
+    /// Looks up the object `object_id` in the store with `lookup`. The backend
+    /// that [`run_keeping_failed_lookup()`] creates reads a failed lookup as
+    /// absent, and keeps the error of the first one, with `object_id` added to
+    /// its context.
     fn look_up(
         &self,
+        object_id: &ObjectId,
         lookup: impl FnOnce(&dyn Store) -> Result<Option<Object>, StoreError>,
     ) -> Result<Option<Object>, StoreError> {
         match &self.on_failed_lookup {
             OnFailedLookup::Return => lookup(self.inner),
             OnFailedLookup::ReadAsAbsent(kept_error) => {
-                Ok(lookup(self.inner).unwrap_or_else(|error| {
+                Ok(lookup(self.inner).unwrap_or_else(|mut error| {
+                    // The code that made the lookup does not see the error, so
+                    // that code cannot add the object's ID itself.
+                    error.context = format!("look up object {object_id}: {}", error.context);
                     kept_error.borrow_mut().get_or_insert(error);
 
                     None
@@ -212,9 +217,9 @@ impl<'a> StoreBackend<'a> {
 
 /// Runs `run` with a backend that reads the object of a lookup that fails in
 /// `store` as absent, and keeps the first such error. Returns that error as
-/// [`VmSdkError::Store`], and the result of `run` if no lookup fails. The
-/// error comes before the result of `run`, since `run` read the object as
-/// absent.
+/// [`VmSdkError::Store`], with the object's ID added to its context, and the
+/// result of `run` if no lookup fails. The error comes before the result of
+/// `run`, since `run` read the object as absent.
 ///
 /// Use it for code from the node, such as the execution engine. That code
 /// treats a failed lookup as a failure of the node's own database: for
@@ -240,7 +245,7 @@ pub(crate) fn run_keeping_failed_lookup<T>(
 
 impl ObjectStore for StoreBackend<'_> {
     fn try_get_object(&self, object_id: &ObjectId) -> Result<Option<Object>, StorageError> {
-        self.look_up(|store| store.get_object(object_id, None))
+        self.look_up(object_id, |store| store.get_object(object_id, None))
             .map_err(StorageError::custom)
     }
 
@@ -249,8 +254,10 @@ impl ObjectStore for StoreBackend<'_> {
         object_id: &ObjectId,
         version: VersionNumber,
     ) -> Result<Option<Object>, StorageError> {
-        self.look_up(|store| store.get_object(object_id, Some(version)))
-            .map_err(StorageError::custom)
+        self.look_up(object_id, |store| {
+            store.get_object(object_id, Some(version))
+        })
+        .map_err(StorageError::custom)
     }
 }
 
@@ -269,8 +276,10 @@ impl ChildObjectResolver for StoreBackend<'_> {
         child: &ObjectId,
         child_version_upper_bound: Version,
     ) -> IotaResult<Option<Object>> {
-        self.look_up(|store| store.get_child_object(parent, child, child_version_upper_bound))
-            .map_err(|e| IotaError::Storage(e.to_string()))
+        self.look_up(child, |store| {
+            store.get_child_object(parent, child, child_version_upper_bound)
+        })
+        .map_err(|e| IotaError::Storage(e.to_string()))
     }
 
     fn get_object_received_at_version(
@@ -288,7 +297,9 @@ impl ChildObjectResolver for StoreBackend<'_> {
         // absent and the receive aborts like it does on-chain. The object must
         // also be address-owned by `owner`; anything else reads as absent too.
         Ok(self
-            .look_up(|store| store.get_object(receiving_object_id, None))
+            .look_up(receiving_object_id, |store| {
+                store.get_object(receiving_object_id, None)
+            })
             .map_err(|e| IotaError::Storage(e.to_string()))?
             .filter(|obj| {
                 obj.version() == receive_object_at_version
@@ -368,7 +379,10 @@ mod tests {
         let Err(VmSdkError::Store(error)) = result else {
             panic!("the error of the first failed lookup must be returned");
         };
-        assert_eq!(error.context, format!("fetch object {first}"));
+        assert_eq!(
+            error.context,
+            format!("look up object {first}: fetch object {first}")
+        );
     }
 
     #[test]
