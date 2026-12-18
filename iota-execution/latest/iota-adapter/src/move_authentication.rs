@@ -861,7 +861,9 @@ mod checked {
                 0
             }),
             Some(GasOwnerPays::No) if decides => None,
-            _ => gas_owner_authorized.then_some(0),
+            Some(GasOwnerPays::Yes { .. } | GasOwnerPays::No) | None => {
+                gas_owner_authorized.then_some(0)
+            }
         }
     }
 

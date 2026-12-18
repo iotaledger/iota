@@ -3367,7 +3367,7 @@ impl AuthorityState {
                         }
                     })
                 }
-                _ => None,
+                AttestationSource::Unattested | AttestationSource::Certified(_) => None,
             };
 
             let (
