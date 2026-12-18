@@ -8,14 +8,17 @@ use iota_sdk_move_types::{
         bag::Bag, balance::Balance, iota::IOTA, object::ID, system_admin_cap::IotaSystemAdminCap,
         table::Table, table_vec::TableVec, vec_map::VecMap, vec_set::VecSet,
     },
-    iota_system::{iota_system_state_inner::SystemParametersV1, validator_wrapper::Validator},
+    iota_system::{
+        iota_system_state_inner::SystemParametersV1, storage_fund::StorageFundV1,
+        validator_wrapper::Validator,
+    },
 };
 use iota_sdk_types::Address;
 use serde::{Deserialize, Serialize};
 
 use super::{
     AdvanceEpochParams, IotaSystemStateTrait, get_validators_from_table_vec,
-    iota_system_state_inner_v1::{StorageFundV1, ValidatorV1},
+    iota_system_state_inner_v1::ValidatorV1,
     iota_system_state_summary::{
         IotaSystemStateSummary, IotaSystemStateSummaryV2, IotaValidatorSummary,
     },
