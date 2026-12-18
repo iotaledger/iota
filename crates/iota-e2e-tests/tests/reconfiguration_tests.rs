@@ -1301,11 +1301,9 @@ async fn safe_mode_reconfig_test() {
 #[cfg(msim)]
 #[sim_test]
 async fn safe_mode_pending_stake_withdraw_test() {
+    use iota_sdk_move_types::iota_system::staking_pool::StakedIota;
     use iota_test_transaction_builder::make_staking_transaction;
-    use iota_types::{
-        governance::StakedIota,
-        iota_system_state::{IotaSystemState, advance_epoch_result_injection},
-    };
+    use iota_types::iota_system_state::{IotaSystemState, advance_epoch_result_injection};
 
     // Epoch changes are forced below, so the epoch timer must not fire on its own.
     const EPOCH_DURATION: u64 = 600_000;

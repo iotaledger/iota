@@ -6,11 +6,11 @@ use std::collections::BTreeMap;
 
 use inquire::Select;
 use iota_config::genesis::UnsignedGenesis;
+use iota_sdk_move_types::iota_system::staking_pool::StakedIota;
 use iota_sdk_types::{MovePackage, MoveStruct, ObjectId, Owner};
 use iota_types::{
     coin::CoinMetadata,
     gas_coin::{GasCoin, IotaTreasuryCap, NANOS_PER_IOTA},
-    governance::StakedIota,
     iota_system_state::IotaValidatorGenesis,
 };
 
@@ -90,8 +90,8 @@ pub fn examine_genesis_checkpoint(genesis: UnsignedGenesis) {
                         .or_default();
                     entry.insert(object_id_str, (STR_STAKED_IOTA, staked_iota.principal()));
                     // Assert pool id is associated with a known validator.
-                    let validator = validator_pool_id_map.get(&staked_iota.pool_id()).unwrap();
-                    assert_eq!(validator.staking_pool.id, staked_iota.pool_id());
+                    let validator = validator_pool_id_map.get(staked_iota.pool_id()).unwrap();
+                    assert_eq!(validator.staking_pool.id, *staked_iota.pool_id());
                     staked_iota_map.insert(object.id(), staked_iota);
                 } else {
                     other_object_map.insert(object.id(), move_object.clone());
@@ -352,8 +352,8 @@ fn display_staked_iota(
 ) {
     println!("{staked_iota:#?}");
     display_staked(
-        &staked_iota.pool_id(),
-        &staked_iota.id(),
+        staked_iota.pool_id(),
+        staked_iota.id(),
         validator_pool_id_map,
         owner_map,
     );
