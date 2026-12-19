@@ -1044,6 +1044,7 @@ impl IotaClientCommands {
                     if let Err(e) = update_lock_file(
                         context,
                         LockCommand::Upgrade,
+                        chain_id,
                         build_config.install_dir,
                         build_config.lock_file,
                         response,
@@ -1128,11 +1129,11 @@ impl IotaClientCommands {
                 )
                 .await;
                 // Restore original ID, then check result.
-                if let (Some(chain_id), Some(previous_id)) = (chain_id, previous_id) {
+                if let (Some(chain_id), Some(previous_id)) = (&chain_id, previous_id) {
                     let _ = iota_package_management::set_package_id(
                         &package_path,
                         build_config.install_dir.clone(),
-                        &chain_id,
+                        chain_id,
                         previous_id,
                     )?;
                 }
@@ -1163,6 +1164,7 @@ impl IotaClientCommands {
                     if let Err(e) = update_lock_file(
                         context,
                         LockCommand::Publish,
+                        chain_id,
                         build_config.install_dir,
                         build_config.lock_file,
                         response,
@@ -3559,6 +3561,7 @@ pub(crate) async fn dry_run_or_execute_or_serialize(
             }
         }
 
+        let signed_digest = tx.digest();
         let sender_signed_tx = SenderSignedTransaction::new(tx, signatures);
 
         if serialize_signed_transaction {
@@ -3577,6 +3580,11 @@ pub(crate) async fn dry_run_or_execute_or_serialize(
                 )
                 .await?;
             debug!("Transaction executed");
+            ensure!(
+                response.digest == signed_digest,
+                "The RPC node answered with transaction {}, but the signed transaction is {signed_digest}",
+                response.digest
+            );
 
             if let Some(effects) = response.effects.as_mut() {
                 prerender_clever_errors(effects, client.read_api()).await;
@@ -4000,11 +4008,13 @@ async fn create_move_authenticator_signature(
 /// Update the `Move.lock` file with automated address management info, taking
 /// the published package details from a transaction response.
 ///
-/// Resolves the chain identifier and active environment from `context` and
-/// delegates to [`iota_package_management::update_lock_file_with_package_id`].
+/// `chain_identifier` is the one read before the transaction was built.
+/// Resolves the active environment from `context` and delegates to
+/// [`iota_package_management::update_lock_file_with_package_id`].
 async fn update_lock_file(
     context: &WalletContext,
     command: LockCommand,
+    chain_identifier: Option<String>,
     install_dir: Option<PathBuf>,
     lock_file: Option<PathBuf>,
     response: &IotaTransactionBlockResponse,
@@ -4013,13 +4023,14 @@ async fn update_lock_file(
         "Expected a valid published package response but didn't see \
          one when attempting to update the `Move.lock`.",
     )?;
-    let chain_identifier = context
-        .get_client()
-        .await
-        .context("Network issue: couldn't use client to connect to chain when updating Move.lock")?
-        .read_api()
-        .get_chain_identifier()
-        .await
+    let expected_package_id = ObjectId::derive_id(response.digest, 0);
+    ensure!(
+        object_ref.object_id == expected_package_id,
+        "The RPC response names package {}, but transaction {} creates package {expected_package_id}",
+        object_ref.object_id,
+        response.digest
+    );
+    let chain_identifier = chain_identifier
         .context("Network issue: couldn't determine chain identifier for updating Move.lock")?;
     let env = context.active_env().context(
         "Could not resolve environment from active wallet context. \

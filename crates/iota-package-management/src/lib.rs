@@ -4,12 +4,12 @@
 
 use std::{
     collections::HashMap,
-    fs::File,
+    fs::{self, File},
     path::{Path, PathBuf},
     str::FromStr,
 };
 
-use anyhow::bail;
+use anyhow::{Context, bail, ensure};
 use iota_sdk_types::{Address, ObjectId};
 use move_package::{
     lock_file::{self, LockFile, schema::ManagedPackage},
@@ -52,6 +52,10 @@ pub enum PublishedAtError {
 /// The `Move.lock` file principally records the published address (i.e.,
 /// package ID) of a package under that environment. See the `ManagedPackage`
 /// type in the lock file for a complete spec.
+///
+/// Fails without writing when the entry recorded for `env_alias` cannot be
+/// parsed or names a different chain id, or when an upgrade's `version` is not
+/// the recorded version plus one.
 pub fn update_lock_file_with_package_id(
     chain_identifier: String,
     env_alias: &str,
@@ -69,6 +73,30 @@ pub fn update_lock_file_with_package_id(
         )
     };
     let install_dir = install_dir.unwrap_or(PathBuf::from("."));
+
+    let recorded = recorded_entry(&lock_file, env_alias)?;
+    if let Some(recorded) = &recorded {
+        ensure!(
+            recorded.chain_id == chain_identifier,
+            "Move.lock records chain id {} for environment '{env_alias}', but the RPC node \
+             reports chain id {chain_identifier}. If the network was reset, delete the \
+             [env.{env_alias}] entry from Move.lock",
+            recorded.chain_id
+        );
+    }
+    if let LockCommand::Upgrade = command {
+        let previous_version = recorded
+            .as_ref()
+            .and_then(|recorded| recorded.version.parse::<u64>().ok());
+        ensure!(
+            previous_version.and_then(|previous| previous.checked_add(1)) == Some(version),
+            "Move.lock records published version {} for environment '{env_alias}', but the \
+             upgraded package has version {version}",
+            recorded
+                .as_ref()
+                .map_or("none", |recorded| recorded.version.as_str())
+        );
+    }
 
     let mut lock = LockFile::from(install_dir, &lock_file)?;
     match command {
@@ -91,6 +119,18 @@ pub fn update_lock_file_with_package_id(
     }?;
     lock.commit(lock_file)?;
     Ok(())
+}
+
+fn recorded_entry(lock_file: &Path, env_alias: &str) -> anyhow::Result<Option<ManagedPackage>> {
+    let lock: toml::Table = toml::from_str(&fs::read_to_string(lock_file)?)?;
+    let Some(entry) = lock.get("env").and_then(|env| env.get(env_alias)) else {
+        return Ok(None);
+    };
+    let entry = entry
+        .clone()
+        .try_into()
+        .with_context(|| format!("Reading the [env.{env_alias}] entry of Move.lock"))?;
+    Ok(Some(entry))
 }
 
 /// Sets the `original-published-id` in the Move.lock to the given `id`. This
@@ -214,5 +254,127 @@ fn lock_published_at(
         Err(PublishedAtError::NotPresent)
     } else {
         Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RECORDED: &str = r#"[env.localnet]
+chain-id = "aaaaaaaa"
+original-published-id = "0x1"
+latest-published-id = "0x1"
+published-version = "2"
+"#;
+
+    fn update(
+        lock: &str,
+        command: LockCommand,
+        env_alias: &str,
+        chain_id: &str,
+        version: u64,
+    ) -> (anyhow::Result<()>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("Move.lock");
+        fs::write(&lock_path, lock).unwrap();
+        let result = update_lock_file_with_package_id(
+            chain_id.to_string(),
+            env_alias,
+            command,
+            Some(dir.path().to_path_buf()),
+            Some(lock_path.clone()),
+            ObjectId::from_str("0x2").unwrap(),
+            version,
+        );
+        (result, fs::read_to_string(lock_path).unwrap())
+    }
+
+    fn entry(lock: &str, env_alias: &str) -> ManagedPackage {
+        ManagedPackage::read(&mut lock.as_bytes())
+            .unwrap()
+            .remove(env_alias)
+            .unwrap()
+    }
+
+    #[test]
+    fn publish_keeps_a_different_recorded_chain_id() {
+        let (result, lock) = update(RECORDED, LockCommand::Publish, "localnet", "bbbbbbbb", 1);
+        assert!(result.is_err());
+        assert_eq!(lock, RECORDED);
+    }
+
+    #[test]
+    fn publish_on_the_recorded_chain_replaces_the_entry() {
+        let (result, lock) = update(RECORDED, LockCommand::Publish, "localnet", "aaaaaaaa", 1);
+        result.unwrap();
+        let entry = entry(&lock, "localnet");
+        let id = ObjectId::from_str("0x2").unwrap().to_string();
+        assert_eq!(entry.chain_id, "aaaaaaaa");
+        assert_eq!(entry.original_published_id, id);
+        assert_eq!(entry.latest_published_id, id);
+        assert_eq!(entry.version, "1");
+    }
+
+    #[test]
+    fn first_publish_adds_an_entry() {
+        let (result, lock) = update("", LockCommand::Publish, "localnet", "aaaaaaaa", 1);
+        result.unwrap();
+        assert_eq!(entry(&lock, "localnet").chain_id, "aaaaaaaa");
+    }
+
+    #[test]
+    fn publish_ignores_the_entries_of_other_environments() {
+        let (result, lock) = update(RECORDED, LockCommand::Publish, "testnet", "bbbbbbbb", 1);
+        result.unwrap();
+        assert_eq!(entry(&lock, "testnet").chain_id, "bbbbbbbb");
+        assert_eq!(entry(&lock, "localnet").chain_id, "aaaaaaaa");
+    }
+
+    #[test]
+    fn unparsable_entry_is_an_error() {
+        let lock = "[env.localnet]\nchain-id = \"aaaaaaaa\"\n";
+        let (result, after) = update(lock, LockCommand::Publish, "localnet", "bbbbbbbb", 1);
+        assert!(result.is_err());
+        assert_eq!(after, lock);
+    }
+
+    #[test]
+    fn upgrade_keeps_a_different_recorded_chain_id() {
+        let (result, lock) = update(RECORDED, LockCommand::Upgrade, "localnet", "bbbbbbbb", 3);
+        assert!(result.is_err());
+        assert_eq!(lock, RECORDED);
+    }
+
+    #[test]
+    fn upgrade_requires_the_next_version() {
+        for version in [1, 2, 4] {
+            let (result, lock) = update(
+                RECORDED,
+                LockCommand::Upgrade,
+                "localnet",
+                "aaaaaaaa",
+                version,
+            );
+            assert!(result.is_err(), "version {version}");
+            assert_eq!(lock, RECORDED);
+        }
+
+        let (result, lock) = update(RECORDED, LockCommand::Upgrade, "localnet", "aaaaaaaa", 3);
+        result.unwrap();
+        let entry = entry(&lock, "localnet");
+        assert_eq!(entry.original_published_id, "0x1");
+        assert_eq!(
+            entry.latest_published_id,
+            ObjectId::from_str("0x2").unwrap().to_string()
+        );
+        assert_eq!(entry.version, "3");
+    }
+
+    #[test]
+    fn upgrade_without_an_entry_is_an_error() {
+        let (result, lock) = update("", LockCommand::Upgrade, "localnet", "aaaaaaaa", 2);
+        assert!(result.is_err());
+        assert_eq!(lock, "");
     }
 }
