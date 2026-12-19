@@ -4,7 +4,7 @@
 
 use iota_metrics::SUBSECOND_LATENCY_SEC_BUCKETS;
 use prometheus_filtered::{
-    GaugeVec, HistogramVec, IntCounterVec, Registry, register_gauge_vec_with_registry,
+    GaugeVec, HistogramVec, IntCounterVec, MetricLevel, Registry, register_gauge_vec_with_registry,
     register_histogram_vec_with_registry, register_int_counter_vec_with_registry,
 };
 
@@ -36,7 +36,8 @@ impl ValidatorClientMetrics {
                 "Client-observed latency of operations per validator",
                 &["validator", "operation_type"],
                 SUBSECOND_LATENCY_SEC_BUCKETS.to_vec(),
-                registry,
+                registry;
+                MetricLevel::Warn,
             )
             .unwrap(),
 
@@ -44,7 +45,8 @@ impl ValidatorClientMetrics {
                 "validator_client_operation_success_total",
                 "Total successful operations observed by client per validator",
                 &["validator", "operation_type"],
-                registry,
+                registry;
+                MetricLevel::Warn,
             )
             .unwrap(),
 
@@ -52,7 +54,8 @@ impl ValidatorClientMetrics {
                 "validator_client_operation_failure_total",
                 "Total failed operations observed by client per validator",
                 &["validator", "operation_type"],
-                registry,
+                registry;
+                MetricLevel::Warn,
             )
             .unwrap(),
 
@@ -60,7 +63,8 @@ impl ValidatorClientMetrics {
                 "validator_client_observed_performance",
                 "Current client-observed performance per validator.",
                 &["validator"],
-                registry,
+                registry;
+                MetricLevel::Warn,
             )
             .unwrap(),
 
@@ -68,7 +72,8 @@ impl ValidatorClientMetrics {
                 "validator_client_observed_exploration",
                 "Current client-observed exploration per validator.",
                 &["validator"],
-                registry,
+                registry;
+                MetricLevel::Warn,
             )
             .unwrap(),
         }

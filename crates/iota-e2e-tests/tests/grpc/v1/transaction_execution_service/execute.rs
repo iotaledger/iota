@@ -43,6 +43,67 @@ fn first_executed_transaction(response: &ExecuteTransactionsResponse) -> &Execut
     }
 }
 
+#[cfg(msim)]
+fn assert_request_outcomes(
+    cluster: &test_cluster::TestCluster,
+    requests: u64,
+    successes: u64,
+    timeouts: u64,
+) {
+    let families = cluster
+        .fullnode_handle
+        .iota_node
+        .with(|node| node.gather_metrics());
+    for (name, expected) in [
+        ("tx_orchestrator_total_req_received", requests),
+        ("tx_orchestrator_good_response", successes),
+        (
+            "tx_orchestrator_wait_for_finality_finished",
+            requests - timeouts,
+        ),
+        ("tx_orchestrator_wait_for_finality_timeout", timeouts),
+    ] {
+        let value: f64 = families
+            .iter()
+            .find(|family| family.name() == name)
+            .unwrap()
+            .get_metric()
+            .iter()
+            .map(|metric| metric.get_counter().value())
+            .sum();
+        assert_eq!(value, expected as f64, "{name}");
+    }
+    for name in [
+        "tx_orchestrator_req_in_flight",
+        "tx_orchestrator_wait_for_finality_in_flight",
+    ] {
+        assert!(
+            families
+                .iter()
+                .find(|family| family.name() == name)
+                .unwrap()
+                .get_metric()
+                .iter()
+                .all(|metric| metric.get_gauge().value() == 0.0),
+            "{name}"
+        );
+    }
+    for name in [
+        "tx_orchestrator_request_latency",
+        "tx_orchestrator_wait_for_finality_latency",
+    ] {
+        let count: u64 = families
+            .iter()
+            .find(|family| family.name() == name)
+            .unwrap()
+            .get_metric()
+            .iter()
+            .map(|metric| metric.get_histogram().sample_count())
+            .sum();
+        assert_eq!(count, requests, "{name}");
+    }
+}
+
 async fn assert_execute_transaction_request(
     exec_client: &mut TransactionExecutionServiceClient<iota_grpc_client::InterceptedChannel>,
     item: ExecuteTransactionItem,
@@ -701,6 +762,58 @@ async fn execute_transaction_v1_skip_cert_rebuilds_from_cache() {
         executed.transaction.is_some(),
         "transaction (digest) must be present"
     );
+    #[cfg(msim)]
+    assert_request_outcomes(&test_cluster, 1, 1, 0);
+}
+
+#[cfg(msim)]
+#[sim_test]
+async fn execute_transaction_skip_cert_records_checkpoint_failures() {
+    use std::collections::BTreeMap;
+
+    use iota_test_transaction_builder::batch_make_transfer_transactions;
+    use iota_types::error::IotaError;
+
+    let (test_cluster, client) = setup_grpc_test(None, None).await;
+    let mut client = client.execution_service_client();
+    let transactions = batch_make_transfer_transactions(&test_cluster.wallet, 2).await;
+    for (index, transaction) in transactions.into_iter().enumerate() {
+        iota_macros::register_fail_point_arg(
+            "transaction-executor-checkpoint-inclusion-result",
+            move || {
+                Some(if index == 0 {
+                    Ok(BTreeMap::<iota_sdk_types::TransactionDigest, (u64, u64)>::new())
+                } else {
+                    Err(IotaError::Storage("checkpoint read failed".to_string()))
+                })
+            },
+        );
+        let response = client
+            .execute_transactions(
+                ExecuteTransactionsRequest::default()
+                    .with_transactions(vec![build_item(&transaction)])
+                    .with_read_mask(FieldMask::from_paths(["transaction.digest", "checkpoint"]))
+                    .with_checkpoint_inclusion_timeout_ms(5_000),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+        iota_macros::clear_fail_point("transaction-executor-checkpoint-inclusion-result");
+        let Some(execute_transaction_result::Result::Error(error)) =
+            &response.transaction_results[0].result
+        else {
+            panic!("checkpoint failure must return a per-item error");
+        };
+        assert_eq!(
+            tonic::Code::from(error.code),
+            if index == 0 {
+                tonic::Code::DeadlineExceeded
+            } else {
+                tonic::Code::Internal
+            }
+        );
+        assert_request_outcomes(&test_cluster, index as u64 + 1, 0, 1);
+    }
 }
 
 /// Skip-cert via gRPC with no consensus quorum: with two of four validators
