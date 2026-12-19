@@ -2287,7 +2287,7 @@
             "uid": "${Environment}"
           },
           "editorMode": "code",
-          "expr": "sum by (statefulset_kubernetes_io_pod_name) (rate(total_transaction_orders{app=~\".*validator.*\", network=\"$network\"}[5m]))",
+          "expr": "sum by (statefulset_kubernetes_io_pod_name) (rate(attestation_dry_runs_total{app=~\".*validator.*\", network=\"$network\"}[5m]))",
           "legendFormat": "{{pod}}",
           "range": true,
           "refId": "A"
@@ -2298,7 +2298,7 @@
             "uid": "${Environment}"
           },
           "editorMode": "code",
-          "expr": "sum by (statefulset_kubernetes_io_pod_name) (rate(total_transaction_orders{job=~\".*iotaval.*\", network=\"$network\"}[5m]))",
+          "expr": "sum by (statefulset_kubernetes_io_pod_name) (rate(attestation_dry_runs_total{job=~\".*iotaval.*\", network=\"$network\"}[5m]))",
           "hide": false,
           "legendFormat": "__auto",
           "range": true,
@@ -2310,14 +2310,14 @@
             "uid": "${Environment}"
           },
           "editorMode": "code",
-          "expr": "sum by (host) (rate(total_transaction_orders{host!=\"\", host!~\".*iotafn.*\", network=\"$network\"}[5m]))",
+          "expr": "sum by (host) (rate(attestation_dry_runs_total{host!=\"\", host!~\".*iotafn.*\", network=\"$network\"}[5m]))",
           "hide": false,
           "legendFormat": "__auto",
           "range": true,
           "refId": "C"
         }
       ],
-      "title": "QPS - Transaction",
+      "title": "Attestation Dry Runs/s",
       "type": "timeseries"
     },
     {
@@ -2433,7 +2433,8 @@
           "refId": "C"
         }
       ],
-      "title": "Finalized Tx QPS - Single Writer Transaction",
+      "description": "Transactions classified by their shared inputs, not by their consensus path. P-COOL orders transactions both with and without shared inputs through consensus.",
+      "title": "Executed TPS - No Shared Inputs",
       "type": "timeseries"
     },
     {
@@ -2549,7 +2550,7 @@
           "refId": "C"
         }
       ],
-      "title": "Finalized Tx QPS - Consensus Transaction",
+      "title": "Executed TPS - Shared Inputs",
       "type": "timeseries"
     },
     {
@@ -2730,9 +2731,9 @@
             "uid": "${Environment}"
           },
           "editorMode": "code",
-          "expr": "validator_service_handle_certificate_non_consensus_latency{network=\"$network\", pct=\"50\"} / 1000",
+          "expr": "histogram_quantile(0.5, sum by (le, host) (rate(attestation_permit_wait_bucket{network=\"$network\"}[$__rate_interval])))",
           "hide": false,
-          "legendFormat": "{{host}} single writer tx",
+          "legendFormat": "{{host}} attestation permit wait",
           "range": true,
           "refId": "B"
         },
@@ -2742,14 +2743,14 @@
             "uid": "${Environment}"
           },
           "editorMode": "code",
-          "expr": "validator_service_handle_certificate_consensus_latency{network=\"$network\", pct=\"50\"} / 1000",
+          "expr": "histogram_quantile(0.5, sum by (le, host) (rate(authority_grpc_request_latency_bucket{network=\"$network\", method=\"/iota.validator.v2.ValidatorV2/SubmitTx\"}[$__rate_interval])))",
           "hide": false,
-          "legendFormat": "{{host}} shared obj tx",
+          "legendFormat": "{{host}} SubmitTx response headers",
           "range": true,
           "refId": "A"
         }
       ],
-      "title": "handle_certificate p50",
+      "title": "Attestation Wait and SubmitTx Headers P50",
       "type": "timeseries"
     },
     {
@@ -2837,9 +2838,9 @@
             "uid": "${Environment}"
           },
           "editorMode": "code",
-          "expr": "validator_service_handle_certificate_non_consensus_latency{network=\"$network\", pct=\"95\"} / 1000",
+          "expr": "histogram_quantile(0.95, sum by (le, host) (rate(attestation_permit_wait_bucket{network=\"$network\"}[$__rate_interval])))",
           "hide": false,
-          "legendFormat": "{{host}} single writer tx",
+          "legendFormat": "{{host}} attestation permit wait",
           "range": true,
           "refId": "B"
         },
@@ -2849,14 +2850,14 @@
             "uid": "${Environment}"
           },
           "editorMode": "code",
-          "expr": "validator_service_handle_certificate_consensus_latency{network=\"$network\", pct=\"95\"} / 1000",
+          "expr": "histogram_quantile(0.95, sum by (le, host) (rate(authority_grpc_request_latency_bucket{network=\"$network\", method=\"/iota.validator.v2.ValidatorV2/SubmitTx\"}[$__rate_interval])))",
           "hide": false,
-          "legendFormat": "{{host}} shared obj tx",
+          "legendFormat": "{{host}} SubmitTx response headers",
           "range": true,
           "refId": "A"
         }
       ],
-      "title": "handle_certificatep95",
+      "title": "Attestation Wait and SubmitTx Headers P95",
       "type": "timeseries"
     },
     {

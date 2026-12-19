@@ -6,6 +6,33 @@ In order to run this monitoring setup, you first need to have `iota-private-netw
 
 To deploy the setup, simply run `docker compose up -d`.
 
+## P-COOL dashboards
+
+- `IOTA Fullnode` and `IOTA Transaction Driver` use `transaction_driver_*` and
+  `validator_client_*` metrics. The transaction driver dashboard keeps the
+  `quorum-driver-dashboard.json` filename and `iota-quorum-driver` UID so saved links
+  keep working.
+- `IOTA Validators v2` includes attestation verdicts, concurrency and backpressure,
+  post-consensus validation, soft locks, current and final validator scores, and
+  validator v2 gRPC traffic. Its datasource and network variables resolve from the
+  available options on load instead of saving a deployment-specific selection.
+  Select the desired Prometheus/Mimir datasource and network when several exist.
+- Some panels need metrics hidden by the default metric-group levels. Set
+  `metrics.groups.transactions`, `metrics.groups.authority`, and
+  `metrics.groups.checkpoints` to `debug` in the node configuration to expose the
+  metrics used by these dashboards. Default exposure of the fullnode P-COOL metrics
+  is tracked in [#14022](https://github.com/iotaledger/iota/issues/14022).
+- Per-method validator v2 gRPC panels require
+  [#14021](https://github.com/iotaledger/iota/issues/14021). Without that fix, those
+  calls are labeled `method="SPAM"`; they must not be presented as a particular v2
+  method. Response-header latency and whole-stream completion latency are shown
+  separately; the completion histogram covers the entire authority listener and
+  has no method label.
+
+These files are provisioned by the local Docker Compose setup. Deployment
+provisioning and live-dashboard changes are managed in a separate private
+repository.
+
 ## Span tracing with Tempo
 
 This setup also includes a Tempo instance for span tracing. The IOTA nodes are configured to send spans to the Tempo instance, which can be visualized in Grafana.

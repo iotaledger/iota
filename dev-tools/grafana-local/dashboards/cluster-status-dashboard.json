@@ -229,9 +229,9 @@
                 "uid": "prometheus"
               },
               "editorMode": "code",
-              "expr": "validator_service_handle_certificate_consensus_latency{host=~\"$validator\", pct=\"50\"} / 1000",
+              "expr": "histogram_quantile(0.5, sum by (le, host) (rate(authority_grpc_request_latency_bucket{host=~\"$validator\", method=\"/iota.validator.v2.ValidatorV2/SubmitTx\"}[$__rate_interval])))",
               "instant": false,
-              "legendFormat": "{{host}} shared obj txn",
+              "legendFormat": "{{host}} SubmitTx response headers",
               "range": true,
               "refId": "A"
             },
@@ -241,15 +241,15 @@
                 "uid": "prometheus"
               },
               "editorMode": "code",
-              "expr": "validator_service_handle_certificate_non_consensus_latency{host=~\"$validator\", pct=\"50\"} / 1000",
+              "expr": "histogram_quantile(0.5, sum by (le, host) (rate(attestation_permit_wait_bucket{host=~\"$validator\"}[$__rate_interval])))",
               "hide": false,
               "instant": false,
-              "legendFormat": "{{host}} single write txn",
+              "legendFormat": "{{host}} attestation permit wait",
               "range": true,
               "refId": "B"
             }
           ],
-          "title": "Handle Cert 50%ile",
+          "title": "Attestation Wait and SubmitTx Headers P50",
           "type": "timeseries"
         },
         {
@@ -335,9 +335,9 @@
                 "uid": "prometheus"
               },
               "editorMode": "code",
-              "expr": "validator_service_handle_certificate_consensus_latency{host=~\"$validator\", pct=\"95\"} / 1000",
+              "expr": "histogram_quantile(0.95, sum by (le, host) (rate(authority_grpc_request_latency_bucket{host=~\"$validator\", method=\"/iota.validator.v2.ValidatorV2/SubmitTx\"}[$__rate_interval])))",
               "instant": false,
-              "legendFormat": "{{host}} shared obj txn",
+              "legendFormat": "{{host}} SubmitTx response headers",
               "range": true,
               "refId": "A"
             },
@@ -347,15 +347,15 @@
                 "uid": "prometheus"
               },
               "editorMode": "code",
-              "expr": "validator_service_handle_certificate_non_consensus_latency{host=~\"$validator\", pct=\"95\"} / 1000",
+              "expr": "histogram_quantile(0.95, sum by (le, host) (rate(attestation_permit_wait_bucket{host=~\"$validator\"}[$__rate_interval])))",
               "hide": false,
               "instant": false,
-              "legendFormat": "{{host}} single write txn",
+              "legendFormat": "{{host}} attestation permit wait",
               "range": true,
               "refId": "B"
             }
           ],
-          "title": "Handle Cert 95%ile",
+          "title": "Attestation Wait and SubmitTx Headers P95",
           "type": "timeseries"
         },
         {
@@ -539,7 +539,7 @@
               },
               "disableTextWrap": false,
               "editorMode": "builder",
-              "expr": "rate(quorum_driver_total_ok_responses[$__rate_interval])",
+              "expr": "rate(transaction_driver_executed_transactions[$__rate_interval])",
               "fullMetaSearch": false,
               "includeNullMetadata": false,
               "instant": false,
@@ -549,7 +549,7 @@
               "useBackend": false
             }
           ],
-          "title": "Client Txn Success Rate",
+          "title": "Transaction Driver Executed Transactions/s",
           "type": "timeseries"
         }
       ],

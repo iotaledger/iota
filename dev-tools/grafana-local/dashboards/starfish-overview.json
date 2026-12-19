@@ -18720,16 +18720,16 @@
                 "uid": "prometheus"
               },
               "editorMode": "code",
-              "expr": "irate(quorum_driver_total_err_responses[2m])",
+              "expr": "irate(transaction_driver_drive_transaction_errors[2m])",
               "instant": false,
-              "legendFormat": "{{host}} - {{error}}",
+              "legendFormat": "{{host}} - {{error_type}}",
               "range": true,
               "refId": "A"
             }
           ],
-          "title": "Quorum Driver Error",
+          "title": "Transaction Driver Errors",
           "type": "timeseries",
-          "description": "Errors from the quorum driver"
+          "description": "Errors from transaction driver attempts, by error type"
         },
         {
           "datasource": {

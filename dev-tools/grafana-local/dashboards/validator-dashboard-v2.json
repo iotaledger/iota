@@ -21,7 +21,7 @@
       }
     ]
   },
-  "description": "Validator-facing metrics for IOTA nodes. Initially focused on Starfish validator scoring and misbehavior tracking; intended to grow into the replacement for the legacy validator dashboard.",
+  "description": "Validator scoring, misbehavior tracking, P-COOL attestation and post-consensus validation, soft locks, and validator v2 gRPC traffic.",
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 0,
@@ -140,7 +140,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${Environment}" },
           "editorMode": "code",
-          "expr": "faulty_blocks_provable_by_authority{network=\"$network\", host=~\"$validator\", authority=~\"$authority\"}",
+          "expr": "consensus_faulty_blocks_provable_by_authority{network=\"$network\", host=~\"$validator\", authority=~\"$authority\"}",
           "legendFormat": "{{host}} / {{authority}} ({{source}})",
           "range": true,
           "refId": "A"
@@ -192,7 +192,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${Environment}" },
           "editorMode": "code",
-          "expr": "faulty_blocks_unprovable_by_peer{network=\"$network\", host=~\"$validator\", peer=~\"$authority\"}",
+          "expr": "consensus_faulty_blocks_unprovable_by_peer{network=\"$network\", host=~\"$validator\", peer=~\"$authority\"}",
           "legendFormat": "{{host}} / {{peer}} ({{source}})",
           "range": true,
           "refId": "A"
@@ -244,7 +244,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${Environment}" },
           "editorMode": "code",
-          "expr": "invalid_bundle_parts_by_peer{network=\"$network\", host=~\"$validator\", peer=~\"$authority\"}",
+          "expr": "consensus_invalid_bundle_parts_by_peer{network=\"$network\", host=~\"$validator\", peer=~\"$authority\"}",
           "legendFormat": "{{host}} / {{peer}} ({{source}})",
           "range": true,
           "refId": "A"
@@ -304,7 +304,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${Environment}" },
           "editorMode": "code",
-          "expr": "missing_proposals_by_authority{network=\"$network\", host=~\"$validator\", authority=~\"$authority\"}",
+          "expr": "consensus_missing_proposals_by_authority{network=\"$network\", host=~\"$validator\", authority=~\"$authority\"}",
           "legendFormat": "{{host}} / {{authority}} ({{source}})",
           "range": true,
           "refId": "A"
@@ -356,7 +356,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${Environment}" },
           "editorMode": "code",
-          "expr": "equivocations_by_authority{network=\"$network\", host=~\"$validator\", authority=~\"$authority\"}",
+          "expr": "consensus_equivocations_by_authority{network=\"$network\", host=~\"$validator\", authority=~\"$authority\"}",
           "legendFormat": "{{host}} / {{authority}} ({{source}})",
           "range": true,
           "refId": "A"
@@ -425,6 +425,250 @@
       ],
       "title": "Invalid misbehavior reports (cumulative)",
       "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 40 },
+      "id": 12,
+      "panels": [],
+      "title": "Final Validator Scores",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${Environment}" },
+      "description": "Final scores retained across epoch changes while the process runs. The adjacent epoch panel identifies the epoch these scores describe.",
+      "gridPos": { "h": 8, "w": 18, "x": 0, "y": 41 },
+      "id": 13,
+      "targets": [
+        { "expr": "validator_final_scores{network=\"$network\", host=~\"$validator\", authority=~\"$authority\"}", "legendFormat": "{{host}} / {{authority}}", "refId": "A" }
+      ],
+      "title": "Final Validator Scores",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${Environment}" },
+      "description": "Epoch of the retained final scores, or -1 before the first scores are published.",
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 0 }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 6, "x": 18, "y": 41 },
+      "id": 14,
+      "targets": [
+        { "expr": "validator_final_scores_epoch{network=\"$network\", host=~\"$validator\"}", "legendFormat": "{{host}}", "refId": "A" }
+      ],
+      "title": "Final Scores Epoch",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 49 },
+      "id": 15,
+      "panels": [],
+      "title": "P-COOL Attestation and Post-consensus Validation",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${Environment}" },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 50 },
+      "id": 16,
+      "targets": [
+        { "expr": "rate(attestation_verdicts_total{network=\"$network\", host=~\"$validator\", authority=~\"$authority\"}[$__rate_interval])", "legendFormat": "{{host}} / {{authority}} / {{verdict}}", "refId": "A" }
+      ],
+      "title": "Attestation Verdicts/s by Attestor",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${Environment}" },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 50 },
+      "id": 17,
+      "targets": [
+        { "expr": "rate(attestation_refuted_units{network=\"$network\", host=~\"$validator\", authority=~\"$authority\"}[$__rate_interval])", "legendFormat": "{{host}} / {{authority}}", "refId": "A" }
+      ],
+      "title": "Refuted Attestation Units/s",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${Environment}" },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 58 },
+      "id": 18,
+      "targets": [
+        { "expr": "rate(attestation_dry_runs_total{network=\"$network\", host=~\"$validator\"}[$__rate_interval])", "legendFormat": "dry runs - {{host}}", "refId": "A" },
+        { "expr": "rate(checkpoint_exec_attestation_verdict_mismatches{network=\"$network\", host=~\"$validator\"}[$__rate_interval])", "legendFormat": "checkpoint verdict mismatches - {{host}}", "refId": "B" }
+      ],
+      "title": "Attestation Execution Checks/s",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${Environment}" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 58 },
+      "id": 19,
+      "targets": [
+        { "expr": "attestations_in_progress{network=\"$network\", host=~\"$validator\"}", "legendFormat": "in progress - {{host}}", "refId": "A" },
+        { "expr": "attestations_waiting{network=\"$network\", host=~\"$validator\"}", "legendFormat": "waiting - {{host}}", "refId": "B" }
+      ],
+      "title": "Attestation Concurrency and Queue",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${Environment}" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 66 },
+      "id": 20,
+      "targets": [
+        { "expr": "histogram_quantile(0.5, sum by (le, host) (rate(attestation_permit_wait_bucket{network=\"$network\", host=~\"$validator\"}[$__rate_interval])))", "legendFormat": "p50 {{host}}", "refId": "A" },
+        { "expr": "histogram_quantile(0.99, sum by (le, host) (rate(attestation_permit_wait_bucket{network=\"$network\", host=~\"$validator\"}[$__rate_interval])))", "legendFormat": "p99 {{host}}", "refId": "B" }
+      ],
+      "title": "Attestation Permit Wait (P50/P99)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${Environment}" },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 66 },
+      "id": 21,
+      "targets": [
+        { "expr": "rate(attestations_rejected_total{network=\"$network\", host=~\"$validator\"}[$__rate_interval])", "legendFormat": "{{host}}", "refId": "A" }
+      ],
+      "title": "Attestation Backpressure Rejections/s",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${Environment}" },
+      "description": "Counts successful validation by attestation kind. A deferred transaction is counted again when reloaded.",
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 74 },
+      "id": 22,
+      "targets": [
+        { "expr": "rate(consensus_handler_validation_attested_transactions{network=\"$network\", host=~\"$validator\"}[$__rate_interval])", "legendFormat": "{{host}} / {{attestation}}", "refId": "A" }
+      ],
+      "title": "Post-consensus Attested Transactions/s",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${Environment}" },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 74 },
+      "id": 23,
+      "targets": [
+        { "expr": "rate(consensus_handler_validation_dropped_transactions{network=\"$network\", host=~\"$validator\"}[$__rate_interval])", "legendFormat": "all validation drops - {{host}}", "refId": "A" },
+        { "expr": "rate(consensus_handler_validation_attestor_cut_off_transactions{network=\"$network\", host=~\"$validator\"}[$__rate_interval])", "legendFormat": "attestor cut off - {{host}}", "refId": "B" }
+      ],
+      "title": "Post-consensus Validation Drops/s",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${Environment}" },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 82 },
+      "id": 24,
+      "targets": [
+        { "expr": "rate(consensus_handler_validation_reader_verdicts{network=\"$network\", host=~\"$validator\"}[$__rate_interval])", "legendFormat": "{{host}} / {{verdict}} / {{reason}}", "refId": "A" }
+      ],
+      "title": "Post-consensus Reader Verdicts/s",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${Environment}" },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 82 },
+      "id": 25,
+      "targets": [
+        { "expr": "rate(consensus_handler_validation_input_reads{network=\"$network\", host=~\"$validator\"}[$__rate_interval])", "legendFormat": "{{host}} / {{when}}", "refId": "A" }
+      ],
+      "title": "Post-consensus Input Reads/s",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${Environment}" },
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 0 }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 90 },
+      "id": 26,
+      "targets": [
+        { "expr": "consensus_handler_commit_execution_lag{network=\"$network\", host=~\"$validator\"}", "legendFormat": "{{host}}", "refId": "A" }
+      ],
+      "title": "Commit Execution Lag (commits)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${Environment}" },
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 0 }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 90 },
+      "id": 27,
+      "targets": [
+        { "expr": "validator_service_soft_lock_table_size{network=\"$network\", host=~\"$validator\"}", "legendFormat": "{{host}}", "refId": "A" }
+      ],
+      "title": "Soft-lock Table Size (object refs)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${Environment}" },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 98 },
+      "id": 28,
+      "targets": [
+        { "expr": "rate(validator_service_num_rejected_tx_soft_lock_conflict{network=\"$network\", host=~\"$validator\"}[$__rate_interval])", "legendFormat": "{{host}}", "refId": "A" }
+      ],
+      "title": "Soft-lock Conflict Rejections/s",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 106 },
+      "id": 29,
+      "panels": [],
+      "title": "Validator v2 gRPC",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${Environment}" },
+      "description": "Per-method panels require the validator v2 gRPC method allowlist. Older nodes classify these calls as SPAM.",
+      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 107 },
+      "id": 30,
+      "targets": [
+        { "expr": "rate(authority_grpc_requests{network=\"$network\", host=~\"$validator\", method=~\"/iota[.]validator[.]v2[.]ValidatorV2/.*\"}[$__rate_interval])", "legendFormat": "{{host}} / {{method}} / {{status}}", "refId": "A" }
+      ],
+      "title": "Validator v2 gRPC Requests/s",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${Environment}" },
+      "description": "Time until response headers are ready, not until a streaming response completes.",
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 107 },
+      "id": 31,
+      "targets": [
+        { "expr": "histogram_quantile(0.5, sum by (le, host, method) (rate(authority_grpc_request_latency_bucket{network=\"$network\", host=~\"$validator\", method=~\"/iota[.]validator[.]v2[.]ValidatorV2/.*\"}[$__rate_interval])))", "legendFormat": "p50 {{host}} / {{method}}", "refId": "A" },
+        { "expr": "histogram_quantile(0.99, sum by (le, host, method) (rate(authority_grpc_request_latency_bucket{network=\"$network\", host=~\"$validator\", method=~\"/iota[.]validator[.]v2[.]ValidatorV2/.*\"}[$__rate_interval])))", "legendFormat": "p99 {{host}} / {{method}}", "refId": "B" }
+      ],
+      "title": "Validator v2 Response Headers Latency (P50/P99)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${Environment}" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 115 },
+      "id": 32,
+      "targets": [
+        { "expr": "authority_grpc_inflight_requests{network=\"$network\", host=~\"$validator\", method=~\"/iota[.]validator[.]v2[.]ValidatorV2/.*\"}", "legendFormat": "{{host}} / {{method}}", "refId": "A" }
+      ],
+      "title": "Validator v2 gRPC In-flight Requests",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${Environment}" },
+      "description": "Whole request/stream lifetime for the authority listener, including transport consumption of the body. This histogram has no method label and covers all authority gRPC methods.",
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 115 },
+      "id": 33,
+      "targets": [
+        { "expr": "histogram_quantile(0.5, sum by (le, host) (rate(authority_grpc_request_completion_latency_bucket{network=\"$network\", host=~\"$validator\"}[$__rate_interval])))", "legendFormat": "p50 {{host}}", "refId": "A" },
+        { "expr": "histogram_quantile(0.99, sum by (le, host) (rate(authority_grpc_request_completion_latency_bucket{network=\"$network\", host=~\"$validator\"}[$__rate_interval])))", "legendFormat": "p99 {{host}}", "refId": "B" }
+      ],
+      "title": "Authority gRPC Stream Completion Latency (P50/P99, all methods)",
+      "type": "timeseries"
     }
   ],
   "refresh": "30s",
@@ -435,7 +679,7 @@
   "templating": {
     "list": [
       {
-        "current": { "selected": false, "text": "Prometheus", "value": "prometheus" },
+        "current": {},
         "hide": 0,
         "includeAll": false,
         "label": "Datasource",
@@ -450,7 +694,7 @@
         "type": "datasource"
       },
       {
-        "current": { "selected": false, "text": "local", "value": "local" },
+        "current": {},
         "datasource": { "type": "prometheus", "uid": "${Environment}" },
         "definition": "label_values(uptime,network)",
         "hide": 0,
@@ -470,6 +714,7 @@
         "type": "query"
       },
       {
+        "allValue": ".*",
         "current": { "selected": true, "text": ["All"], "value": ["$__all"] },
         "datasource": { "type": "prometheus", "uid": "${Environment}" },
         "definition": "label_values(uptime{network=\"$network\"},host)",
@@ -490,9 +735,10 @@
         "type": "query"
       },
       {
+        "allValue": ".*",
         "current": { "selected": true, "text": ["All"], "value": ["$__all"] },
         "datasource": { "type": "prometheus", "uid": "${Environment}" },
-        "definition": "label_values(validator_scoreboard_scores{network=\"$network\"},authority)",
+        "definition": "label_values({__name__=~\"validator_scoreboard_scores|validator_final_scores|attestation_verdicts_total\",network=\"$network\"},authority)",
         "hide": 0,
         "includeAll": true,
         "label": "Authority (subject)",
@@ -500,7 +746,7 @@
         "name": "authority",
         "options": [],
         "query": {
-          "query": "label_values(validator_scoreboard_scores{network=\"$network\"},authority)",
+          "query": "label_values({__name__=~\"validator_scoreboard_scores|validator_final_scores|attestation_verdicts_total\",network=\"$network\"},authority)",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
         "refresh": 1,
