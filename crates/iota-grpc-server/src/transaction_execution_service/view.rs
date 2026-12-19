@@ -77,6 +77,9 @@ pub async fn view_function_calls(
         VIEW_FUNCTION_CALLS_READ_MASK,
     )?;
 
+    // Stop once the results are over the max message size: the response is
+    // rejected for its size anyway.
+    let mut results_size = super::BatchResultsSize::new(config);
     let mut call_results = Vec::with_capacity(request.view_function_calls.len());
     for item in &request.view_function_calls {
         let result = match view_function_call(
@@ -92,7 +95,11 @@ pub async fn view_function_calls(
             Ok(r) => r,
             Err(error) => ViewFunctionCallResult::default().with_error(error.into_status_proto()),
         };
+        let over_limit = results_size.add_result_and_check_over_limit(&result);
         call_results.push(result);
+        if over_limit {
+            break;
+        }
     }
 
     Ok(ViewFunctionCallsResponse::default().with_call_results(call_results))

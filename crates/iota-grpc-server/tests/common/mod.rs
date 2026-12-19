@@ -561,26 +561,43 @@ pub async fn call_execute_transactions_with_grpc_timeout(
     address: SocketAddr,
     timeout: Duration,
 ) -> tonic::Code {
+    send_grpc_request_and_read_status_in_headers(
+        address,
+        &hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new()),
+        EXECUTE_TRANSACTIONS_PATH,
+        &[("grpc-timeout", &format!("{}m", timeout.as_millis()))],
+        &execute_transactions_request(),
+    )
+    .await
+    .map_or(tonic::Code::Ok, |status| status.code())
+}
+
+/// Sends `message` to the gRPC method at `path`, over a new HTTP/2 connection
+/// that `connection` configures, with `extra_headers`. Returns the gRPC status
+/// in the response headers (`None` if there is none). Does not read the
+/// response body. Panics if no response headers come within 10 s.
+pub async fn send_grpc_request_and_read_status_in_headers(
+    address: SocketAddr,
+    connection: &hyper::client::conn::http2::Builder<hyper_util::rt::TokioExecutor>,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    message: &impl prost::Message,
+) -> Option<tonic::Status> {
     let io = hyper_util::rt::TokioIo::new(tokio::net::TcpStream::connect(address).await.unwrap());
-    let (mut sender, connection) =
-        hyper::client::conn::http2::handshake(hyper_util::rt::TokioExecutor::new(), io)
-            .await
-            .unwrap();
+    let (mut sender, connection) = connection.handshake(io).await.unwrap();
     tokio::spawn(connection);
-    let call = sender.send_request(
-        http::Request::post(format!("http://{address}{EXECUTE_TRANSACTIONS_PATH}"))
-            .header(http::header::CONTENT_TYPE, "application/grpc")
-            .header(http::header::TE, "trailers")
-            .header("grpc-timeout", format!("{}m", timeout.as_millis()))
-            .body(Full::new(grpc_message(&execute_transactions_request())))
-            .unwrap(),
-    );
+    let mut request = http::Request::post(format!("http://{address}{path}"))
+        .header(http::header::CONTENT_TYPE, "application/grpc")
+        .header(http::header::TE, "trailers");
+    for (name, value) in extra_headers {
+        request = request.header(*name, *value);
+    }
+    let call = sender.send_request(request.body(Full::new(grpc_message(message))).unwrap());
     let response = tokio::time::timeout(Duration::from_secs(10), call)
         .await
-        .expect("the server must end the call when its deadline passes")
+        .expect("the response headers must come within 10 s")
         .unwrap();
     tonic::Status::from_header_map(response.headers())
-        .map_or(tonic::Code::Ok, |status| status.code())
 }
 
 /// Encodes `message` as one uncompressed gRPC message.
