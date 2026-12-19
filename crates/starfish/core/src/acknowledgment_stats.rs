@@ -18,12 +18,14 @@
 //! soon enough nearly every time. Both counts come from the headers this node
 //! accepts. What is left out stays pending for our later blocks.
 //!
-//! Our own transactions can be checked last the same way: if the voters
-//! expected to hold them and every pending acknowledgment not left out weigh
-//! less than a quorum, they wait for a later block, and every voter holds the
-//! leader block's empty payload without receiving it. Pending acknowledgments
-//! past the per-block cap count too, though the block does not carry them.
-//! Nothing is left out while all voters together weigh less than a quorum.
+//! Our own transactions can be checked last. A voter is expected to hold them
+//! unless enough of its votes on our recent leader blocks reported them
+//! missing. If the voters expected to hold them and every pending
+//! acknowledgment not left out weigh less than a quorum, they wait for a later
+//! block, and every voter holds the leader block's empty payload without
+//! receiving it. Pending acknowledgments past the per-block cap count too,
+//! though the block does not carry them. Nothing is left out while all voters
+//! together weigh less than a quorum.
 
 use std::collections::BTreeSet;
 
@@ -46,6 +48,12 @@ const ACK_STATS_HALVING_ROUNDS: Round = 400;
 pub(crate) const ACK_STATS_MIN_SAMPLES: u32 = 8;
 /// Share of samples, in percent, that must be on time.
 const ACK_STATS_ON_TIME_PERCENT: u32 = 95;
+/// Our leader blocks proposed with transactions waiting between halvings of
+/// the vote counts.
+const OWN_TRANSACTIONS_HALVING_LEADER_BLOCKS: u32 = 128;
+/// Share of a voter's votes, in percent, that must report our transactions
+/// missing for the voter to count as lacking them.
+const OWN_TRANSACTIONS_LACKED_PERCENT: u32 = 5;
 
 /// What our leader block leaves for later blocks.
 #[derive(Debug, Default)]
@@ -56,8 +64,9 @@ pub(crate) struct Deferred {
     pub(crate) own_transactions: bool,
 }
 
-/// How soon each voter acknowledges each author's blocks, and how often our
-/// blocks reference each voter's block of the previous round.
+/// How soon each voter acknowledges each author's blocks, how often our blocks
+/// reference each voter's block of the previous round, and how often each
+/// voter's votes on our leader blocks reported our transactions missing.
 pub(crate) struct AcknowledgmentStats {
     /// Per voter and author: how many of the voter's acknowledgments of the
     /// author's blocks came `i + 1` rounds after the block, in bucket `i`.
@@ -67,6 +76,15 @@ pub(crate) struct AcknowledgmentStats {
     /// Our blocks counted in `referenced`.
     own_blocks: u16,
     halved_at_round: Round,
+    /// Per voter: its votes on our leader blocks that carried transactions.
+    own_transactions_votes: Vec<u16>,
+    /// Per voter: those votes that reported our transactions missing.
+    own_transactions_lacked: Vec<u16>,
+    /// Rounds of our recent leader blocks that carried transactions.
+    own_transactions_rounds: BTreeSet<Round>,
+    /// Our leader blocks proposed with transactions waiting since the vote
+    /// counts were last halved.
+    leader_blocks_since_halving: u32,
 }
 
 impl AcknowledgmentStats {
@@ -76,6 +94,10 @@ impl AcknowledgmentStats {
             referenced: vec![0; committee_size],
             own_blocks: 0,
             halved_at_round: GENESIS_ROUND,
+            own_transactions_votes: vec![0; committee_size],
+            own_transactions_lacked: vec![0; committee_size],
+            own_transactions_rounds: BTreeSet::new(),
+            leader_blocks_since_halving: 0,
         }
     }
 
@@ -95,9 +117,9 @@ impl AcknowledgmentStats {
     }
 
     /// Counts an accepted `block_header`: our own block for the voters it
-    /// references, another voter's block for how soon it acknowledges each
-    /// author. Other authors' leader blocks choose their acknowledgments, so
-    /// they add no samples.
+    /// references, another voter's block for its vote on our transactions and
+    /// for how soon it acknowledges each author. Other authors' leader blocks
+    /// choose their acknowledgments, so they add no acknowledgment samples.
     pub(crate) fn record_header(
         &mut self,
         context: &Context,
@@ -116,6 +138,7 @@ impl AcknowledgmentStats {
             }
             return;
         }
+        self.record_own_transactions_vote(context, block_header);
         // A block after a skipped round, or at the cap, acknowledges some refs
         // later than their data arrived.
         let acknowledgments = block_header.acknowledgments();
@@ -243,12 +266,71 @@ impl AcknowledgmentStats {
             }
         }
         if check_own_transactions {
-            // Voting at the next round, a voter holds our block's transactions
-            // if it acknowledges our blocks within one round.
-            let holders = holders(&|voter| self.acknowledges_within(voter, context.own_index, 1));
+            let holders = holders(&|voter| self.holds_own_transactions(voter));
             deferred.own_transactions = weight_of(&voters.intersection(&holders)) < quorum;
         }
         deferred
+    }
+
+    /// Counts our leader block at `round`, proposed with transactions waiting;
+    /// `carried` tells whether it carries them. Halves the vote counts once
+    /// per `OWN_TRANSACTIONS_HALVING_LEADER_BLOCKS` such blocks.
+    pub(crate) fn record_own_leader_block(
+        &mut self,
+        context: &Context,
+        round: Round,
+        carried: bool,
+    ) {
+        // A block without our transactions gets no votes on them, so the
+        // halvings it counts toward are what brings a voter back below
+        // `ACK_STATS_MIN_SAMPLES`.
+        self.leader_blocks_since_halving += 1;
+        if self.leader_blocks_since_halving >= OWN_TRANSACTIONS_HALVING_LEADER_BLOCKS {
+            self.own_transactions_votes
+                .iter_mut()
+                .chain(&mut self.own_transactions_lacked)
+                .for_each(|count| *count /= 2);
+            self.leader_blocks_since_halving = 0;
+        }
+        let min_round = round.saturating_sub(context.protocol_config.gc_depth());
+        self.own_transactions_rounds = self.own_transactions_rounds.split_off(&min_round);
+        if carried {
+            self.own_transactions_rounds.insert(round);
+        }
+    }
+
+    /// Counts `block_header` as its author's vote on our transactions if it
+    /// votes on one of our leader blocks that carried them.
+    fn record_own_transactions_vote(
+        &mut self,
+        context: &Context,
+        block_header: &VerifiedBlockHeader,
+    ) {
+        let Some(strong_vote) = block_header.strong_vote() else {
+            return;
+        };
+        let leader_round = block_header.round().saturating_sub(1);
+        if strong_vote.leader_authority != context.own_index
+            || !self.own_transactions_rounds.contains(&leader_round)
+        {
+            return;
+        }
+        let voter = block_header.author();
+        let votes = &mut self.own_transactions_votes[voter];
+        *votes = votes.saturating_add(1);
+        if strong_vote.missing.contains(context.own_index) {
+            let lacked = &mut self.own_transactions_lacked[voter];
+            *lacked = lacked.saturating_add(1);
+        }
+    }
+
+    /// Whether fewer than `OWN_TRANSACTIONS_LACKED_PERCENT` of `voter`'s votes
+    /// on our leader blocks reported our transactions missing, or there are
+    /// fewer than `ACK_STATS_MIN_SAMPLES` of them.
+    fn holds_own_transactions(&self, voter: AuthorityIndex) -> bool {
+        let votes = u32::from(self.own_transactions_votes[voter]);
+        let lacked = u32::from(self.own_transactions_lacked[voter]);
+        votes < ACK_STATS_MIN_SAMPLES || lacked * 100 < votes * OWN_TRANSACTIONS_LACKED_PERCENT
     }
 
     /// Replaces the samples of `voter` acknowledging `author` with
@@ -273,6 +355,25 @@ impl AcknowledgmentStats {
             .map(|&count| u32::from(count))
             .sum()
     }
+
+    /// Replaces `voter`'s votes on our transactions with `votes` votes, of
+    /// which `lacked` reported them missing.
+    #[cfg(test)]
+    pub(crate) fn set_own_transactions_votes(
+        &mut self,
+        voter: AuthorityIndex,
+        votes: u16,
+        lacked: u16,
+    ) {
+        self.own_transactions_votes[voter] = votes;
+        self.own_transactions_lacked[voter] = lacked;
+    }
+
+    /// Number of `voter`'s votes on our transactions.
+    #[cfg(test)]
+    pub(crate) fn own_transactions_votes(&self, voter: AuthorityIndex) -> u32 {
+        u32::from(self.own_transactions_votes[voter])
+    }
 }
 
 #[cfg(test)]
@@ -282,7 +383,7 @@ mod test {
     use starfish_config::Stake;
 
     use super::*;
-    use crate::block_header::TestBlockHeader;
+    use crate::block_header::{StrongVote, TestBlockHeader, TestBlockHeaderVersion};
 
     /// 4-authority context with StarfishSpeed on and gc depth 20; adaptive
     /// acknowledgments are on by default.
@@ -556,18 +657,24 @@ mod test {
                 .to_defer(&context, 10, &BTreeSet::new(), check_own_transactions)
                 .own_transactions
         };
-        // Without history every voter counts as on time.
+        // Without votes every voter counts as holding our transactions.
         assert!(!own_transactions_deferred(&stats, true));
 
-        // Voter 1 alone lacking our transactions at the next round leaves 3 of
-        // 4 stake.
-        stats.set_acknowledgment_depth(1.into(), 0.into(), 2);
+        // Voter 1 alone lacking them, in 1 of its 20 votes, leaves 3 of 4
+        // stake.
+        stats.set_own_transactions_votes(1.into(), 20, 1);
         assert!(!own_transactions_deferred(&stats, true));
 
         // Voters 1 and 2 lacking them leave 2 of 4 stake.
-        stats.set_acknowledgment_depth(2.into(), 0.into(), 2);
+        stats.set_own_transactions_votes(2.into(), 20, 1);
         assert!(own_transactions_deferred(&stats, true));
         assert!(!own_transactions_deferred(&stats, false));
+
+        // 1 of 21 votes is below the share, and 7 votes are too few.
+        stats.set_own_transactions_votes(2.into(), 21, 1);
+        assert!(!own_transactions_deferred(&stats, true));
+        stats.set_own_transactions_votes(2.into(), 7, 7);
+        assert!(!own_transactions_deferred(&stats, true));
     }
 
     #[tokio::test]
@@ -578,9 +685,66 @@ mod test {
         // Either alone leaves 3 of 4 stake, both together 2: the
         // acknowledgment is kept and our transactions are left out.
         stats.set_acknowledgment_depth(1.into(), 3.into(), 4);
-        stats.set_acknowledgment_depth(2.into(), 0.into(), 2);
+        stats.set_own_transactions_votes(2.into(), 8, 8);
         let deferred = stats.to_defer(&context, 10, &BTreeSet::from([block_ref(9, 3)]), true);
         assert!(deferred.acknowledgments.is_empty());
         assert!(deferred.own_transactions);
+    }
+
+    #[tokio::test]
+    async fn votes_counted_for_own_leader_blocks_that_carried_transactions() {
+        let context = adaptive_ack_context();
+        let mut stats = AcknowledgmentStats::new(4);
+        let vote = |round, voter: u8, leader: u8, missing: &[u8]| {
+            let mut strong_vote = StrongVote {
+                leader_authority: leader.into(),
+                ..Default::default()
+            };
+            for &author in missing {
+                strong_vote.missing.insert(author.into());
+            }
+            VerifiedBlockHeader::new_for_test(
+                TestBlockHeader::new(round, voter)
+                    .set_version(TestBlockHeaderVersion::V2)
+                    .set_strong_vote(Some(strong_vote))
+                    .build(),
+            )
+        };
+        // Our leader block at round 10 carried transactions; the one at round
+        // 14 left them out.
+        stats.record_own_leader_block(&context, 10, true);
+        stats.record_own_leader_block(&context, 14, false);
+
+        // Voter 1 holds them, voter 2 lacks them, and voter 3 votes on another
+        // leader.
+        stats.record_header(&context, &vote(11, 1, 0, &[]), false);
+        stats.record_header(&context, &vote(11, 2, 0, &[0]), false);
+        stats.record_header(&context, &vote(11, 3, 1, &[0]), false);
+        // A vote on the block without transactions adds nothing.
+        stats.record_header(&context, &vote(15, 1, 0, &[]), false);
+        assert_eq!(stats.own_transactions_votes, vec![0, 1, 1, 0]);
+        assert_eq!(stats.own_transactions_lacked, vec![0, 0, 1, 0]);
+    }
+
+    #[tokio::test]
+    async fn leader_carries_own_transactions_again_once_votes_are_halved() {
+        let context = adaptive_ack_context();
+        let mut stats = AcknowledgmentStats::new(4);
+        let own_transactions_deferred = |stats: &AcknowledgmentStats| {
+            stats
+                .to_defer(&context, 10, &BTreeSet::new(), true)
+                .own_transactions
+        };
+        stats.set_own_transactions_votes(1.into(), 8, 8);
+        stats.set_own_transactions_votes(2.into(), 8, 8);
+
+        // Leader blocks that leave our transactions out get no votes on them,
+        // and the last of them halves the counts below the minimum.
+        for round in 1..OWN_TRANSACTIONS_HALVING_LEADER_BLOCKS {
+            stats.record_own_leader_block(&context, round, false);
+        }
+        assert!(own_transactions_deferred(&stats));
+        stats.record_own_leader_block(&context, OWN_TRANSACTIONS_HALVING_LEADER_BLOCKS, false);
+        assert!(!own_transactions_deferred(&stats));
     }
 }

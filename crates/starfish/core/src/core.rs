@@ -1133,6 +1133,13 @@ impl Core {
             let (transactions, ack_transactions, _limit_reached) = self.transaction_consumer.next();
             (transactions, Some(ack_transactions))
         };
+        if adaptive_own_transactions {
+            self.acknowledgment_stats.record_own_leader_block(
+                &self.context,
+                round,
+                !transactions.is_empty(),
+            );
+        }
         // Serialize the transaction
         let serialized_transactions = Transaction::serialize(&transactions)
             .expect("We should expect correct serialization for transactions");
@@ -4477,9 +4484,9 @@ mod test {
         }
 
         // Before the leader of round 3 proposes, give it a transaction and
-        // make its statistics show two voters acknowledging its blocks 2
-        // rounds late, so it expects them to lack its round-3 transactions
-        // when voting at round 4.
+        // make its statistics show two voters reporting its transactions
+        // missing in every vote, so it expects them to lack its round-3
+        // transactions when voting at round 4.
         let leader = cores[0].core.leader(3);
         let leader_fixture = &mut cores[leader.value()];
         let _included = leader_fixture
@@ -4492,7 +4499,11 @@ mod test {
             leader_fixture
                 .core
                 .acknowledgment_stats
-                .set_acknowledgment_depth(voter, leader, 2);
+                .set_own_transactions_votes(
+                    voter,
+                    ACK_STATS_MIN_SAMPLES as u16,
+                    ACK_STATS_MIN_SAMPLES as u16,
+                );
         }
         last_round_blocks = gossip_one_round(
             &mut cores,
@@ -4541,7 +4552,7 @@ mod test {
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn leader_blocks_keep_own_transactions_voters_acknowledge_next_round() {
+    async fn leader_blocks_keep_own_transactions_voters_hold() {
         let (mut context, _) = Context::new_for_test(4);
         context
             .parameters
@@ -4560,20 +4571,25 @@ mod test {
                 .get()
         };
         // Only authority 0 has transactions, and every voter receives its
-        // blocks within the round, so they acknowledge them at the next round.
+        // blocks within the round, so no vote reports them missing.
         let mut last_round_blocks = Vec::new();
-        let mut kept_with_samples = 0;
-        for round in 1..=40 {
-            if round == 21 {
-                for (voter, _) in cores[0].core.context.committee.authorities() {
-                    if voter != author {
-                        assert!(
-                            cores[0].core.acknowledgment_stats.samples(voter, author)
-                                >= ACK_STATS_MIN_SAMPLES
-                        );
-                    }
-                }
-                kept_with_samples = own_transactions(&cores, "kept");
+        let mut kept_with_samples = None;
+        for round in 1..=60 {
+            let enough_votes = cores[0]
+                .core
+                .context
+                .committee
+                .authorities()
+                .filter(|(voter, _)| *voter != author)
+                .all(|(voter, _)| {
+                    cores[0]
+                        .core
+                        .acknowledgment_stats
+                        .own_transactions_votes(voter)
+                        >= ACK_STATS_MIN_SAMPLES
+                });
+            if kept_with_samples.is_none() && enough_votes {
+                kept_with_samples = Some(own_transactions(&cores, "kept"));
             }
             let _included = cores[0]
                 .transaction_client
@@ -4589,6 +4605,7 @@ mod test {
             )
             .await;
         }
+        let kept_with_samples = kept_with_samples.expect("every voter should have enough votes");
         assert!(own_transactions(&cores, "kept") > kept_with_samples);
         assert_eq!(own_transactions(&cores, "deferred"), 0);
     }
