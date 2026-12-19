@@ -16,7 +16,7 @@ use std::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-use iota_sdk_types::Owner;
+use iota_sdk_types::{ObjectId, Owner};
 use iota_types::{
     messages_checkpoint::CheckpointSequenceNumber,
     object::Object,
@@ -40,10 +40,9 @@ use super::{
     schema::{
         AccountKeyIndexKey, CURRENT_DB_VERSION, CoinIndexInfo, CoinIndexKey, DisplayIndexInfo,
         DisplayIndexKey, IndexGroup, IndexStoreTables, MetadataInfo, OwnerIndexInfo, OwnerIndexKey,
-        is_dynamic_field, is_smart_account, merge_coin_into, merge_display_into,
-        try_create_account_key, try_create_coin_index_info,
-        try_create_display_index_info_from_object, try_create_package_version_info,
-        try_create_regulated_coin_info,
+        is_dynamic_field, is_smart_account, merge_coin_into, try_create_account_key,
+        try_create_coin_index_info, try_create_display_index_info_from_object,
+        try_create_package_version_info, try_create_regulated_coin_info,
     },
 };
 use crate::index_rebuild_cancellation::RebuildCancelled;
@@ -53,10 +52,11 @@ use crate::index_rebuild_cancellation::RebuildCancelled;
 /// so the rows are written once every partition has been indexed.
 type CoinMetadata = Mutex<HashMap<CoinIndexKey, CoinIndexInfo>>;
 
-/// The display templates of the `Display<T>` objects seen so far. Rare and
-/// spread across partitions, so they are merged latest-version-wins and
-/// written once every partition has been indexed.
-type DisplayMetadata = Mutex<HashMap<DisplayIndexKey, DisplayIndexInfo>>;
+/// The display templates of the live `Display<T>` objects seen so far, kept per
+/// object so one object of a type does not hide another. Rare and spread across
+/// partitions, so they are gathered here and written once every partition has
+/// been indexed.
+type DisplayMetadata = Mutex<HashMap<DisplayIndexKey, HashMap<ObjectId, DisplayIndexInfo>>>;
 
 /// How many `account_key` rows go into one write batch when they are written
 /// or removed outside the SST files.
@@ -356,7 +356,11 @@ impl<'a> RpcIndexesPartitionIndexer<'a> {
         // `display` is shared by both API groups, unlike `package_version`.
         if super::schema::maintains_display(self.groups) {
             if let Some((key, info)) = try_create_display_index_info_from_object(object) {
-                merge_display_into(&mut self.display_metadata.lock(), key, info);
+                self.display_metadata
+                    .lock()
+                    .entry(key)
+                    .or_default()
+                    .insert(info.object_id, info);
             }
         }
         // `account_key` is shared by both API groups, unlike `package_version`.
@@ -472,7 +476,11 @@ impl crate::par_index_live_object_set::LiveObjectIndexer for LiveSetBackfillPart
     fn index_object(&mut self, object: &Object) -> Result<(), StorageError> {
         if let Some(display_metadata) = self.display_metadata {
             if let Some((key, info)) = try_create_display_index_info_from_object(object) {
-                merge_display_into(&mut display_metadata.lock(), key, info);
+                display_metadata
+                    .lock()
+                    .entry(key)
+                    .or_default()
+                    .insert(info.object_id, info);
             }
         }
         if let Some(rows) = &mut self.account_key_rows {
@@ -513,24 +521,35 @@ fn write_coin_metadata(
 /// Writes the display templates gathered across a stream's partitions. Must
 /// run before the markers are written, so the flush that makes the build
 /// durable covers these rows.
+///
+/// The event path keeps each type's row current per checkpoint, so against a
+/// type that already has a row this fills nothing new: it only advances that
+/// row's own `Display` object to a newer live version, for a store that
+/// stopped maintaining the table (for example a binary built before it did)
+/// and so never indexed the events past the stored version. A row from a
+/// different object is the event path's current template for the type and is
+/// left as is. A type with no row yet is filled from its highest-versioned
+/// live object.
 fn write_display_metadata(
     tables: &IndexStoreTables,
     display_metadata: DisplayMetadata,
 ) -> Result<(), TypedStoreError> {
-    // The event path keeps each type's row current per checkpoint, so the seed
-    // only fills a type the table is missing, or advances the row of the same
-    // Display object to a newer version, for when the events past the stored
-    // version were pruned before this store indexed them. A stored row from a
-    // different object is the event path's latest-published template for the
-    // type; the seed never replaces it with another object's.
     let mut rows = Vec::new();
-    for (key, info) in display_metadata.into_inner() {
-        if let Some(stored) = tables.display.get(&key)? {
-            if stored.object_id != info.object_id || info.version <= stored.version {
-                continue;
-            }
+    for (key, candidates) in display_metadata.into_inner() {
+        let row = match tables.display.get(&key)? {
+            Some(stored) => candidates
+                .get(&stored.object_id)
+                .filter(|candidate| candidate.version > stored.version)
+                .cloned(),
+            // The object id breaks ties so the fill does not depend on the
+            // order the live objects were scanned in.
+            None => candidates
+                .into_values()
+                .max_by_key(|candidate| (candidate.version, candidate.object_id)),
+        };
+        if let Some(row) = row {
+            rows.push((key, row));
         }
-        rows.push((key, info));
     }
     tables.display.multi_insert(rows)
 }

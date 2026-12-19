@@ -485,9 +485,10 @@ fn is_display(struct_tag: &StructTag) -> bool {
         && struct_tag.name() == &DISPLAY_STRUCT_NAME
 }
 
-/// Keeps the display row with the highest `(version, object id)` gathered for a
-/// type so far. The object id breaks ties so the result does not depend on the
-/// order the events or live objects are merged in.
+/// Keeps the display row with the highest version gathered for a type so far,
+/// and the last one merged at an equal version. The event path merges a
+/// checkpoint's events in order, so this keeps that checkpoint's latest-emitted
+/// template for the type.
 pub(super) fn merge_display_into(
     index: &mut HashMap<DisplayIndexKey, DisplayIndexInfo>,
     key: DisplayIndexKey,
@@ -495,8 +496,7 @@ pub(super) fn merge_display_into(
 ) {
     match index.entry(key) {
         Entry::Occupied(mut occupied) => {
-            let current = occupied.get();
-            if (info.version, info.object_id) > (current.version, current.object_id) {
+            if info.version >= occupied.get().version {
                 occupied.insert(info);
             }
         }

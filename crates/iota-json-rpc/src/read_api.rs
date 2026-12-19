@@ -1104,7 +1104,6 @@ async fn get_display_fields(
             error: None,
         });
     };
-    // The Display template is a point lookup by type in the shared RPC index.
     if let Some(fields) = state.get_display_fields(&object_type)? {
         let fields = VecMap::new(
             fields
