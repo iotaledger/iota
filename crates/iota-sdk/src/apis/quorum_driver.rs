@@ -147,10 +147,9 @@ impl QuorumDriverApi {
                     .http
                     .get_transaction_block(digest, Some(options.clone()))
                     .await
+                    && poll_response.checkpoint.is_some()
                 {
-                    if poll_response.checkpoint.is_some() {
-                        return poll_response;
-                    }
+                    return poll_response;
                 }
             }
         })

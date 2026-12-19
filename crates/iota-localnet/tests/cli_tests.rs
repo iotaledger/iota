@@ -308,17 +308,16 @@ async fn wait_until_the_fullnode_syncs(rpc_port: u16) {
     let url = format!("http://127.0.0.1:{rpc_port}");
     let synced = tokio::time::timeout(Duration::from_secs(120), async {
         loop {
-            if let Ok(client) = IotaClientBuilder::default().build(&url).await {
-                if let Ok(checkpoint) = client
+            if let Ok(client) = IotaClientBuilder::default().build(&url).await
+                && let Ok(checkpoint) = client
                     .read_api()
                     .get_latest_checkpoint_sequence_number()
                     .await
-                {
-                    // Checkpoint 0 comes from the genesis blob the fullnode
-                    // already has, so only a later one is synced.
-                    if checkpoint > 0 {
-                        return;
-                    }
+            {
+                // Checkpoint 0 comes from the genesis blob the fullnode
+                // already has, so only a later one is synced.
+                if checkpoint > 0 {
+                    return;
                 }
             }
             tokio::time::sleep(Duration::from_millis(200)).await;

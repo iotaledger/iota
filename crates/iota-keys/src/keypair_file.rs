@@ -105,10 +105,10 @@ pub fn read_key(path: &PathBuf, require_secp256k1: bool) -> Result<SimpleKeypair
     }
 
     // Try hex encoded Raw key `privkey`
-    if let Ok(bytes) = Hex::decode(contents).map_err(|e| anyhow!("Error decoding hex: {e:?}")) {
-        if let Ok(key) = Secp256k1PrivateKey::from_bytes(&bytes) {
-            return Ok(SimpleKeypair::from(key));
-        }
+    if let Ok(bytes) = Hex::decode(contents).map_err(|e| anyhow!("Error decoding hex: {e:?}"))
+        && let Ok(key) = Secp256k1PrivateKey::from_bytes(&bytes)
+    {
+        return Ok(SimpleKeypair::from(key));
     }
 
     Err(anyhow!("Error decoding key from {path:?}"))
