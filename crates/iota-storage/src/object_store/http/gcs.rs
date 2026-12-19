@@ -88,9 +88,7 @@ impl fmt::Display for GoogleCloudStorage {
 #[async_trait]
 impl ObjectStoreGetExt for GoogleCloudStorage {
     async fn get_bytes(&self, location: &Path) -> Result<Bytes> {
-        let result = self.client.get(location).await?;
-        let bytes = result.bytes().await?;
-        Ok(bytes)
+        self.get_bytes_with_progress(location, &|_| {}).await
     }
 
     async fn get_bytes_with_progress(

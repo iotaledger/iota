@@ -83,9 +83,7 @@ impl fmt::Display for AmazonS3 {
 #[async_trait]
 impl ObjectStoreGetExt for AmazonS3 {
     async fn get_bytes(&self, location: &Path) -> Result<Bytes> {
-        let result = self.client.get(location).await?;
-        let bytes = result.bytes().await?;
-        Ok(bytes)
+        self.get_bytes_with_progress(location, &|_| {}).await
     }
 
     async fn get_bytes_with_progress(
