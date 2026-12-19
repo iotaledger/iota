@@ -4484,9 +4484,9 @@ mod test {
         }
 
         // Before the leader of round 3 proposes, give it a transaction and
-        // make its statistics show two voters reporting its transactions
-        // missing in every vote, so it expects them to lack its round-3
-        // transactions when voting at round 4.
+        // make its statistics show two voters blaming it for every leader
+        // block, so it expects them to lack its round-3 transactions when
+        // voting at round 4.
         let leader = cores[0].core.leader(3);
         let leader_fixture = &mut cores[leader.value()];
         let _included = leader_fixture
@@ -4571,9 +4571,9 @@ mod test {
                 .get()
         };
         // Only authority 0 has transactions, and every voter receives its
-        // blocks within the round, so no vote reports them missing.
+        // blocks within the round, so no voter blames it.
         let mut last_round_blocks = Vec::new();
-        let mut kept_with_samples = None;
+        let mut kept_with_enough_votes = None;
         for round in 1..=60 {
             let enough_votes = cores[0]
                 .core
@@ -4588,8 +4588,8 @@ mod test {
                         .own_transactions_votes(voter)
                         >= ACK_STATS_MIN_SAMPLES
                 });
-            if kept_with_samples.is_none() && enough_votes {
-                kept_with_samples = Some(own_transactions(&cores, "kept"));
+            if kept_with_enough_votes.is_none() && enough_votes {
+                kept_with_enough_votes = Some(own_transactions(&cores, "kept"));
             }
             let _included = cores[0]
                 .transaction_client
@@ -4605,8 +4605,9 @@ mod test {
             )
             .await;
         }
-        let kept_with_samples = kept_with_samples.expect("every voter should have enough votes");
-        assert!(own_transactions(&cores, "kept") > kept_with_samples);
+        let kept_with_enough_votes =
+            kept_with_enough_votes.expect("every voter should have enough votes");
+        assert!(own_transactions(&cores, "kept") > kept_with_enough_votes);
         assert_eq!(own_transactions(&cores, "deferred"), 0);
     }
 

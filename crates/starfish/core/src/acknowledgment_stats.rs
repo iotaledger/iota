@@ -19,8 +19,8 @@
 //! accepts. What is left out stays pending for our later blocks.
 //!
 //! Our own transactions can be checked last. A voter is expected to hold them
-//! unless enough of its votes on our recent leader blocks reported them
-//! missing. If the voters expected to hold them and every pending
+//! unless enough of its strong votes and blames on our recent leader blocks
+//! were blames naming us. If the voters expected to hold them and every pending
 //! acknowledgment not left out weigh less than a quorum, they wait for a later
 //! block, and every voter holds the leader block's empty payload without
 //! receiving it. Pending acknowledgments past the per-block cap count too,
@@ -42,17 +42,19 @@ use crate::{
 /// Acknowledgment depths counted separately; deeper ones share the last
 /// bucket.
 const ACK_DEPTH_BUCKETS: usize = 12;
-/// Clock rounds between halvings of the statistics.
+/// Clock rounds between halvings of the acknowledgment and reference counts.
 const ACK_STATS_HALVING_ROUNDS: Round = 400;
-/// Below this many samples a voter counts as on time.
+/// Below this many samples a voter counts as on time, or as holding our
+/// transactions.
 pub(crate) const ACK_STATS_MIN_SAMPLES: u32 = 8;
 /// Share of samples, in percent, that must be on time.
 const ACK_STATS_ON_TIME_PERCENT: u32 = 95;
 /// Our leader blocks proposed with transactions waiting between halvings of
 /// the vote counts.
 const OWN_TRANSACTIONS_HALVING_LEADER_BLOCKS: u32 = 128;
-/// Share of a voter's votes, in percent, that must report our transactions
-/// missing for the voter to count as lacking them.
+/// Share of a voter's strong votes and blames on our leader blocks, in
+/// percent, that must be blames naming us for the voter to count as lacking
+/// our transactions.
 const OWN_TRANSACTIONS_LACKED_PERCENT: u32 = 5;
 
 /// What our leader block leaves for later blocks.
@@ -66,7 +68,7 @@ pub(crate) struct Deferred {
 
 /// How soon each voter acknowledges each author's blocks, how often our blocks
 /// reference each voter's block of the previous round, and how often each
-/// voter's votes on our leader blocks reported our transactions missing.
+/// voter blamed us for our leader blocks.
 pub(crate) struct AcknowledgmentStats {
     /// Per voter and author: how many of the voter's acknowledgments of the
     /// author's blocks came `i + 1` rounds after the block, in bucket `i`.
@@ -75,10 +77,12 @@ pub(crate) struct AcknowledgmentStats {
     referenced: Vec<u16>,
     /// Our blocks counted in `referenced`.
     own_blocks: u16,
+    /// Clock round at which the counts above were last halved.
     halved_at_round: Round,
-    /// Per voter: its votes on our leader blocks that carried transactions.
+    /// Per voter: its strong votes and blames on our leader blocks that carried
+    /// transactions.
     own_transactions_votes: Vec<u16>,
-    /// Per voter: those votes that reported our transactions missing.
+    /// Per voter: those of them that were blames naming us.
     own_transactions_lacked: Vec<u16>,
     /// Rounds of our recent leader blocks that carried transactions.
     own_transactions_rounds: BTreeSet<Round>,
@@ -101,7 +105,8 @@ impl AcknowledgmentStats {
         }
     }
 
-    /// Halves every count once per `ACK_STATS_HALVING_ROUNDS` clock rounds.
+    /// Halves the acknowledgment and reference counts once per
+    /// `ACK_STATS_HALVING_ROUNDS` clock rounds.
     pub(crate) fn halve_if_due(&mut self, clock_round: Round) {
         if clock_round < self.halved_at_round + ACK_STATS_HALVING_ROUNDS {
             return;
@@ -117,9 +122,10 @@ impl AcknowledgmentStats {
     }
 
     /// Counts an accepted `block_header`: our own block for the voters it
-    /// references, another voter's block for its vote on our transactions and
-    /// for how soon it acknowledges each author. Other authors' leader blocks
-    /// choose their acknowledgments, so they add no acknowledgment samples.
+    /// references, another voter's block for its strong vote or blame on our
+    /// leader block and for how soon it acknowledges each author. Other
+    /// authors' leader blocks choose their acknowledgments, so they add no
+    /// acknowledgment samples.
     pub(crate) fn record_header(
         &mut self,
         context: &Context,
@@ -281,8 +287,8 @@ impl AcknowledgmentStats {
         round: Round,
         carried: bool,
     ) {
-        // A block without our transactions gets no votes on them, so the
-        // halvings it counts toward are what brings a voter back below
+        // A block without our transactions adds no samples, so the halvings
+        // it counts toward are what brings a voter back below
         // `ACK_STATS_MIN_SAMPLES`.
         self.leader_blocks_since_halving += 1;
         if self.leader_blocks_since_halving >= OWN_TRANSACTIONS_HALVING_LEADER_BLOCKS {
@@ -299,8 +305,8 @@ impl AcknowledgmentStats {
         }
     }
 
-    /// Counts `block_header` as its author's vote on our transactions if it
-    /// votes on one of our leader blocks that carried them.
+    /// Counts `block_header` if it strong-votes for or blames one of our leader
+    /// blocks that carried transactions.
     fn record_own_transactions_vote(
         &mut self,
         context: &Context,
@@ -324,9 +330,9 @@ impl AcknowledgmentStats {
         }
     }
 
-    /// Whether fewer than `OWN_TRANSACTIONS_LACKED_PERCENT` of `voter`'s votes
-    /// on our leader blocks reported our transactions missing, or there are
-    /// fewer than `ACK_STATS_MIN_SAMPLES` of them.
+    /// Whether fewer than `OWN_TRANSACTIONS_LACKED_PERCENT` of `voter`'s strong
+    /// votes and blames on our leader blocks were blames naming us, or there
+    /// are fewer than `ACK_STATS_MIN_SAMPLES` of them.
     fn holds_own_transactions(&self, voter: AuthorityIndex) -> bool {
         let votes = u32::from(self.own_transactions_votes[voter]);
         let lacked = u32::from(self.own_transactions_lacked[voter]);
@@ -356,8 +362,8 @@ impl AcknowledgmentStats {
             .sum()
     }
 
-    /// Replaces `voter`'s votes on our transactions with `votes` votes, of
-    /// which `lacked` reported them missing.
+    /// Replaces `voter`'s counts with `votes` strong votes and blames on our
+    /// leader blocks, of which `lacked` were blames naming us.
     #[cfg(test)]
     pub(crate) fn set_own_transactions_votes(
         &mut self,
@@ -369,7 +375,8 @@ impl AcknowledgmentStats {
         self.own_transactions_lacked[voter] = lacked;
     }
 
-    /// Number of `voter`'s votes on our transactions.
+    /// Number of `voter`'s strong votes and blames on our leader blocks that
+    /// carried transactions.
     #[cfg(test)]
     pub(crate) fn own_transactions_votes(&self, voter: AuthorityIndex) -> u32 {
         u32::from(self.own_transactions_votes[voter])
@@ -657,11 +664,11 @@ mod test {
                 .to_defer(&context, 10, &BTreeSet::new(), check_own_transactions)
                 .own_transactions
         };
-        // Without votes every voter counts as holding our transactions.
+        // Without samples every voter counts as holding our transactions.
         assert!(!own_transactions_deferred(&stats, true));
 
-        // Voter 1 alone lacking them, in 1 of its 20 votes, leaves 3 of 4
-        // stake.
+        // Voter 1 alone lacking them, blaming us in 1 of its 20 samples,
+        // leaves 3 of 4 stake.
         stats.set_own_transactions_votes(1.into(), 20, 1);
         assert!(!own_transactions_deferred(&stats, true));
 
@@ -670,7 +677,7 @@ mod test {
         assert!(own_transactions_deferred(&stats, true));
         assert!(!own_transactions_deferred(&stats, false));
 
-        // 1 of 21 votes is below the share, and 7 votes are too few.
+        // 1 of 21 samples is below the share, and 7 samples are too few.
         stats.set_own_transactions_votes(2.into(), 21, 1);
         assert!(!own_transactions_deferred(&stats, true));
         stats.set_own_transactions_votes(2.into(), 7, 7);
@@ -715,12 +722,12 @@ mod test {
         stats.record_own_leader_block(&context, 10, true);
         stats.record_own_leader_block(&context, 14, false);
 
-        // Voter 1 holds them, voter 2 lacks them, and voter 3 votes on another
-        // leader.
+        // Voter 1 strong-votes for our block, voter 2 blames us for it, and
+        // voter 3 blames us for another leader's block.
         stats.record_header(&context, &vote(11, 1, 0, &[]), false);
         stats.record_header(&context, &vote(11, 2, 0, &[0]), false);
         stats.record_header(&context, &vote(11, 3, 1, &[0]), false);
-        // A vote on the block without transactions adds nothing.
+        // A strong vote for the block without transactions adds nothing.
         stats.record_header(&context, &vote(15, 1, 0, &[]), false);
         assert_eq!(stats.own_transactions_votes, vec![0, 1, 1, 0]);
         assert_eq!(stats.own_transactions_lacked, vec![0, 0, 1, 0]);
@@ -738,8 +745,8 @@ mod test {
         stats.set_own_transactions_votes(1.into(), 8, 8);
         stats.set_own_transactions_votes(2.into(), 8, 8);
 
-        // Leader blocks that leave our transactions out get no votes on them,
-        // and the last of them halves the counts below the minimum.
+        // Leader blocks that leave our transactions out add no samples, and
+        // the last of them halves the counts below the minimum.
         for round in 1..OWN_TRANSACTIONS_HALVING_LEADER_BLOCKS {
             stats.record_own_leader_block(&context, round, false);
         }
