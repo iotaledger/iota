@@ -26,6 +26,7 @@
 
 use std::{
     future::Future,
+    mem::DropGuard,
     net::IpAddr,
     pin::Pin,
     sync::{
@@ -225,7 +226,9 @@ impl TallyHandle {
     /// passed to [`ItemTallyGuard::tally`], or with `Code::Ok` when it is
     /// dropped before, as when the request ends while the item runs.
     pub(crate) fn start_item_tally(&self) -> ItemTallyGuard<'_> {
-        ItemTallyGuard(Some(self))
+        ItemTallyGuard(DropGuard::new(self, |tally_handle| {
+            tally_handle.tally_item(Code::Ok);
+        }))
     }
 
     fn tally(&self, code: Code) {
@@ -237,22 +240,12 @@ impl TallyHandle {
 /// Tallies one item of a batch response once, see
 /// [`TallyHandle::start_item_tally`].
 #[must_use = "dropping the guard tallies the item at once"]
-pub(crate) struct ItemTallyGuard<'a>(Option<&'a TallyHandle>);
+pub(crate) struct ItemTallyGuard<'a>(DropGuard<&'a TallyHandle, fn(&'a TallyHandle)>);
 
 impl ItemTallyGuard<'_> {
     /// Tally the item with `code`.
-    pub(crate) fn tally(mut self, code: Code) {
-        if let Some(tally_handle) = self.0.take() {
-            tally_handle.tally_item(code);
-        }
-    }
-}
-
-impl Drop for ItemTallyGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(tally_handle) = self.0.take() {
-            tally_handle.tally_item(Code::Ok);
-        }
+    pub(crate) fn tally(self, code: Code) {
+        DropGuard::dismiss(self.0).tally_item(code);
     }
 }
 
