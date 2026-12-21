@@ -345,6 +345,9 @@ pub async fn validate_and_resolve_conflicts(
         .config
         .post_consensus_validation_readers
         .map_or_else(default_validation_readers, NonZeroUsize::get);
+    // The results of Checks #2 to #4 from picking the transactions to read
+    // ahead, by position in `transactions`.
+    let mut no_store_checks_ahead = HashMap::new();
     let mut read_ahead = if readers > 1 && saved_candidates.is_none() {
         let _scope = monitored_scope("PostConsensusValidation::ReadAhead");
         ReadAhead::new(
@@ -353,6 +356,7 @@ pub async fn validate_and_resolve_conflicts(
             previously_deferred,
             transactions,
             &mut attestors_cut_off,
+            &mut no_store_checks_ahead,
         )
         .run(
             authority_state,
@@ -550,16 +554,34 @@ pub async fn validate_and_resolve_conflicts(
             continue;
         }
 
-        // Checks #2 to #4 read no store. `ReadAhead::new` picks the
-        // transactions to read ahead with the same function.
-        let owned_inputs = match checks_reading_no_store(
-            epoch_store,
-            commit_index,
-            tx,
-            transaction,
-            attestation,
-            &mut attestors_cut_off,
-        ) {
+        // Checks #2 to #4 read no store, so the result `ReadAhead::new` got
+        // for this copy is the result here.
+        let no_store_checks = match no_store_checks_ahead.remove(&i) {
+            Some(checked) => {
+                debug_assert_eq!(
+                    checked,
+                    checks_reading_no_store(
+                        epoch_store,
+                        commit_index,
+                        tx,
+                        transaction,
+                        attestation,
+                        &mut attestors_cut_off,
+                    ),
+                    "Checks #2 to #4 should give one result per copy in a commit"
+                );
+                checked
+            }
+            None => checks_reading_no_store(
+                epoch_store,
+                commit_index,
+                tx,
+                transaction,
+                attestation,
+                &mut attestors_cut_off,
+            ),
+        };
+        let owned_inputs = match no_store_checks {
             Ok(owned_inputs) => owned_inputs,
             Err((check, e)) => {
                 if check == NoStoreCheck::AttestorCutOff {
@@ -1086,12 +1108,15 @@ impl ReadAhead {
     /// transaction picked here that it drops earlier, as the loser of an
     /// owned input is, costs only the reads. `attestors_cut_off` is the
     /// loop's, filled here when an attested copy gets that far.
+    /// `no_store_checks` gets the result of Checks #2 to #4 for every copy
+    /// they ran for, by position in the commit.
     fn new(
         epoch_store: &AuthorityPerEpochStore,
         commit_index: CommitIndex,
         previously_deferred: &PreviouslyDeferredTransactions,
         transactions: &[VerifiedSequencedConsensusTransaction],
         attestors_cut_off: &mut Option<BTreeSet<u8>>,
+        no_store_checks: &mut HashMap<usize, NoStoreChecksResult>,
     ) -> Self {
         let mut digests = HashSet::new();
         let mut picked = Vec::new();
@@ -1108,16 +1133,17 @@ impl ReadAhead {
             if digests.contains(&digest) || previously_deferred.contains_key(&digest) {
                 continue;
             }
-            if checks_reading_no_store(
+            let checked = checks_reading_no_store(
                 epoch_store,
                 commit_index,
                 tx,
                 transaction,
                 attestation,
                 attestors_cut_off,
-            )
-            .is_err()
-            {
+            );
+            let failed = checked.is_err();
+            no_store_checks.insert(i, checked);
+            if failed {
                 continue;
             }
             // Only now, so a later copy is picked when this one failed.
@@ -1236,9 +1262,12 @@ enum NoStoreCheck {
     OwnedInputs,
 }
 
-/// Runs Checks #2 to #4 for one copy of a user transaction, in order. Returns
-/// the owned inputs Check #4 lists, or the first check that failed with its
-/// error. `attestors_cut_off` is filled when an attested copy gets that far.
+/// The owned inputs Check #4 lists, or the first of Checks #2 to #4 that
+/// failed with its error.
+type NoStoreChecksResult = Result<Vec<ObjectReference>, (NoStoreCheck, IotaError)>;
+
+/// Runs Checks #2 to #4 for one copy of a user transaction, in order.
+/// `attestors_cut_off` is filled when an attested copy gets that far.
 fn checks_reading_no_store(
     epoch_store: &AuthorityPerEpochStore,
     commit_index: CommitIndex,
@@ -1246,7 +1275,7 @@ fn checks_reading_no_store(
     transaction: &TransactionEnvelope,
     attestation: Option<&Attestation>,
     attestors_cut_off: &mut Option<BTreeSet<u8>>,
-) -> Result<Vec<ObjectReference>, (NoStoreCheck, IotaError)> {
+) -> NoStoreChecksResult {
     let protocol_config = epoch_store.protocol_config();
 
     // Check #2: Structural validity.
