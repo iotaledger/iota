@@ -22,6 +22,7 @@ use crate::{
         move_package::MovePackage,
         object::{self, Object, ObjectFilter},
         stake::StakedIota,
+        timelocked_stake::TimelockedStakedIota,
         type_filter::ExactTypeFilter,
     },
 };
@@ -140,6 +141,7 @@ pub(crate) enum IOwner {
     Coin(Coin),
     CoinMetadata(CoinMetadata),
     StakedIota(StakedIota),
+    TimelockedStakedIota(TimelockedStakedIota),
     NameRegistration(NameRegistration),
 }
 

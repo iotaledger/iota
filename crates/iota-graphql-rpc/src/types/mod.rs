@@ -52,6 +52,7 @@ pub(crate) mod string_input;
 pub(crate) mod subscription;
 pub(crate) mod system_parameters;
 pub(crate) mod system_state_summary;
+pub(crate) mod timelocked_stake;
 pub(crate) mod transaction_block;
 pub(crate) mod transaction_block_effects;
 pub(crate) mod transaction_block_kind;

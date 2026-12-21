@@ -1,0 +1,397 @@
+// Copyright (c) Mysten Labs, Inc.
+// Modifications Copyright (c) 2026 IOTA Stiftung
+// SPDX-License-Identifier: Apache-2.0
+
+use async_graphql::{Context, Object, Result, ResultExt, connection::Connection};
+use iota_json_rpc_types::{
+    StakeStatus as RpcStakeStatus, TimelockedStake as RpcTimelockedStakedIota,
+};
+use iota_types::timelock::timelocked_staked_iota::TimelockedStakedIota as NativeTimelockedStakedIota;
+
+use crate::{
+    config::DEFAULT_PAGE_SIZE,
+    context_data::db_data_provider::PgManager,
+    error::Error,
+    types::{
+        balance::{self, Balance},
+        base64::Base64,
+        big_int::BigInt,
+        coin::Coin,
+        date_time::DateTime,
+        display::DisplayEntry,
+        dynamic_field::{DynamicField, DynamicFieldName},
+        epoch::Epoch,
+        iota_address::IotaAddress,
+        iota_names_registration::{NameFormat, NameRegistration},
+        move_object::{MoveObject, MoveObjectImpl},
+        move_value::MoveValue,
+        object::{self, ObjectFilter, ObjectImpl, ObjectOwner, ObjectStatus},
+        owner::OwnerImpl,
+        stake::{StakeStatus, StakedIota},
+        transaction_block::{
+            self, TransactionBlock, TransactionBlockConnection, TransactionBlockFilter,
+        },
+        type_filter::ExactTypeFilter,
+        uint53::UInt53,
+    },
+};
+
+pub(crate) enum TimelockedStakedIotaDowncastError {
+    NotATimelockedStakedIota,
+    Bcs(bcs::Error),
+}
+
+#[derive(Clone)]
+pub(crate) struct TimelockedStakedIota {
+    /// Representation of this TimelockedStakedIota as a generic Move Object.
+    pub super_: MoveObject,
+
+    /// Deserialized representation of the Move Object's contents as a
+    /// `0x3::timelocked_staking::TimelockedStakedIota`.
+    pub native: NativeTimelockedStakedIota,
+}
+
+/// Represents a `0x3::timelocked_staking::TimelockedStakedIota` Move object
+/// on-chain.
+#[Object]
+impl TimelockedStakedIota {
+    pub(crate) async fn address(&self) -> IotaAddress {
+        OwnerImpl::from(&self.super_.super_).address().await
+    }
+
+    /// Objects owned by this object, optionally `filter`-ed.
+    pub(crate) async fn objects(
+        &self,
+        ctx: &Context<'_>,
+        first: Option<u64>,
+        after: Option<object::Cursor>,
+        last: Option<u64>,
+        before: Option<object::Cursor>,
+        filter: Option<ObjectFilter>,
+    ) -> Result<Connection<String, MoveObject>> {
+        OwnerImpl::from(&self.super_.super_)
+            .objects(ctx, first, after, last, before, filter)
+            .await
+    }
+
+    /// Total balance of all coins with marker type owned by this object. If
+    /// type is not supplied, it defaults to `0x2::iota::IOTA`.
+    pub(crate) async fn balance(
+        &self,
+        ctx: &Context<'_>,
+        type_: Option<ExactTypeFilter>,
+    ) -> Result<Option<Balance>> {
+        OwnerImpl::from(&self.super_.super_)
+            .balance(ctx, type_)
+            .await
+    }
+
+    /// The balances of all coin types owned by this object.
+    pub(crate) async fn balances(
+        &self,
+        ctx: &Context<'_>,
+        first: Option<u64>,
+        after: Option<balance::Cursor>,
+        last: Option<u64>,
+        before: Option<balance::Cursor>,
+    ) -> Result<Connection<String, Balance>> {
+        OwnerImpl::from(&self.super_.super_)
+            .balances(ctx, first, after, last, before)
+            .await
+    }
+
+    /// The coin objects for this object.
+    ///
+    /// `type` is a filter on the coin's type parameter, defaulting to
+    /// `0x2::iota::IOTA`.
+    pub(crate) async fn coins(
+        &self,
+        ctx: &Context<'_>,
+        first: Option<u64>,
+        after: Option<object::Cursor>,
+        last: Option<u64>,
+        before: Option<object::Cursor>,
+        type_: Option<ExactTypeFilter>,
+    ) -> Result<Connection<String, Coin>> {
+        OwnerImpl::from(&self.super_.super_)
+            .coins(ctx, first, after, last, before, type_)
+            .await
+    }
+
+    /// The `0x3::staking_pool::StakedIota` objects owned by this object.
+    pub(crate) async fn staked_iotas(
+        &self,
+        ctx: &Context<'_>,
+        first: Option<u64>,
+        after: Option<object::Cursor>,
+        last: Option<u64>,
+        before: Option<object::Cursor>,
+    ) -> Result<Connection<String, StakedIota>> {
+        OwnerImpl::from(&self.super_.super_)
+            .staked_iotas(ctx, first, after, last, before)
+            .await
+    }
+
+    /// The name explicitly configured as the default name pointing to this
+    /// object.
+    pub(crate) async fn iota_names_default_name(
+        &self,
+        ctx: &Context<'_>,
+        format: Option<NameFormat>,
+    ) -> Result<Option<String>> {
+        OwnerImpl::from(&self.super_.super_)
+            .iota_names_default_name(ctx, format)
+            .await
+    }
+
+    /// The NameRegistration NFTs owned by this object. These grant the
+    /// owner the capability to manage the associated name.
+    pub(crate) async fn iota_names_registrations(
+        &self,
+        ctx: &Context<'_>,
+        first: Option<u64>,
+        after: Option<object::Cursor>,
+        last: Option<u64>,
+        before: Option<object::Cursor>,
+    ) -> Result<Connection<String, NameRegistration>> {
+        OwnerImpl::from(&self.super_.super_)
+            .iota_names_registrations(ctx, first, after, last, before)
+            .await
+    }
+
+    pub(crate) async fn version(&self) -> Result<UInt53> {
+        ObjectImpl(&self.super_.super_).version().await
+    }
+
+    /// The current status of the object as read from the off-chain store. The
+    /// possible states are:
+    /// - NOT_INDEXED: The object is loaded from serialized data, such as the contents of a genesis
+    ///   or system package upgrade transaction.
+    /// - INDEXED: The object is retrieved from the off-chain index and represents the most recent
+    ///   or historical state of the object.
+    pub(crate) async fn status(&self) -> ObjectStatus {
+        ObjectImpl(&self.super_.super_).status().await
+    }
+
+    /// 32-byte hash that identifies the object's contents, encoded as a Base58
+    /// string.
+    pub(crate) async fn digest(&self) -> Option<String> {
+        ObjectImpl(&self.super_.super_).digest().await
+    }
+
+    /// The owner type of this object: Immutable, Shared, Parent, Address
+    pub(crate) async fn owner(&self, ctx: &Context<'_>) -> Result<Option<ObjectOwner>> {
+        ObjectImpl(&self.super_.super_).owner(ctx).await
+    }
+
+    /// The transaction block that created this version of the object.
+    pub(crate) async fn previous_transaction_block(
+        &self,
+        ctx: &Context<'_>,
+    ) -> Result<Option<TransactionBlock>> {
+        ObjectImpl(&self.super_.super_)
+            .previous_transaction_block(ctx)
+            .await
+    }
+
+    /// The amount of IOTA we would rebate if this object gets deleted or
+    /// mutated. This number is recalculated based on the present storage
+    /// gas price.
+    pub(crate) async fn storage_rebate(&self) -> Option<BigInt> {
+        ObjectImpl(&self.super_.super_).storage_rebate().await
+    }
+
+    /// The transaction blocks that sent objects to this object.
+    #[graphql(
+        complexity = "first.or(last).unwrap_or(DEFAULT_PAGE_SIZE as u64) as usize * child_complexity"
+    )]
+    pub(crate) async fn received_transaction_blocks(
+        &self,
+        ctx: &Context<'_>,
+        first: Option<u64>,
+        after: Option<transaction_block::Cursor>,
+        last: Option<u64>,
+        before: Option<transaction_block::Cursor>,
+        filter: Option<TransactionBlockFilter>,
+    ) -> Result<TransactionBlockConnection> {
+        ObjectImpl(&self.super_.super_)
+            .received_transaction_blocks(ctx, first, after, last, before, filter)
+            .await
+    }
+
+    /// The Base64-encoded BCS serialization of the object's content.
+    pub(crate) async fn bcs(&self) -> Result<Option<Base64>> {
+        ObjectImpl(&self.super_.super_).bcs().await
+    }
+
+    /// Displays the contents of the Move object in a JSON string and through
+    /// GraphQL types. Also provides the flat representation of the type
+    /// signature, and the BCS of the corresponding data.
+    pub(crate) async fn contents(&self) -> Option<MoveValue> {
+        MoveObjectImpl(&self.super_).contents().await
+    }
+
+    /// The set of named templates defined on-chain for the type of this object,
+    /// to be handled off-chain. The server substitutes data from the object
+    /// into these templates to generate a display string per template.
+    pub(crate) async fn display(&self, ctx: &Context<'_>) -> Result<Option<Vec<DisplayEntry>>> {
+        ObjectImpl(&self.super_.super_).display(ctx).await
+    }
+
+    /// Access a dynamic field on an object using its name. Names are arbitrary
+    /// Move values whose type have `copy`, `drop`, and `store`, and are
+    /// specified using their type, and their BCS contents, Base64 encoded.
+    ///
+    /// Dynamic fields on wrapped objects can be accessed by using the same API
+    /// under the Owner type.
+    pub(crate) async fn dynamic_field(
+        &self,
+        ctx: &Context<'_>,
+        name: DynamicFieldName,
+    ) -> Result<Option<DynamicField>> {
+        OwnerImpl::from(&self.super_.super_)
+            .dynamic_field(ctx, name, Some(self.super_.root_version()))
+            .await
+    }
+
+    /// Access a dynamic object field on an object using its name. Names are
+    /// arbitrary Move values whose type have `copy`, `drop`, and `store`,
+    /// and are specified using their type, and their BCS contents, Base64
+    /// encoded. The value of a dynamic object field can also be accessed
+    /// off-chain directly via its address (e.g. using `Query.object`).
+    ///
+    /// Dynamic fields on wrapped objects can be accessed by using the same API
+    /// under the Owner type.
+    pub(crate) async fn dynamic_object_field(
+        &self,
+        ctx: &Context<'_>,
+        name: DynamicFieldName,
+    ) -> Result<Option<DynamicField>> {
+        OwnerImpl::from(&self.super_.super_)
+            .dynamic_object_field(ctx, name, Some(self.super_.root_version()))
+            .await
+    }
+
+    /// The dynamic fields and dynamic object fields on an object.
+    ///
+    /// Dynamic fields on wrapped objects can be accessed by using the same API
+    /// under the Owner type.
+    pub(crate) async fn dynamic_fields(
+        &self,
+        ctx: &Context<'_>,
+        first: Option<u64>,
+        after: Option<object::Cursor>,
+        last: Option<u64>,
+        before: Option<object::Cursor>,
+    ) -> Result<Connection<String, DynamicField>> {
+        OwnerImpl::from(&self.super_.super_)
+            .dynamic_fields(
+                ctx,
+                first,
+                after,
+                last,
+                before,
+                Some(self.super_.root_version()),
+            )
+            .await
+    }
+
+    /// A stake can be pending, active, or unstaked
+    async fn stake_status(&self, ctx: &Context<'_>) -> Result<StakeStatus> {
+        Ok(match self.rpc_stake(ctx).await.extend()?.status {
+            RpcStakeStatus::Pending => StakeStatus::Pending,
+            RpcStakeStatus::Active { .. } => StakeStatus::Active,
+            RpcStakeStatus::Unstaked => StakeStatus::Unstaked,
+        })
+    }
+
+    /// The epoch at which this stake became active.
+    async fn activated_epoch(&self, ctx: &Context<'_>) -> Result<Option<Epoch>> {
+        Epoch::query(
+            ctx,
+            Some(self.native.activation_epoch()),
+            self.super_.super_.checkpoint_viewed_at,
+        )
+        .await
+        .extend()
+    }
+
+    /// The epoch at which this object was requested to join a stake pool.
+    async fn requested_epoch(&self, ctx: &Context<'_>) -> Result<Option<Epoch>> {
+        Epoch::query(
+            ctx,
+            Some(self.native.request_epoch()),
+            self.super_.super_.checkpoint_viewed_at,
+        )
+        .await
+        .extend()
+    }
+
+    /// The object id of the validator staking pool this stake belongs to.
+    async fn pool_id(&self) -> Option<IotaAddress> {
+        Some(self.native.pool_id().into())
+    }
+
+    /// The IOTA that was initially staked.
+    async fn principal(&self) -> Option<BigInt> {
+        Some(BigInt::from(self.native.principal()))
+    }
+
+    /// The estimated reward for this stake object, calculated as:
+    ///
+    ///  principal * (initial_stake_rate / current_stake_rate - 1.0)
+    ///
+    /// Or 0, if this value is negative, where:
+    ///
+    /// - `initial_stake_rate` is the stake rate at the epoch this stake was activated at.
+    /// - `current_stake_rate` is the stake rate in the current epoch.
+    ///
+    /// This value is only available if the stake is active.
+    async fn estimated_reward(&self, ctx: &Context<'_>) -> Result<Option<BigInt>, Error> {
+        let RpcStakeStatus::Active { estimated_reward } = self.rpc_stake(ctx).await?.status else {
+            return Ok(None);
+        };
+
+        Ok(Some(BigInt::from(estimated_reward)))
+    }
+
+    /// The time at which the lock on this stake expires.
+    async fn expiration_timestamp(&self) -> Result<Option<DateTime>, Error> {
+        let timestamp_ms = i64::try_from(self.native.expiration_timestamp_ms()).map_err(|_| {
+            Error::Internal("Expiration timestamp does not fit into a DateTime".into())
+        })?;
+
+        Ok(Some(DateTime::from_ms(timestamp_ms)?))
+    }
+
+    /// The label of the timelock this stake was created from, if it has one.
+    async fn label(&self) -> Option<String> {
+        self.native.label().clone()
+    }
+}
+
+impl TimelockedStakedIota {
+    /// The JSON-RPC representation of this stake, used for the fields that
+    /// GraphQL does not compute itself.
+    async fn rpc_stake(&self, ctx: &Context<'_>) -> Result<RpcTimelockedStakedIota, Error> {
+        ctx.data_unchecked::<PgManager>()
+            .fetch_rpc_timelocked_staked_iota(self.native.clone())
+            .await
+    }
+}
+
+impl TryFrom<&MoveObject> for TimelockedStakedIota {
+    type Error = TimelockedStakedIotaDowncastError;
+
+    fn try_from(move_object: &MoveObject) -> Result<Self, Self::Error> {
+        if !move_object.native.struct_tag().is_timelocked_staked_iota() {
+            return Err(TimelockedStakedIotaDowncastError::NotATimelockedStakedIota);
+        }
+
+        Ok(Self {
+            super_: move_object.clone(),
+            native: bcs::from_bytes(move_object.native.contents())
+                .map_err(TimelockedStakedIotaDowncastError::Bcs)?,
+        })
+    }
+}
