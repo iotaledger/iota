@@ -217,7 +217,7 @@ impl HistoricalReader {
     pub async fn iter_for_range(
         &self,
         checkpoint_range: Range<CheckpointSequenceNumber>,
-    ) -> Result<impl Iterator<Item = CheckpointData>> {
+    ) -> Result<impl Iterator<Item = CheckpointData> + use<>> {
         let blobs = self
             .stream_blobs_for_range(checkpoint_range.clone())
             .await?
@@ -248,7 +248,7 @@ impl HistoricalReader {
     pub async fn iter_for_file(
         &self,
         file_path: Path,
-    ) -> Result<impl Iterator<Item = CheckpointData>> {
+    ) -> Result<impl Iterator<Item = CheckpointData> + use<>> {
         let raw_data_batch = get(&self.remote_object_store, &file_path).await?;
         make_blob_iterator(raw_data_batch)
     }
@@ -316,7 +316,7 @@ impl HistoricalReader {
     async fn get_files_for_range(
         &self,
         checkpoint_range: Range<CheckpointSequenceNumber>,
-    ) -> Result<impl Iterator<Item = FileMetadata>> {
+    ) -> Result<impl Iterator<Item = FileMetadata> + use<>> {
         let manifest = self.get_manifest().await;
 
         let latest_available_checkpoint = manifest
