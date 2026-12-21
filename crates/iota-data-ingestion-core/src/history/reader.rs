@@ -248,7 +248,7 @@ impl HistoricalReader {
     pub async fn iter_for_file(
         &self,
         file_path: Path,
-    ) -> Result<impl Iterator<Item = CheckpointData>> {
+    ) -> Result<impl Iterator<Item = CheckpointData> + use<>> {
         let raw_data_batch = get(&self.remote_object_store, &file_path).await?;
         make_blob_iterator(raw_data_batch)
     }

@@ -337,11 +337,11 @@ impl Validator {
         )
         .await
         .extend()?;
-        if let Some(epoch) = epoch {
-            if epoch.protocol_version() < PROTOCOL_VERSION_IIP8 {
-                // Pre IIP8
-                return Ok(Some(try_into_int(summary.commission_rate).extend()?));
-            }
+        if let Some(epoch) = epoch
+            && epoch.protocol_version() < PROTOCOL_VERSION_IIP8
+        {
+            // Pre IIP8
+            return Ok(Some(try_into_int(summary.commission_rate).extend()?));
         }
         Ok(Some(
             try_into_int(summary.commission_rate.max(summary.voting_power)).extend()?,

@@ -2223,19 +2223,19 @@ impl IotaProgrammableTransactionBlock {
                         return result_types;
                     };
                     for (arg, type_) in cmd.arguments.iter().zip(types) {
-                        if let (&Argument::Input(i), Some(type_)) = (arg, type_) {
-                            if let Some(x) = result_types.get_mut(i as usize) {
-                                x.replace(type_);
-                            }
+                        if let (&Argument::Input(i), Some(type_)) = (arg, type_)
+                            && let Some(x) = result_types.get_mut(i as usize)
+                        {
+                            x.replace(type_);
                         }
                     }
                 }
                 Command::SplitCoins(cmd) => {
                     for arg in &cmd.amounts {
-                        if let &Argument::Input(i) = arg {
-                            if let Some(x) = result_types.get_mut(i as usize) {
-                                x.replace(MoveTypeLayout::U64);
-                            }
+                        if let &Argument::Input(i) = arg
+                            && let Some(x) = result_types.get_mut(i as usize)
+                        {
+                            x.replace(MoveTypeLayout::U64);
                         }
                     }
                 }

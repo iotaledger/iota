@@ -575,10 +575,10 @@ impl Page<Cursor> {
             .map(|c| ("before", u64::from(c.sequence_number)));
 
         // If `after > before`, the range is empty; skip cursor validation.
-        if let (Some((_, after_seq)), Some((_, before_seq))) = (after, before) {
-            if after_seq > before_seq {
-                return Ok(None);
-            }
+        if let (Some((_, after_seq)), Some((_, before_seq))) = (after, before)
+            && after_seq > before_seq
+        {
+            return Ok(None);
         }
 
         // Since `after <= before`, it's enough to check if the smaller cursor is below
@@ -598,12 +598,12 @@ impl Page<Cursor> {
                 )));
             }
         }
-        if let Some((name, seq)) = before.or(after) {
-            if seq > hi {
-                return Err(Error::Client(format!(
-                    "`{name}` cursor (seq {seq}) is above the available range {available:?}"
-                )));
-            }
+        if let Some((name, seq)) = before.or(after)
+            && seq > hi
+        {
+            return Err(Error::Client(format!(
+                "`{name}` cursor (seq {seq}) is above the available range {available:?}"
+            )));
         }
 
         // Cursors are exclusive.
