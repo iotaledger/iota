@@ -13,10 +13,11 @@ use iota_indexer::{
     read::IndexerReader,
     store::PgIndexerStore,
 };
-use iota_json_rpc_types::Stake as RpcStakedIota;
+use iota_json_rpc_types::{Stake as RpcStakedIota, TimelockedStake as RpcTimelockedStakedIota};
 use iota_types::{
     governance::StakedIota as NativeStakedIota,
     iota_system_state::iota_system_state_summary::IotaSystemStateSummary as NativeIotaSystemStateSummary,
+    timelock::timelocked_staked_iota::TimelockedStakedIota as NativeTimelockedStakedIota,
 };
 use prometheus_filtered::Registry;
 use tokio_util::sync::CancellationToken;
@@ -147,6 +148,36 @@ impl PgManager {
         let Some(stake) = delegated_stake.stakes.pop() else {
             return Err(Error::Internal(
                 "Error fetching delegated stake. No stake in pool.".to_string(),
+            ));
+        };
+
+        Ok(stake)
+    }
+
+    /// Make a request to the RPC for its representation of the timelocked
+    /// staked iota we parsed out of the object.
+    pub(crate) async fn fetch_rpc_timelocked_staked_iota(
+        &self,
+        stake: NativeTimelockedStakedIota,
+    ) -> Result<RpcTimelockedStakedIota, Error> {
+        let governance_api = GovernanceReadApi::new(self.inner.clone());
+
+        let mut delegated_stakes = governance_api
+            .get_delegated_timelocked_stakes(vec![stake])
+            .await
+            .map_err(|e| {
+                Error::Internal(format!("Error fetching delegated timelocked stake. {e}"))
+            })?;
+
+        let Some(mut delegated_stake) = delegated_stakes.pop() else {
+            return Err(Error::Internal(
+                "Error fetching delegated timelocked stake. No pools returned.".into(),
+            ));
+        };
+
+        let Some(stake) = delegated_stake.stakes.pop() else {
+            return Err(Error::Internal(
+                "Error fetching delegated timelocked stake. No stake in pool.".into(),
             ));
         };
 

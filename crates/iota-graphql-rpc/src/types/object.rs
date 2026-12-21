@@ -53,6 +53,7 @@ use crate::{
         move_package::MovePackage,
         owner::{Owner, OwnerImpl},
         stake::StakedIota,
+        timelocked_stake::TimelockedStakedIota,
         transaction_block::{
             self, TransactionBlock, TransactionBlockConnection, TransactionBlockFilter,
         },
@@ -305,6 +306,7 @@ pub(crate) enum IObject {
     Coin(Coin),
     CoinMetadata(CoinMetadata),
     StakedIota(StakedIota),
+    TimelockedStakedIota(TimelockedStakedIota),
 }
 
 /// `DataLoader` key for fetching an `Object` at a specific version, constrained

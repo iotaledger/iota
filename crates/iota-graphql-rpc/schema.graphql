@@ -2160,6 +2160,11 @@ type MoveObject implements IMoveObject & IObject & IOwner {
 	"""
 	asStakedIota: StakedIota
 	"""
+	Attempts to convert the Move object into a
+	`0x3::timelocked_staking::TimelockedStakedIota`.
+	"""
+	asTimelockedStakedIota: TimelockedStakedIota
+	"""
 	Attempts to convert the Move object into a `0x2::coin::CoinMetadata`.
 	"""
 	asCoinMetadata: CoinMetadata
@@ -4243,6 +4248,165 @@ type SystemParameters {
 	than `validatorLowStakeThreshold` stake.
 	"""
 	validatorLowStakeGracePeriod: BigInt
+}
+
+"""
+Represents a `0x3::timelocked_staking::TimelockedStakedIota` Move object
+on-chain.
+"""
+type TimelockedStakedIota implements IMoveObject & IObject & IOwner {
+	address: IotaAddress!
+	"""
+	Objects owned by this object, optionally `filter`-ed.
+	"""
+	objects(first: Int, after: String, last: Int, before: String, filter: ObjectFilter): MoveObjectConnection!
+	"""
+	Total balance of all coins with marker type owned by this object. If
+	type is not supplied, it defaults to `0x2::iota::IOTA`.
+	"""
+	balance(type: String): Balance
+	"""
+	The balances of all coin types owned by this object.
+	"""
+	balances(first: Int, after: String, last: Int, before: String): BalanceConnection!
+	"""
+	The coin objects for this object.
+	
+	`type` is a filter on the coin's type parameter, defaulting to
+	`0x2::iota::IOTA`.
+	"""
+	coins(first: Int, after: String, last: Int, before: String, type: String): CoinConnection!
+	"""
+	The `0x3::staking_pool::StakedIota` objects owned by this object.
+	"""
+	stakedIotas(first: Int, after: String, last: Int, before: String): StakedIotaConnection!
+	"""
+	The name explicitly configured as the default name pointing to this
+	object.
+	"""
+	iotaNamesDefaultName(format: NameFormat): String
+	"""
+	The NameRegistration NFTs owned by this object. These grant the
+	owner the capability to manage the associated name.
+	"""
+	iotaNamesRegistrations(first: Int, after: String, last: Int, before: String): NameRegistrationConnection!
+	version: UInt53!
+	"""
+	The current status of the object as read from the off-chain store. The
+	possible states are:
+	- NOT_INDEXED: The object is loaded from serialized data, such as the contents of a genesis
+	or system package upgrade transaction.
+	- INDEXED: The object is retrieved from the off-chain index and represents the most recent
+	or historical state of the object.
+	"""
+	status: ObjectKind!
+	"""
+	32-byte hash that identifies the object's contents, encoded as a Base58
+	string.
+	"""
+	digest: String
+	"""
+	The owner type of this object: Immutable, Shared, Parent, Address
+	"""
+	owner: ObjectOwner
+	"""
+	The transaction block that created this version of the object.
+	"""
+	previousTransactionBlock: TransactionBlock
+	"""
+	The amount of IOTA we would rebate if this object gets deleted or
+	mutated. This number is recalculated based on the present storage
+	gas price.
+	"""
+	storageRebate: BigInt
+	"""
+	The transaction blocks that sent objects to this object.
+	"""
+	receivedTransactionBlocks(first: Int, after: String, last: Int, before: String, filter: TransactionBlockFilter): TransactionBlockConnection!
+	"""
+	The Base64-encoded BCS serialization of the object's content.
+	"""
+	bcs: Base64
+	"""
+	Displays the contents of the Move object in a JSON string and through
+	GraphQL types. Also provides the flat representation of the type
+	signature, and the BCS of the corresponding data.
+	"""
+	contents: MoveValue
+	"""
+	The set of named templates defined on-chain for the type of this object,
+	to be handled off-chain. The server substitutes data from the object
+	into these templates to generate a display string per template.
+	"""
+	display: [DisplayEntry!]
+	"""
+	Access a dynamic field on an object using its name. Names are arbitrary
+	Move values whose type have `copy`, `drop`, and `store`, and are
+	specified using their type, and their BCS contents, Base64 encoded.
+	
+	Dynamic fields on wrapped objects can be accessed by using the same API
+	under the Owner type.
+	"""
+	dynamicField(name: DynamicFieldName!): DynamicField
+	"""
+	Access a dynamic object field on an object using its name. Names are
+	arbitrary Move values whose type have `copy`, `drop`, and `store`,
+	and are specified using their type, and their BCS contents, Base64
+	encoded. The value of a dynamic object field can also be accessed
+	off-chain directly via its address (e.g. using `Query.object`).
+	
+	Dynamic fields on wrapped objects can be accessed by using the same API
+	under the Owner type.
+	"""
+	dynamicObjectField(name: DynamicFieldName!): DynamicField
+	"""
+	The dynamic fields and dynamic object fields on an object.
+	
+	Dynamic fields on wrapped objects can be accessed by using the same API
+	under the Owner type.
+	"""
+	dynamicFields(first: Int, after: String, last: Int, before: String): DynamicFieldConnection!
+	"""
+	A stake can be pending, active, or unstaked
+	"""
+	stakeStatus: StakeStatus!
+	"""
+	The epoch at which this stake became active.
+	"""
+	activatedEpoch: Epoch
+	"""
+	The epoch at which this object was requested to join a stake pool.
+	"""
+	requestedEpoch: Epoch
+	"""
+	The object id of the validator staking pool this stake belongs to.
+	"""
+	poolId: IotaAddress
+	"""
+	The IOTA that was initially staked.
+	"""
+	principal: BigInt
+	"""
+	The estimated reward for this stake object, calculated as:
+	
+	principal * (initial_stake_rate / current_stake_rate - 1.0)
+	
+	Or 0, if this value is negative, where:
+	
+	- `initial_stake_rate` is the stake rate at the epoch this stake was activated at.
+	- `current_stake_rate` is the stake rate in the current epoch.
+	
+	This value is only available if the stake is active.
+	"""
+	estimatedReward: BigInt
+	"""
+	The time at which the lock on this stake expires.
+	"""
+	expirationTimestamp: DateTime
+	"""
+	The label of the timelock this stake was created from, if it has one.
+	"""
+	label: String
 }
 
 """

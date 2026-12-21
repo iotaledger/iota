@@ -26,6 +26,7 @@ use crate::{
         object::{self, Object, ObjectFilter, ObjectImpl, ObjectLookup, ObjectOwner, ObjectStatus},
         owner::OwnerImpl,
         stake::{StakedIota, StakedIotaDowncastError},
+        timelocked_stake::{TimelockedStakedIota, TimelockedStakedIotaDowncastError},
         transaction_block::{
             self, TransactionBlock, TransactionBlockConnection, TransactionBlockFilter,
         },
@@ -110,6 +111,7 @@ pub(crate) enum IMoveObject {
     Coin(Coin),
     CoinMetadata(CoinMetadata),
     StakedIota(StakedIota),
+    TimelockedStakedIota(TimelockedStakedIota),
     NameRegistration(NameRegistration),
 }
 
@@ -369,6 +371,19 @@ impl MoveObject {
             Err(StakedIotaDowncastError::NotAStakedIota) => Ok(None),
             Err(StakedIotaDowncastError::Bcs(e)) => Err(Error::Internal(format!(
                 "Failed to deserialize StakedIota: {e}"
+            )))
+            .extend(),
+        }
+    }
+
+    /// Attempts to convert the Move object into a
+    /// `0x3::timelocked_staking::TimelockedStakedIota`.
+    async fn as_timelocked_staked_iota(&self) -> Result<Option<TimelockedStakedIota>> {
+        match TimelockedStakedIota::try_from(self) {
+            Ok(stake) => Ok(Some(stake)),
+            Err(TimelockedStakedIotaDowncastError::NotATimelockedStakedIota) => Ok(None),
+            Err(TimelockedStakedIotaDowncastError::Bcs(e)) => Err(Error::Internal(format!(
+                "Failed to deserialize TimelockedStakedIota: {e}"
             )))
             .extend(),
         }
