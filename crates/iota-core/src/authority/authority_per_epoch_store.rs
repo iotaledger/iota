@@ -1072,6 +1072,7 @@ pub struct AuthorityEpochTables {
     /// Entries in this table can be garbage collected whenever we can prove
     /// that we won't receive another handle_consensus_transaction call for
     /// the given digest. This probably means at epoch change.
+    #[default_options_override_fn = "consensus_message_processed_table_default_config"]
     consensus_message_processed: DBMap<SequencedConsensusTransactionKey, bool>,
 
     /// The post-consensus validation decision of every candidate of a
@@ -1275,7 +1276,8 @@ fn signed_transactions_table_default_config() -> DBOptions {
         .optimize_for_large_values_no_scan(1 << 10)
 }
 
-fn owned_object_locked_transactions_table_default_config() -> DBOptions {
+/// The lock table's options without its memtable filter.
+fn owned_object_locked_transactions_table_base_config() -> DBOptions {
     DBOptions {
         options: default_db_options()
             .optimize_for_write_throughput()
@@ -1285,16 +1287,34 @@ fn owned_object_locked_transactions_table_default_config() -> DBOptions {
     }
 }
 
+fn owned_object_locked_transactions_table_default_config() -> DBOptions {
+    with_memtable_whole_key_filtering(owned_object_locked_transactions_table_base_config())
+}
+
+fn consensus_message_processed_table_default_config() -> DBOptions {
+    with_memtable_whole_key_filtering(default_db_options())
+}
+
+/// Adds a memtable bloom filter over whole keys. Its size comes from the
+/// memtable prefix bloom ratio, which `default_db_options` sets.
+fn with_memtable_whole_key_filtering(mut config: DBOptions) -> DBOptions {
+    // The consensus handler reads these tables by key for each transaction and
+    // most reads miss. Without the filter a miss searches every memtable.
+    config.options.set_memtable_whole_key_filtering(true);
+    config
+}
+
 fn pending_consensus_transactions_table_default_config() -> DBOptions {
     default_db_options()
         .optimize_for_write_throughput()
         .optimize_for_large_values_no_scan(1 << 10)
 }
 
-/// The lock table's options plus a prefix extractor over the object id, the
-/// leading [`ObjectId::LENGTH`] bytes of the serialized [`ObjectKey`].
+/// The lock table's options, without its memtable filter, plus a prefix
+/// extractor over the object id, the leading [`ObjectId::LENGTH`] bytes of the
+/// serialized [`ObjectKey`].
 fn handler_processed_objects_table_default_config() -> DBOptions {
-    owned_object_locked_transactions_table_default_config()
+    owned_object_locked_transactions_table_base_config()
         .with_fixed_prefix_extractor(ObjectId::LENGTH)
 }
 
