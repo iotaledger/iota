@@ -97,12 +97,13 @@ RE_HTML_COMMENT = re.compile(
 )
 
 RE_ROLLOUT_AFFECTED = re.compile(
-    r"^\s*Affected Crates\s*:?\s*$",
+    r"^\s*Affected Crates?\s*:?\s*$",
     re.IGNORECASE,
 )
 
+# The action may follow the header on the same line.
 RE_ROLLOUT_ACTIONS = re.compile(
-    r"^\s*Required User Actions\s*:?\s*$",
+    r"^\s*Required User Actions?\s*:?\s*(.*)$",
     re.IGNORECASE,
 )
 
@@ -438,27 +439,66 @@ def merged_prs_into(branch):
     return prs
 
 
-def branch_start(pr_number):
-    """Earliest time work landed on a PR's branch, as an ISO 8601 string.
+def pr_commits(pr_number):
+    """The commits of a PR, oldest first, as far as the API lists them."""
+    commits = []
+    # The API lists at most 250 commits of a PR.
+    for page in range(1, 4):
+        batch = github_api(
+            f"/pulls/{pr_number}/commits", {"per_page": 100, "page": page}
+        )
+        commits.extend(batch)
+        if len(batch) < 100:
+            break
+    return commits
 
-    Both the author and the committer date of the branch's first commit are
-    considered: a rebase rewrites committer dates to the time of the rebase but
-    leaves author dates alone, so the earlier of the two is the safer bound.
 
-    Returns `None` if the PR has no commits to read.
+def branch_start(commits):
+    """Earliest time work landed on the branch made of `commits`, as an ISO
+    8601 string.
+
+    Every commit is considered, because a rebase can put a commit first that
+    was written after the others. Both the author and the committer date
+    count: a rebase rewrites committer dates to the time of the rebase but
+    leaves author dates alone.
+
+    Returns `None` if there are no commits to read.
 
     """
-    commits = github_api(f"/pulls/{pr_number}/commits", {"per_page": 100})
-    if not commits:
-        return None
+    return min(
+        (
+            commit["commit"][role]["date"]
+            for commit in commits
+            for role in ("author", "committer")
+        ),
+        default=None,
+    )
 
-    # The first page starts at the base of the branch, so its first entry is the
-    # earliest commit even when the PR has more commits than the API will list.
-    first = commits[0]["commit"]
-    return min(first["author"]["date"], first["committer"]["date"])
+
+def prs_merged_as(commits):
+    """The PRs that were squashed into one of `commits`.
+
+    The number at the end of a subject is trusted only when that PR was merged
+    as this commit or, for a commit rewritten by a rebase, when the rest of the
+    subject is the PR's title.
+
+    """
+    prs = []
+    for commit in commits:
+        subject = commit["commit"]["message"].split("\n", 1)[0]
+        match = RE_PR.match(subject)
+        if not match:
+            continue
+        pr = fetch_pr(match.group(1))
+        if not pr or not pr.get("merged_at"):
+            continue
+        title = subject[: subject.rindex("(#")].strip()
+        if pr.get("merge_commit_sha") == commit["sha"] or pr["title"].strip() == title:
+            prs.append(pr)
+    return prs
 
 
-def find_sub_prs(pr_number, visited=None):
+def find_sub_prs(pr_number, visited=None, merged_by=None):
     """PR numbers merged into `pr_number`'s own branch, and so on recursively.
 
     A feature branch collects its work through PRs that target the branch itself
@@ -466,11 +506,18 @@ def find_sub_prs(pr_number, visited=None):
     commit, so those PRs leave no trace in `develop`'s history and their release
     notes have to be looked up here instead.
 
+    A branch can also carry the commits of PRs that were merged into another
+    branch, which the base branch of those PRs does not tell. They are found
+    by the PR number in the subject of the branch's own commits.
+
     Only branches of this repository are followed: PRs are matched by base
     branch name, and a fork's branch name says nothing about a branch of the
     same name here. Long-lived branches are never followed: a PR merging one
     into another branch is a sync or back-merge, and the PRs merged into it
     are not part of the feature being expanded.
+
+    `merged_by` is the time the outermost branch was merged, which no PR found
+    here can have been merged after.
 
     """
     if visited is None:
@@ -490,32 +537,41 @@ def find_sub_prs(pr_number, visited=None):
 
     visited.add(str(pr_number))
 
+    # PRs that target one another's branch and land together are marked as
+    # merged seconds apart, starting with the one at the bottom. One further
+    # up is then merged later than the PR it was merged into, so the bound is
+    # the merge of the outermost branch.
+    if merged_by is None:
+        merged_by = pr["merged_at"]
+
+    commits = pr_commits(pr_number)
+
     # Branch names are reused over time, so only count PRs merged during this
-    # branch's life: at or after the first commit landed on it, and no later
-    # than the branch itself was merged. GitHub reports all timestamps as UTC
-    # in the same format, so they can be compared as strings.
+    # branch's life: at or after the first commit landed on it. GitHub reports
+    # all timestamps as UTC in the same format, so they can be compared as
+    # strings.
+    start = branch_start(commits)
     candidates = [
         sub
         for sub in merged_prs_into(branch)
-        if str(sub["number"]) not in visited and sub["merged_at"] <= pr["merged_at"]
+        if not start or sub["merged_at"] >= start
     ]
-
-    if not candidates:
-        return []
-
-    start = branch_start(pr_number)
-    if start:
-        candidates = [sub for sub in candidates if sub["merged_at"] >= start]
+    # A PR merged into a long-lived branch has its own commit there.
+    candidates += [
+        sub
+        for sub in prs_merged_as(commits)
+        if not RE_LONG_LIVED_BRANCH.match(sub["base"]["ref"])
+    ]
 
     sub_prs = []
     for sub in candidates:
         number = str(sub["number"])
-        if number in visited:
+        if number in visited or sub["merged_at"] > merged_by:
             continue
         visited.add(number)
         PR_CACHE.setdefault(number, sub)
         sub_prs.append(number)
-        sub_prs.extend(find_sub_prs(number, visited))
+        sub_prs.extend(find_sub_prs(number, visited, merged_by))
 
     return sub_prs
 
@@ -551,6 +607,7 @@ def parse_rollout(section, crate_names):
     """Parse rollout information using the Affected Crates / Required User Actions format."""
     crates = []
     actions = {}
+    actions_without_network = []
     in_crates = False
     in_actions = False
     saw_crates_header = False
@@ -566,15 +623,18 @@ def parse_rollout(section, crate_names):
             saw_crates_header = True
             continue
 
-        if RE_ROLLOUT_ACTIONS.match(stripped):
+        match = RE_ROLLOUT_ACTIONS.match(stripped)
+        if match:
             in_actions = True
             in_crates = False
-            continue
+            stripped = match.group(1).strip()
+            if not stripped:
+                continue
 
         if in_crates:
             match = RE_ROLLOUT_CRATE_LINE.match(stripped)
             if match:
-                crate = match.group(1).strip()
+                crate = match.group(1).strip().strip("`").strip()
                 if crate:
                     crates.append(crate)
             continue
@@ -584,7 +644,13 @@ def parse_rollout(section, crate_names):
             if match:
                 network = match.group(1).lower()
                 actions[network] = match.group(2).strip()
+            else:
+                actions_without_network.append(RE_ROLLOUT_CRATE_LINE.sub(r"\1", stripped))
             continue
+
+    # An action that names no network is required on all of them.
+    if crates and not actions and actions_without_network:
+        actions = dict.fromkeys(ROLLOUT_NETWORKS, " ".join(actions_without_network))
 
     if not saw_crates_header and not actions:
         return None
