@@ -429,6 +429,21 @@ impl Object {
             .await
     }
 
+    /// The `0x3::timelocked_staking::TimelockedStakedIota` objects owned by
+    /// this object.
+    pub(crate) async fn timelocked_staked_iotas(
+        &self,
+        ctx: &Context<'_>,
+        first: Option<u64>,
+        after: Option<Cursor>,
+        last: Option<u64>,
+        before: Option<Cursor>,
+    ) -> Result<Connection<String, TimelockedStakedIota>> {
+        OwnerImpl::from(self)
+            .timelocked_staked_iotas(ctx, first, after, last, before)
+            .await
+    }
+
     /// The name explicitly configured as the default name pointing to this
     /// address.
     pub(crate) async fn iota_names_default_name(
