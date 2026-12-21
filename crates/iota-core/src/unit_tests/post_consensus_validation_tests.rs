@@ -13854,6 +13854,85 @@ async fn reading_inputs_ahead_gives_the_decisions_of_reading_them_inline() {
     assert_eq!(input_reads(&inline, "inline"), 10);
 }
 
+/// A commit with a transfer of an object locked in the quarantine, one of an
+/// object locked in the lock table, one that holds its own lock from an
+/// earlier commit and one of a free object. Validated with four readers,
+/// which look the locks of earlier commits up ahead of the loop, and with
+/// one, it gives the same drops, locks and kept transactions.
+#[tokio::test]
+async fn looking_locks_up_ahead_gives_the_decisions_of_looking_them_up_inline() {
+    let (sender, sender_key): (_, AccountPrivateKey) = get_key_pair();
+    let recipient = Address::random();
+    let objects: Vec<_> = (0..4).map(|_| ObjectId::random()).collect();
+    let gas: Vec<_> = (0..6).map(|_| ObjectId::random()).collect();
+    let ids: Vec<_> = objects.iter().chain(&gas).copied().collect();
+
+    let ahead = authority_with_readers(4, sender, &ids).await;
+    let inline = authority_with_readers(1, sender, &ids).await;
+    let reference = |id: &ObjectId| {
+        let reference = ahead.get_object(id).unwrap().object_ref();
+        assert_eq!(reference, inline.get_object(id).unwrap().object_ref());
+        reference
+    };
+    let rgp = ahead.reference_gas_price_for_testing().unwrap();
+    let transfer = |object: &ObjectId, gas: &ObjectId| {
+        make_transfer_object_transaction(
+            reference(object),
+            reference(gas),
+            sender,
+            &sender_key,
+            recipient,
+            rgp,
+        )
+    };
+
+    let quarantine_winner = transfer(&objects[0], &gas[0]);
+    let quarantine_loser = transfer(&objects[0], &gas[1]);
+    let table_winner = transfer(&objects[1], &gas[2]);
+    let table_loser = transfer(&objects[1], &gas[3]);
+    let own_lock = transfer(&objects[2], &gas[4]);
+    let free = transfer(&objects[3], &gas[5]);
+    for authority in [&ahead, &inline] {
+        let epoch_store = authority.epoch_store_for_testing();
+        seed_quarantined_lock(
+            &epoch_store,
+            reference(&objects[0]),
+            *quarantine_winner.digest(),
+        );
+        seed_persistent_lock(
+            authority,
+            &epoch_store,
+            epoch_store
+                .verify_transaction(table_winner.clone())
+                .unwrap(),
+            &[reference(&objects[1]), reference(&gas[2])],
+        );
+        seed_quarantined_lock(&epoch_store, reference(&objects[2]), *own_lock.digest());
+    }
+
+    let transactions = [
+        quarantine_loser.clone(),
+        table_loser.clone(),
+        own_lock.clone(),
+        free.clone(),
+    ];
+    let with_readers = validation_outcome(&ahead, &transactions).await;
+    let with_one = validation_outcome(&inline, &transactions).await;
+    assert_eq!(with_readers, with_one);
+    let (dropped, _, _, kept) = with_readers;
+    assert_eq!(
+        dropped
+            .iter()
+            .map(|(digest, error, _)| (*digest, error.contains("ObjectLockConflict")))
+            .collect::<Vec<_>>(),
+        [
+            (*quarantine_loser.digest(), true),
+            (*table_loser.digest(), true)
+        ]
+    );
+    assert_eq!(kept, [*own_lock.digest(), *free.digest()]);
+}
+
 /// A transaction whose owned input a transaction of an earlier commit
 /// locked is read ahead, then dropped by the lock check. Its read is counted
 /// unused and the drop carries the lock conflict, not the read's result.

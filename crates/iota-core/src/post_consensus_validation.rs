@@ -348,7 +348,10 @@ pub async fn validate_and_resolve_conflicts(
     // The results of Checks #2 to #4 from picking the transactions to read
     // ahead, by position in `transactions`.
     let mut no_store_checks_ahead = HashMap::new();
-    let mut read_ahead = if readers > 1 && saved_candidates.is_none() {
+    let ReadAheadResults {
+        checks: mut read_ahead,
+        locks_of_earlier_commits,
+    } = if readers > 1 && saved_candidates.is_none() {
         let _scope = monitored_scope("PostConsensusValidation::ReadAhead");
         ReadAhead::new(
             epoch_store,
@@ -367,7 +370,7 @@ pub async fn validate_and_resolve_conflicts(
         )
         .await
     } else {
-        HashMap::new()
+        ReadAheadResults::default()
     };
     let input_reads = &authority_state
         .metrics
@@ -503,6 +506,7 @@ pub async fn validate_and_resolve_conflicts(
                     &digest,
                     commit_index,
                     &current_commit_locks,
+                    &locks_of_earlier_commits,
                     epoch_store,
                     authority_state,
                 )? {
@@ -529,9 +533,12 @@ pub async fn validate_and_resolve_conflicts(
                 // lock held by a different tx is a consistency violation, not
                 // a conflict. (Flag off, immutable references, which are not
                 // consumed, stay in the set and weaken this invariant.)
-                if let Some(other) =
-                    find_existing_lock(obj_ref, &current_commit_locks, epoch_store)?
-                {
+                if let Some(other) = find_existing_lock(
+                    obj_ref,
+                    &current_commit_locks,
+                    &locks_of_earlier_commits,
+                    epoch_store,
+                )? {
                     if other != digest {
                         fatal!(
                             "already-executed transaction {:?} has owned input {:?} \
@@ -642,9 +649,12 @@ pub async fn validate_and_resolve_conflicts(
         // Tier 3: Persistent DB (committed data).
         let mut conflict: Option<(ObjectReference, IotaError)> = None;
         for obj_ref in &owned_inputs {
-            if let Some(locked_by) =
-                find_existing_lock(obj_ref, &current_commit_locks, epoch_store)?
-            {
+            if let Some(locked_by) = find_existing_lock(
+                obj_ref,
+                &current_commit_locks,
+                &locks_of_earlier_commits,
+                epoch_store,
+            )? {
                 // A lock held by this same transaction is its own lock from an
                 // earlier commit, not a conflict; Check #1 accepts one too.
                 // Same-commit duplicates cannot slip through here, since Check #0
@@ -694,6 +704,7 @@ pub async fn validate_and_resolve_conflicts(
                 &digest,
                 commit_index,
                 &current_commit_locks,
+                &locks_of_earlier_commits,
                 epoch_store,
                 authority_state,
             )? {
@@ -745,6 +756,7 @@ pub async fn validate_and_resolve_conflicts(
                     &digest,
                     commit_index,
                     &current_commit_locks,
+                    &locks_of_earlier_commits,
                     epoch_store,
                     authority_state,
                 )? {
@@ -1171,7 +1183,7 @@ impl ReadAhead {
         reader: &Arc<CommitIndexedReader>,
         deny_rules: &Arc<DenyRuleSet>,
         readers: usize,
-    ) -> HashMap<usize, IotaResult<ValidationAtCommit>> {
+    ) -> ReadAheadResults {
         let this = Arc::new(self);
         let others: Vec<_> = (1..readers.min(this.transactions.len()))
             .map(|_| {
@@ -1192,10 +1204,7 @@ impl ReadAhead {
                 (started, handle)
             })
             .collect();
-        let mut results: HashMap<_, _> = this
-            .read(authority_state, epoch_store, reader, deny_rules.as_ref())
-            .into_iter()
-            .collect();
+        let mut results = this.read(authority_state, epoch_store, reader, deny_rules.as_ref());
         // Every transaction is taken by now, so a reader that has not started
         // took none and would find none. Its handle completes only once a
         // thread of the blocking pool is free, so the commit does not await
@@ -1206,7 +1215,12 @@ impl ReadAhead {
                 continue;
             }
             match other.await {
-                Ok(read) => results.extend(read),
+                Ok(read) => {
+                    results.checks.extend(read.checks);
+                    results
+                        .locks_of_earlier_commits
+                        .extend(read.locks_of_earlier_commits);
+                }
                 Err(error) => {
                     if let Ok(panic) = error.try_into_panic() {
                         std::panic::resume_unwind(panic);
@@ -1217,20 +1231,29 @@ impl ReadAhead {
         results
     }
 
-    /// Takes transactions until none is left and runs Check #6 for each.
+    /// Takes transactions until none is left. For each it runs Check #6 and
+    /// looks up the locks of earlier commits.
     fn read(
         &self,
         authority_state: &AuthorityState,
         epoch_store: &Arc<AuthorityPerEpochStore>,
         reader: &CommitIndexedReader,
         deny_config: &dyn DenyRuleConfig,
-    ) -> Vec<(usize, IotaResult<ValidationAtCommit>)> {
-        let mut results = Vec::new();
+    ) -> ReadAheadResults {
+        let mut results = ReadAheadResults::default();
         while let Some((i, transaction, attested)) = self
             .transactions
             .get(self.next.fetch_add(1, Ordering::SeqCst))
         {
-            results.push((
+            for reference in lock_references_to_look_up(transaction, epoch_store.protocol_config())
+            {
+                // The loop runs a lookup that failed here again and reports
+                // the error.
+                if let Ok(lock) = lock_of_earlier_commit(&reference, epoch_store) {
+                    results.locks_of_earlier_commits.insert(reference, lock);
+                }
+            }
+            results.checks.insert(
                 *i,
                 authority_state.handle_transaction_validation_checks_at_commit(
                     reader,
@@ -1240,10 +1263,42 @@ impl ReadAhead {
                     VerifierLimitsSource::ProtocolConfig,
                     *attested,
                 ),
-            ));
+            );
         }
         results
     }
+}
+
+/// What the readers got ahead of the validation loop.
+#[derive(Default)]
+struct ReadAheadResults {
+    /// The result of Check #6, by the transaction's position in the commit.
+    checks: HashMap<usize, IotaResult<ValidationAtCommit>>,
+    /// The lock an earlier commit left on a reference, `None` for a free one.
+    /// While a commit is validated no such lock is added or released, and one
+    /// leaves the quarantine only once it is in the table, so a lookup here
+    /// is the one the loop would get.
+    locks_of_earlier_commits: HashMap<ObjectReference, Option<LockDetails>>,
+}
+
+/// The references the validation loop looks up a lock for when `transaction`
+/// reaches Check #5: its owned inputs, and where each lookup of a claim lock
+/// starts. The loop looks up any reference missing here itself.
+fn lock_references_to_look_up(
+    transaction: &VerifiedTransaction,
+    protocol_config: &ProtocolConfig,
+) -> Vec<ObjectReference> {
+    let data = transaction.data();
+    let mut references = owned_input_references(data).unwrap_or_default();
+    references.extend(claimed_address_lock(data.transaction()));
+    if protocol_config.reject_plain_signatures_for_explicit_accounts() {
+        references.extend(
+            plain_signed_addresses(data)
+                .into_iter()
+                .map(claim_lock_reference),
+        );
+    }
+    references
 }
 
 /// One of Checks #2 to #4, which read no store.
@@ -1759,6 +1814,7 @@ fn claim_lock_lookup(
     validated: &TransactionDigest,
     commit_index: CommitIndex,
     current_commit_locks: &HashMap<ObjectReference, LockDetails>,
+    locks_of_earlier_commits: &HashMap<ObjectReference, Option<LockDetails>>,
     epoch_store: &Arc<AuthorityPerEpochStore>,
     authority_state: &AuthorityState,
 ) -> IotaResult<ClaimLockLookup> {
@@ -1768,7 +1824,12 @@ fn claim_lock_lookup(
     let mut reference = claim_lock_reference(address);
     let mut failed_claims = 0;
     loop {
-        let holder = match find_existing_lock(&reference, current_commit_locks, epoch_store)? {
+        let holder = match find_existing_lock(
+            &reference,
+            current_commit_locks,
+            locks_of_earlier_commits,
+            epoch_store,
+        )? {
             Some(holder) if holder != *validated => holder,
             _ => return Ok(ClaimLockLookup::Free { reference }),
         };
@@ -1828,11 +1889,25 @@ pub(crate) fn plain_signed_addresses(transaction: &SenderSignedTransaction) -> V
 fn find_existing_lock(
     obj_ref: &ObjectReference,
     current_commit_locks: &HashMap<ObjectReference, LockDetails>,
+    locks_of_earlier_commits: &HashMap<ObjectReference, Option<LockDetails>>,
     epoch_store: &Arc<AuthorityPerEpochStore>,
 ) -> IotaResult<Option<LockDetails>> {
     if let Some(&locker) = current_commit_locks.get(obj_ref) {
         return Ok(Some(locker));
     }
+    if let Some(&lock) = locks_of_earlier_commits.get(obj_ref) {
+        return Ok(lock);
+    }
+    lock_of_earlier_commit(obj_ref, epoch_store)
+}
+
+/// The lock an earlier commit left on `obj_ref`: tiers 2 and 3 of
+/// [`find_existing_lock`]. The quarantine comes first, as a commit's locks
+/// leave it only once they are in the table.
+fn lock_of_earlier_commit(
+    obj_ref: &ObjectReference,
+    epoch_store: &AuthorityPerEpochStore,
+) -> IotaResult<Option<LockDetails>> {
     if let Some(locker) = epoch_store.get_quarantined_owned_object_lock(obj_ref) {
         return Ok(Some(locker));
     }
@@ -1862,12 +1937,20 @@ fn extract_owned_input_objects(
         });
     };
 
+    owned_input_references(transaction_data)
+}
+
+/// The `ImmOrOwnedMoveObject` input references of `transaction`; see
+/// [`extract_owned_input_objects`].
+fn owned_input_references(
+    transaction: &SenderSignedTransaction,
+) -> IotaResult<Vec<ObjectReference>> {
     // Use SenderSignedTransaction::input_objects() rather than
     // Transaction::input_objects() to also include objects coming from
     // MoveAuthenticator signatures. Those can only be immutable or shared,
     // so they widen the probe set but never the locked set. Packages are left
     // out below anyway.
-    let owned_objects = transaction_data
+    let owned_objects = transaction
         .input_objects(false)?
         .into_iter()
         .filter_map(|input| match input {
