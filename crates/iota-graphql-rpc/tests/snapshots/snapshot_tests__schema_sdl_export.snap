@@ -38,6 +38,11 @@ type Address implements IOwner {
 	"""
 	stakedIotas(first: Int, after: String, last: Int, before: String): StakedIotaConnection!
 	"""
+	The `0x3::timelocked_staking::TimelockedStakedIota` objects owned by
+	this address.
+	"""
+	timelockedStakedIotas(first: Int, after: String, last: Int, before: String): TimelockedStakedIotaConnection!
+	"""
 	The name explicitly configured as the default name pointing to this
 	address.
 	"""
@@ -492,6 +497,11 @@ type Coin implements IMoveObject & IObject & IOwner {
 	"""
 	stakedIotas(first: Int, after: String, last: Int, before: String): StakedIotaConnection!
 	"""
+	The `0x3::timelocked_staking::TimelockedStakedIota` objects owned by
+	this object.
+	"""
+	timelockedStakedIotas(first: Int, after: String, last: Int, before: String): TimelockedStakedIotaConnection!
+	"""
 	The name explicitly configured as the default name pointing to this
 	object.
 	"""
@@ -641,6 +651,11 @@ type CoinMetadata implements IMoveObject & IObject & IOwner {
 	The `0x3::staking_pool::StakedIota` objects owned by this object.
 	"""
 	stakedIotas(first: Int, after: String, last: Int, before: String): StakedIotaConnection!
+	"""
+	The `0x3::timelocked_staking::TimelockedStakedIota` objects owned by
+	this object.
+	"""
+	timelockedStakedIotas(first: Int, after: String, last: Int, before: String): TimelockedStakedIotaConnection!
 	"""
 	The name explicitly configured as the default name pointing to this
 	object.
@@ -1533,6 +1548,10 @@ interface IOwner {
 	"""
 	stakedIotas(first: Int, after: String, last: Int, before: String): StakedIotaConnection!
 	"""
+	The `0x3::timelocked_staking::TimelockedStakedIota` objects owned by this object or address.
+	"""
+	timelockedStakedIotas(first: Int, after: String, last: Int, before: String): TimelockedStakedIotaConnection!
+	"""
 	The name explicitly configured as the default name pointing to this object or address.
 	"""
 	iotaNamesDefaultName(format: NameFormat): String
@@ -2069,6 +2088,11 @@ type MoveObject implements IMoveObject & IObject & IOwner {
 	"""
 	stakedIotas(first: Int, after: String, last: Int, before: String): StakedIotaConnection!
 	"""
+	The `0x3::timelocked_staking::TimelockedStakedIota` objects owned by
+	this object.
+	"""
+	timelockedStakedIotas(first: Int, after: String, last: Int, before: String): TimelockedStakedIotaConnection!
+	"""
 	The name explicitly configured as the default name pointing to this
 	object.
 	"""
@@ -2250,6 +2274,14 @@ type MovePackage implements IObject & IOwner {
 	are immutable and cannot be owned by an address.
 	"""
 	stakedIotas(first: Int, after: String, last: Int, before: String): StakedIotaConnection!
+	"""
+	The `0x3::timelocked_staking::TimelockedStakedIota` objects owned by
+	this package.
+	
+	Note that objects owned by a package are inaccessible, because packages
+	are immutable and cannot be owned by an address.
+	"""
+	timelockedStakedIotas(first: Int, after: String, last: Int, before: String): TimelockedStakedIotaConnection!
 	"""
 	The name explicitly configured as the default name pointing to this
 	object.
@@ -2675,6 +2707,11 @@ type NameRegistration implements IMoveObject & IOwner {
 	"""
 	stakedIotas(first: Int, after: String, last: Int, before: String): StakedIotaConnection!
 	"""
+	The `0x3::timelocked_staking::TimelockedStakedIota` objects owned by
+	this object.
+	"""
+	timelockedStakedIotas(first: Int, after: String, last: Int, before: String): TimelockedStakedIotaConnection!
+	"""
 	The name explicitly configured as the default name pointing to this
 	object.
 	"""
@@ -2834,6 +2871,11 @@ type Object implements IObject & IOwner {
 	The `0x3::staking_pool::StakedIota` objects owned by this object.
 	"""
 	stakedIotas(first: Int, after: String, last: Int, before: String): StakedIotaConnection!
+	"""
+	The `0x3::timelocked_staking::TimelockedStakedIota` objects owned by
+	this object.
+	"""
+	timelockedStakedIotas(first: Int, after: String, last: Int, before: String): TimelockedStakedIotaConnection!
 	"""
 	The name explicitly configured as the default name pointing to this
 	address.
@@ -3176,6 +3218,11 @@ type Owner implements IOwner {
 	address.
 	"""
 	stakedIotas(first: Int, after: String, last: Int, before: String): StakedIotaConnection!
+	"""
+	The `0x3::timelocked_staking::TimelockedStakedIota` objects owned by
+	this object or address.
+	"""
+	timelockedStakedIotas(first: Int, after: String, last: Int, before: String): TimelockedStakedIotaConnection!
 	"""
 	The name explicitly configured as the default name pointing to this
 	object or address.
@@ -3971,6 +4018,11 @@ type StakedIota implements IMoveObject & IObject & IOwner {
 	"""
 	stakedIotas(first: Int, after: String, last: Int, before: String): StakedIotaConnection!
 	"""
+	The `0x3::timelocked_staking::TimelockedStakedIota` objects owned by
+	this object.
+	"""
+	timelockedStakedIotas(first: Int, after: String, last: Int, before: String): TimelockedStakedIotaConnection!
+	"""
 	The name explicitly configured as the default name pointing to this
 	object.
 	"""
@@ -4285,6 +4337,11 @@ type TimelockedStakedIota implements IMoveObject & IObject & IOwner {
 	"""
 	stakedIotas(first: Int, after: String, last: Int, before: String): StakedIotaConnection!
 	"""
+	The `0x3::timelocked_staking::TimelockedStakedIota` objects owned by
+	this object.
+	"""
+	timelockedStakedIotas(first: Int, after: String, last: Int, before: String): TimelockedStakedIotaConnection!
+	"""
 	The name explicitly configured as the default name pointing to this
 	object.
 	"""
@@ -4411,6 +4468,35 @@ type TimelockedStakedIota implements IMoveObject & IObject & IOwner {
 	The label of the timelock this stake was created from, if it has one.
 	"""
 	label: String
+}
+
+type TimelockedStakedIotaConnection {
+	"""
+	Information to aid in pagination.
+	"""
+	pageInfo: PageInfo!
+	"""
+	A list of edges.
+	"""
+	edges: [TimelockedStakedIotaEdge!]!
+	"""
+	A list of nodes.
+	"""
+	nodes: [TimelockedStakedIota!]!
+}
+
+"""
+An edge in a connection.
+"""
+type TimelockedStakedIotaEdge {
+	"""
+	The item at the end of the edge
+	"""
+	node: TimelockedStakedIota!
+	"""
+	A cursor for use in pagination
+	"""
+	cursor: String!
 }
 
 """

@@ -38,6 +38,7 @@ use crate::{
         object::{self, ActiveObject, Object, ObjectFilter, ObjectImpl, ObjectOwner, ObjectStatus},
         owner::OwnerImpl,
         stake::StakedIota,
+        timelocked_stake::TimelockedStakedIota,
         transaction_block::{
             self, TransactionBlock, TransactionBlockConnection, TransactionBlockFilter,
         },
@@ -276,6 +277,24 @@ impl MovePackage {
     ) -> Result<Connection<String, StakedIota>> {
         OwnerImpl::from(&self.super_)
             .staked_iotas(ctx, first, after, last, before)
+            .await
+    }
+
+    /// The `0x3::timelocked_staking::TimelockedStakedIota` objects owned by
+    /// this package.
+    ///
+    /// Note that objects owned by a package are inaccessible, because packages
+    /// are immutable and cannot be owned by an address.
+    pub(crate) async fn timelocked_staked_iotas(
+        &self,
+        ctx: &Context<'_>,
+        first: Option<u64>,
+        after: Option<object::Cursor>,
+        last: Option<u64>,
+        before: Option<object::Cursor>,
+    ) -> Result<Connection<String, TimelockedStakedIota>> {
+        OwnerImpl::from(&self.super_)
+            .timelocked_staked_iotas(ctx, first, after, last, before)
             .await
     }
 

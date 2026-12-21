@@ -6,17 +6,20 @@ use async_graphql::{Context, Object, Result, ResultExt, connection::Connection};
 use iota_json_rpc_types::{
     StakeStatus as RpcStakeStatus, TimelockedStake as RpcTimelockedStakedIota,
 };
+use iota_sdk_types::StructTag;
 use iota_types::timelock::timelocked_staked_iota::TimelockedStakedIota as NativeTimelockedStakedIota;
 
 use crate::{
     config::DEFAULT_PAGE_SIZE,
     context_data::db_data_provider::PgManager,
+    data::Db,
     error::Error,
     types::{
         balance::{self, Balance},
         base64::Base64,
         big_int::BigInt,
         coin::Coin,
+        cursor::Page,
         date_time::DateTime,
         display::DisplayEntry,
         dynamic_field::{DynamicField, DynamicFieldName},
@@ -25,7 +28,7 @@ use crate::{
         iota_names_registration::{NameFormat, NameRegistration},
         move_object::{MoveObject, MoveObjectImpl},
         move_value::MoveValue,
-        object::{self, ObjectFilter, ObjectImpl, ObjectOwner, ObjectStatus},
+        object::{self, Object, ObjectFilter, ObjectImpl, ObjectOwner, ObjectStatus},
         owner::OwnerImpl,
         stake::{StakeStatus, StakedIota},
         transaction_block::{
@@ -129,6 +132,21 @@ impl TimelockedStakedIota {
     ) -> Result<Connection<String, StakedIota>> {
         OwnerImpl::from(&self.super_.super_)
             .staked_iotas(ctx, first, after, last, before)
+            .await
+    }
+
+    /// The `0x3::timelocked_staking::TimelockedStakedIota` objects owned by
+    /// this object.
+    pub(crate) async fn timelocked_staked_iotas(
+        &self,
+        ctx: &Context<'_>,
+        first: Option<u64>,
+        after: Option<object::Cursor>,
+        last: Option<u64>,
+        before: Option<object::Cursor>,
+    ) -> Result<Connection<String, TimelockedStakedIota>> {
+        OwnerImpl::from(&self.super_.super_)
+            .timelocked_staked_iotas(ctx, first, after, last, before)
             .await
     }
 
@@ -371,6 +389,45 @@ impl TimelockedStakedIota {
 }
 
 impl TimelockedStakedIota {
+    /// Query the database for a `page` of Timelocked Staked IOTA. The page uses
+    /// the same cursor type as is used for `Object`, and is further filtered to
+    /// a particular `owner`.
+    ///
+    /// `checkpoint_viewed_at` represents the checkpoint sequence number at
+    /// which this page was queried for. Each entity returned in the
+    /// connection will inherit this checkpoint, so that when viewing that
+    /// entity's state, it will be as if it was read at the same checkpoint.
+    pub(crate) async fn paginate(
+        db: &Db,
+        page: Page<object::Cursor>,
+        owner: IotaAddress,
+        checkpoint_viewed_at: u64,
+    ) -> Result<Connection<String, TimelockedStakedIota>, Error> {
+        let type_ = StructTag::new_timelocked_staked_iota();
+
+        let filter = ObjectFilter {
+            type_: Some(type_.into()),
+            owner: Some(owner),
+            ..Default::default()
+        };
+
+        Object::paginate_subtype(db, page, filter, checkpoint_viewed_at, |object| {
+            let address = object.address;
+            let move_object = MoveObject::try_from(&object).map_err(|_| {
+                Error::Internal(format!(
+                    "Expected {address} to be a TimelockedStakedIota, but it's not a Move Object.",
+                ))
+            })?;
+
+            TimelockedStakedIota::try_from(&move_object).map_err(|_| {
+                Error::Internal(format!(
+                    "Expected {address} to be a TimelockedStakedIota, but it is not."
+                ))
+            })
+        })
+        .await
+    }
+
     /// The JSON-RPC representation of this stake, used for the fields that
     /// GraphQL does not compute itself.
     async fn rpc_stake(&self, ctx: &Context<'_>) -> Result<RpcTimelockedStakedIota, Error> {

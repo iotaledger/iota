@@ -115,6 +115,16 @@ pub(crate) struct OwnerImpl {
         desc = "The `0x3::staking_pool::StakedIota` objects owned by this object or address."
     ),
     field(
+        name = "timelocked_staked_iotas",
+        arg(name = "first", ty = "Option<u64>"),
+        arg(name = "after", ty = "Option<object::Cursor>"),
+        arg(name = "last", ty = "Option<u64>"),
+        arg(name = "before", ty = "Option<object::Cursor>"),
+        ty = "Connection<String, TimelockedStakedIota>",
+        desc = "The `0x3::timelocked_staking::TimelockedStakedIota` objects owned by this object \
+                    or address."
+    ),
+    field(
         name = "iota_names_default_name",
         arg(name = "format", ty = "Option<NameFormat>"),
         ty = "Option<String>",
@@ -224,6 +234,21 @@ impl Owner {
     ) -> Result<Connection<String, StakedIota>> {
         OwnerImpl::from(self)
             .staked_iotas(ctx, first, after, last, before)
+            .await
+    }
+
+    /// The `0x3::timelocked_staking::TimelockedStakedIota` objects owned by
+    /// this object or address.
+    pub(crate) async fn timelocked_staked_iotas(
+        &self,
+        ctx: &Context<'_>,
+        first: Option<u64>,
+        after: Option<object::Cursor>,
+        last: Option<u64>,
+        before: Option<object::Cursor>,
+    ) -> Result<Connection<String, TimelockedStakedIota>> {
+        OwnerImpl::from(self)
+            .timelocked_staked_iotas(ctx, first, after, last, before)
             .await
     }
 
@@ -428,6 +453,25 @@ impl OwnerImpl {
     ) -> Result<Connection<String, StakedIota>> {
         let page = Page::from_params(ctx.data_unchecked(), first, after, last, before)?;
         StakedIota::paginate(
+            ctx.data_unchecked(),
+            page,
+            self.address,
+            self.checkpoint_viewed_at,
+        )
+        .await
+        .extend()
+    }
+
+    pub(crate) async fn timelocked_staked_iotas(
+        &self,
+        ctx: &Context<'_>,
+        first: Option<u64>,
+        after: Option<object::Cursor>,
+        last: Option<u64>,
+        before: Option<object::Cursor>,
+    ) -> Result<Connection<String, TimelockedStakedIota>> {
+        let page = Page::from_params(ctx.data_unchecked(), first, after, last, before)?;
+        TimelockedStakedIota::paginate(
             ctx.data_unchecked(),
             page,
             self.address,
