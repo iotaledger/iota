@@ -951,9 +951,7 @@ mod checked {
     ///
     /// # Panics
     ///
-    /// Panics if `transaction_kind` is not a programmable transaction, or if
-    /// the module or function name in `authenticator_function_ref` is not a
-    /// valid Move identifier.
+    /// Panics if `transaction_kind` is not a programmable transaction.
     #[instrument(name = "tx_validate", level = "debug", skip_all)]
     fn authenticate_transaction_inner(
         temporary_store: &mut TemporaryStore<'_>,
