@@ -85,7 +85,6 @@ pub enum PrunableTable {
     TxGlobalOrder,
 
     Checkpoints,
-    PrunerCpWatermark,
     OptimisticTransactions,
     ObjectsBackwardHistory,
 }
@@ -154,9 +153,7 @@ impl PrunableTable {
             }
 
             // Checkpoint-based tables (not partitioned) - pruned by DELETE
-            PrunableTable::Checkpoints | PrunableTable::PrunerCpWatermark => {
-                PruningStrategy::ByCheckpoint
-            }
+            PrunableTable::Checkpoints => PruningStrategy::ByCheckpoint,
 
             // Transaction-based index tables (not partitioned) - pruned by DELETE
             PrunableTable::EventEmitPackage
