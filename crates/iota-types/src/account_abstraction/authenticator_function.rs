@@ -6,7 +6,7 @@ use iota_sdk_move_types::iota_framework::{
 };
 use iota_sdk_types::{
     Address, Identifier, MoveAuthenticator, ObjectDigest, ObjectId, ObjectReference, Owner,
-    StructTag, TransactionDigest, TypeTag, Version,
+    StructTag, TransactionDigest, Version,
 };
 use serde::{Deserialize, Serialize};
 
@@ -40,26 +40,6 @@ impl From<AuthenticatorFunctionRef> for Option<AuthenticatorFunctionRefV1> {
 
 pub type AuthenticatorFunctionRefV1 =
     iota_sdk_move_types::iota_framework::authenticator_function::AuthenticatorFunctionRefV1<()>;
-
-mod authenticator_function_ref_v1_ext {
-    pub trait Sealed {}
-    impl Sealed for super::AuthenticatorFunctionRefV1 {}
-}
-
-pub trait AuthenticatorFunctionRefV1Ext: Sized + authenticator_function_ref_v1_ext::Sealed {
-    fn type_(type_param: StructTag) -> StructTag;
-}
-
-impl AuthenticatorFunctionRefV1Ext for AuthenticatorFunctionRefV1 {
-    fn type_(type_param: StructTag) -> StructTag {
-        StructTag::new(
-            Address::FRAMEWORK,
-            AUTHENTICATOR_FUNCTION_MODULE_NAME,
-            AUTHENTICATOR_FUNCTION_REF_V1_STRUCT_NAME,
-            vec![TypeTag::Struct(Box::new(type_param))],
-        )
-    }
-}
 
 /// A struct used to hold AuthenticatorFunctionRef and
 /// DynamicallyLoadedObjectMetadata together, in order to pass this information

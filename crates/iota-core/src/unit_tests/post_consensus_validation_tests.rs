@@ -53,8 +53,7 @@ use iota_transaction_checks::VerifierLimitsSource;
 use iota_types::{
     IOTA_FRAMEWORK_PACKAGE_ID, IOTA_SYSTEM_STATE_OBJECT_ID,
     account_abstraction::authenticator_function::{
-        AuthenticatorFunctionRefV1, AuthenticatorFunctionRefV1Ext,
-        derive_authenticator_function_ref_v1_dynamic_field_id,
+        AuthenticatorFunctionRefV1, derive_authenticator_function_ref_v1_dynamic_field_id,
     },
     attestation::{
         Attestation, AttestationData, AttestationRecord, AttestationVerdict, AttestedTransaction,
@@ -7352,7 +7351,7 @@ fn authenticator_function_ref_field(
     };
     let field_type = DynamicFieldInfo::dynamic_field_type(
         StructTag::new_authenticator_function_ref_v1_key().into(),
-        AuthenticatorFunctionRefV1::type_(StructTag::new_gas_coin()).into(),
+        StructTag::new_authenticator_function_ref_v1(StructTag::new_gas_coin()).into(),
     );
     Object::new_move(
         MoveStruct::new(field_type.into(), version, bcs::to_bytes(&field).unwrap()).unwrap(),
@@ -11036,7 +11035,7 @@ fn authenticator_field(account: &Object, function: &str) -> Object {
     );
     let field_type = StructTag::new_dynamic_field(
         StructTag::new_authenticator_function_ref_v1_key(),
-        AuthenticatorFunctionRefV1::type_(account_type),
+        StructTag::new_authenticator_function_ref_v1(account_type),
     );
     let contents = bcs::to_bytes(&(field_id, false, value)).unwrap();
     Object::new_move(

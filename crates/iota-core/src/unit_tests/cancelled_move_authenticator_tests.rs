@@ -17,8 +17,7 @@ use iota_sdk_types::{
 use iota_types::{
     IOTA_FRAMEWORK_PACKAGE_ID,
     account_abstraction::authenticator_function::{
-        AuthenticatorFunctionRefV1, AuthenticatorFunctionRefV1Ext,
-        derive_authenticator_function_ref_v1_dynamic_field_id,
+        AuthenticatorFunctionRefV1, derive_authenticator_function_ref_v1_dynamic_field_id,
     },
     crypto::AccountPrivateKey,
     effects::TransactionEffectsAPI,
@@ -45,7 +44,7 @@ fn authenticator_function_ref_field(account: &Object) -> Object {
     let account_type = account.struct_tag().unwrap();
     let field_type = StructTag::new_dynamic_field(
         StructTag::new_authenticator_function_ref_v1_key(),
-        AuthenticatorFunctionRefV1::type_(account_type),
+        StructTag::new_authenticator_function_ref_v1(account_type),
     );
     let authenticator_function_ref = AuthenticatorFunctionRefV1::new(
         ID::new(IOTA_FRAMEWORK_PACKAGE_ID),
