@@ -33,6 +33,9 @@ use iota_sdk_crypto::{
     Signer, ed25519::Ed25519PrivateKey, secp256k1::Secp256k1PrivateKey,
     secp256r1::Secp256r1PrivateKey, simple::SimpleKeypair,
 };
+use iota_sdk_move_types::iota_framework::builtin_authenticator_functions::{
+    BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME, BUILTIN_AUTHENTICATOR_FUNCTIONS_MODULE_NAME,
+};
 use iota_sdk_types::{
     Address, Argument, ExecutionError, Identifier, MoveAuthenticatorV1, MoveLocation, ObjectId,
     ObjectReference, OwnedObjectReference, Owner, PersonalMessage, ProgrammableTransaction,
@@ -49,10 +52,7 @@ use iota_test_transaction_builder::{
 };
 use iota_types::{
     IOTA_FRAMEWORK_PACKAGE_ID,
-    account_abstraction::builtin_authenticator_functions::{
-        BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME, BUILTIN_AUTHENTICATOR_FUNCTIONS_MODULE_NAME,
-        INVALID_SIGNATURE_ERROR_CODE,
-    },
+    account_abstraction::builtin_authenticator_functions::INVALID_SIGNATURE_ERROR_CODE,
     base_types::AuthorityName,
     crypto::PublicKey,
     effects::{TransactionEffectsAPI, TransactionEffectsExt},

@@ -3,14 +3,8 @@
 
 use fastcrypto::hash::HashFunction;
 use iota_sdk_move_types::iota_framework::public_key::PublicKey;
-use iota_sdk_types::Identifier;
 
 use crate::crypto::DefaultHash;
-
-pub const BUILTIN_AUTHENTICATOR_FUNCTIONS_MODULE_NAME: Identifier =
-    Identifier::from_static("builtin_authenticator_functions");
-
-pub const BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME: &str = "builtin_authenticator_v1";
 
 /// The `#[error]` code of `builtin_authenticator_functions::EInvalidSignature`,
 /// the abort raised when the built-in authenticator rejects a signature.
