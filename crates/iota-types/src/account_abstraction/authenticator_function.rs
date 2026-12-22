@@ -5,8 +5,8 @@ use iota_sdk_move_types::iota_framework::{
     account::AuthenticatorFunctionRefV1Key, dynamic_field::Field,
 };
 use iota_sdk_types::{
-    Address, Identifier, MoveAuthenticator, ObjectDigest, ObjectId, ObjectReference, Owner,
-    StructTag, TransactionDigest, Version,
+    Address, MoveAuthenticator, ObjectDigest, ObjectId, ObjectReference, Owner, StructTag,
+    TransactionDigest, Version,
 };
 use serde::{Deserialize, Serialize};
 
@@ -17,11 +17,6 @@ use crate::{
     object::Object,
     transaction::CheckedInputObjects,
 };
-
-pub const AUTHENTICATOR_FUNCTION_MODULE_NAME: Identifier =
-    Identifier::from_static("authenticator_function");
-pub const AUTHENTICATOR_FUNCTION_REF_V1_STRUCT_NAME: Identifier =
-    Identifier::from_static("AuthenticatorFunctionRefV1");
 
 /// An enum representing different versions of AuthenticatorFunctionRef. This is
 /// used to represent the reference to an authenticator function in Move.
