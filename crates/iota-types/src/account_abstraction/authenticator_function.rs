@@ -77,21 +77,6 @@ impl AuthenticatorFunctionRefV1Ext for AuthenticatorFunctionRefV1 {
     }
 }
 
-impl TryFrom<Object> for AuthenticatorFunctionRefV1 {
-    type Error = IotaError;
-    fn try_from(object: Object) -> Result<Self, Self::Error> {
-        if let Some(o) = object.data.as_opt_struct() {
-            if AuthenticatorFunctionRefV1::is_authenticator_function_ref_v1(o.struct_tag()) {
-                return AuthenticatorFunctionRefV1::from_bcs_bytes(o.contents());
-            }
-        }
-
-        Err(IotaError::Type {
-            error: format!("Object type is not a AuthenticatorFunctionRefV1: {object:?}"),
-        })
-    }
-}
-
 /// A struct used to hold AuthenticatorFunctionRef and
 /// DynamicallyLoadedObjectMetadata together, in order to pass this information
 /// to the execution side.
