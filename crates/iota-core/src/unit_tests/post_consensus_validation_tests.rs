@@ -9072,6 +9072,66 @@ async fn deferred_transaction_lock_blocks_a_competitor_after_its_commit_flushes(
     );
 }
 
+/// A commit's flush writes its batch without the quarantine's lock. The lock
+/// a transaction of the commit took is found at every step: in the quarantine
+/// until the commit leaves it, and in the lock table from the write on.
+#[tokio::test]
+async fn lock_of_a_flushing_commit_is_found_at_every_step_of_the_flush() {
+    let (sender, key): (Address, AccountPrivateKey) = get_key_pair();
+    let [object_id, gas_id] = [ObjectId::random(), ObjectId::random()];
+    let s = setup_handler_object_state(
+        vec![
+            Object::with_id_owner_for_testing(object_id, sender),
+            Object::with_id_owner_for_testing(gas_id, sender),
+        ],
+        true,
+    )
+    .await;
+    let transaction = s.build_transfer(&object_id, &gas_id, sender, &key, Address::random());
+    let digest = *transaction.digest();
+    let inputs = [s.latest_ref(&object_id), s.latest_ref(&gas_id)];
+    assert_eq!(
+        s.process_at(1, std::slice::from_ref(&transaction))
+            .await
+            .len(),
+        1
+    );
+    s.execute(transaction);
+    let height = s
+        .checkpoint_roots()
+        .into_iter()
+        .map(|(height, _)| height)
+        .max()
+        .expect("commit 1 has a pending checkpoint");
+
+    let tables = s.epoch_store.tables().unwrap();
+    let assert_locks = |quarantined: bool, in_table: bool, step: &str| {
+        for input in &inputs {
+            assert_eq!(
+                s.epoch_store.get_quarantined_owned_object_lock(input),
+                quarantined.then_some(digest),
+                "the quarantine {step}"
+            );
+            assert_eq!(
+                tables.get_locked_transaction(input).unwrap(),
+                in_table.then_some(digest),
+                "the lock table {step}"
+            );
+        }
+    };
+    assert_locks(true, false, "before the flush");
+    s.epoch_store
+        .flush_pushed_commits_interleaved_for_testing(
+            height,
+            1,
+            &[digest],
+            || assert_locks(true, false, "once the batch is staged"),
+            || assert_locks(true, true, "once the batch is written"),
+        )
+        .unwrap();
+    assert_locks(false, true, "after the flush");
+}
+
 /// Under execution-worker congestion control with an overshoot, each commit
 /// starts from the worker debt the previous one left: from the quarantine, or
 /// from the epoch tables once that commit has flushed, aged by the rounds

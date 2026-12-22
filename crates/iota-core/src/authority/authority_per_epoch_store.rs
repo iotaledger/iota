@@ -843,6 +843,12 @@ pub struct AuthorityPerEpochStore {
     /// memory until they are proven not to have forked by a certified
     /// checkpoint.
     consensus_quarantine: RwLock<ConsensusOutputQuarantine>,
+    /// Held by a flush of the quarantine from staging its batch to removing
+    /// what the batch wrote, so no second flush stages the same data.
+    ///
+    /// Taken before the quarantine's lock. A commit push holds the
+    /// quarantine's lock already, so it only tries this one.
+    quarantine_flush_lock: Mutex<()>,
     /// Holds various data from consensus_quarantine in a more easily
     /// accessible form.
     consensus_output_cache: ConsensusOutputCache,
@@ -1654,6 +1660,7 @@ impl AuthorityPerEpochStore {
                 cached_deny_rule_proposals,
                 metrics.clone(),
             )),
+            quarantine_flush_lock: Mutex::new(()),
             parent_path: parent_path.to_path_buf(),
             db_options,
             reconfig_state_mem: RwLock::new(reconfig_state),
@@ -2421,7 +2428,7 @@ impl AuthorityPerEpochStore {
         // the commit's flush writes it and removes it from memory.
         let inserts = handler_object_state.rows_not_yet_present(&tables, upserts)?;
         // Held so a flush cannot complete this commit between the guard inside
-        // and the upserts: the flush runs under the write lock throughout.
+        // and the upserts: the flush completes commits under the write lock.
         let _quarantine = self.consensus_quarantine.read();
         handler_object_state.record_commit_fully_executed(
             index,
@@ -2781,7 +2788,7 @@ impl AuthorityPerEpochStore {
     }
 
     /// Runs `during` while holding the consensus quarantine write lock, as a
-    /// commit push or a quarantine flush does.
+    /// commit push does, and a quarantine flush while it stages its batch.
     #[cfg(test)]
     pub fn hold_consensus_quarantine_for_testing(&self, during: impl FnOnce()) {
         let _quarantine = self.consensus_quarantine.write();
@@ -2822,25 +2829,33 @@ impl AuthorityPerEpochStore {
             .collect())
     }
 
-    /// [`Self::flush_commit_through_quarantine_for_testing`] with `between`
-    /// run once the flush has completed the commit and staged its rows, and
-    /// before the batch is written, still under the quarantine write lock.
-    /// Runs only the flush part of the finalized checkpoint's handling.
+    /// [`Self::flush_pushed_commits_for_testing`] with the steps and the
+    /// locking of the flush, and code run between the steps: `after_staging`
+    /// once the batch is staged and before it is written, and `after_write`
+    /// once it is written and before its data leaves the quarantine. Neither
+    /// runs under the quarantine's lock. Runs only the flush part of the
+    /// finalized checkpoint's handling.
     #[cfg(test)]
-    pub fn flush_commit_through_quarantine_interleaved_for_testing(
+    pub fn flush_pushed_commits_interleaved_for_testing(
         &self,
-        index: CommitIndex,
-        roots: Vec<TransactionDigest>,
-        between: impl FnOnce(),
+        height: CheckpointHeight,
+        sequence: CheckpointSequenceNumber,
+        roots: &[TransactionDigest],
+        after_staging: impl FnOnce(),
+        after_write: impl FnOnce(),
     ) -> IotaResult {
-        self.push_commit_with_one_pending_checkpoint_for_testing(index, &roots)?;
-        self.build_checkpoint_for_testing(index, index, &roots);
+        self.build_checkpoint_for_testing(height, sequence, roots);
         let tables = self.tables()?;
         let mut batch = tables.signed_effects_digests.batch();
-        let mut quarantine = self.consensus_quarantine.write();
-        let flushed = quarantine.update_highest_executed_checkpoint(index, self, &mut batch)?;
-        between();
+        let _flush = self.quarantine_flush_lock.lock();
+        let staged = self
+            .consensus_quarantine
+            .write()
+            .update_highest_executed_checkpoint(sequence, self, &mut batch)?;
+        after_staging();
         batch.write()?;
+        after_write();
+        let flushed = self.consensus_quarantine.write().remove_flushed(staged);
         self.evict_flushed_commit_rows(&flushed);
         Ok(())
     }
@@ -3228,12 +3243,23 @@ impl AuthorityPerEpochStore {
 
         let seq = checkpoint.sequence_number();
 
-        let mut quarantine = self.consensus_quarantine.write();
-        let flushed = quarantine.update_highest_executed_checkpoint(seq, self, &mut batch)?;
+        // The quarantine's lock is not held while the batch is written, so
+        // the quarantine's readers do not wait for the write. What the batch
+        // writes stays in the quarantine until it is in the tables, so a read
+        // that asks the quarantine first and the tables second finds it.
+        let _flush = self.quarantine_flush_lock.lock();
+        // The write lock: staging completes the commits the execution watcher
+        // has not completed, and the watcher keeps that out with the read
+        // lock.
+        let staged = self
+            .consensus_quarantine
+            .write()
+            .update_highest_executed_checkpoint(seq, self, &mut batch)?;
         // No fsync: the write-then-evict order below, and the order against the
         // effects the rows were derived from, hold across a process crash
         // only; see the `handler_object_state` module docs.
         batch.write()?;
+        let flushed = self.consensus_quarantine.write().remove_flushed(staged);
         // Evict only after the corresponding entries are flushed to disk.
         self.evict_flushed_commit_rows(&flushed);
 

@@ -3239,6 +3239,55 @@ mod handler_object_state_storage {
         assert_highest(&reopened, 4);
     }
 
+    /// A commit pushed while a flush has staged its batch does not flush,
+    /// even with data due: the running flush removes exactly what it staged,
+    /// and the next flush writes the pushed commit.
+    #[tokio::test]
+    async fn commit_pushed_during_a_flush_is_flushed_by_the_next_one() {
+        let authority = TestAuthorityBuilder::new().build().await;
+        let store = authority.epoch_store_for_testing().clone();
+        let resume_point = |store: &AuthorityPerEpochStore| {
+            store
+                .tables()
+                .unwrap()
+                .get_last_consensus_index()
+                .unwrap()
+                .map(|index| index.sub_dag_index)
+        };
+        for index in [1, 2] {
+            store.assign_commit_to_transactions(index, vec![]);
+        }
+        store
+            .push_commit_with_one_pending_checkpoint_for_testing(1, &[])
+            .unwrap();
+        store.build_checkpoint_for_testing(1, 1, &[]);
+
+        // The flush stages checkpoints 1 and 2 and commit 1. Commit 2 arrives
+        // with its checkpoint already executed, so a flush of its own would
+        // stage the same checkpoints and commit 1 a second time.
+        store
+            .flush_pushed_commits_interleaved_for_testing(
+                2,
+                2,
+                &[],
+                || {
+                    store
+                        .push_commit_with_one_pending_checkpoint_for_testing(2, &[])
+                        .unwrap()
+                },
+                || {},
+            )
+            .unwrap();
+        assert_eq!(resume_point(&store), Some(1));
+        assert!(!store.consensus_quarantine.read().is_empty());
+
+        store
+            .flush_pushed_commits_for_testing(3, 3, vec![])
+            .unwrap();
+        assert_eq!(resume_point(&store), Some(2));
+        assert!(store.consensus_quarantine.read().is_empty());
+    }
+
     /// The attestors cut off as of a horizon count only the commits through
     /// it, and a reopened epoch store reads the same from the flushed totals.
     #[tokio::test]

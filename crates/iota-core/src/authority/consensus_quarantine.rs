@@ -320,7 +320,7 @@ impl ConsensusCommitOutput {
     }
 
     pub fn write_to_batch(
-        self,
+        &self,
         epoch_store: &AuthorityPerEpochStore,
         batch: &mut DBBatch,
     ) -> IotaResult {
@@ -365,6 +365,7 @@ impl ConsensusCommitOutput {
 
         let consensus_commit_stats = self
             .consensus_commit_stats
+            .as_ref()
             .expect("consensus_commit_stats must be set");
 
         batch.insert_batch(
@@ -372,7 +373,7 @@ impl ConsensusCommitOutput {
             [(LAST_CONSENSUS_STATS_ADDR, consensus_commit_stats)],
         )?;
 
-        if let Some(next_versions) = self.next_shared_object_versions {
+        if let Some(next_versions) = &self.next_shared_object_versions {
             batch.insert_batch(&tables.next_shared_object_versions, next_versions)?;
         }
 
@@ -380,21 +381,27 @@ impl ConsensusCommitOutput {
             .protocol_config
             .congestion_control_gas_price_feedback_mechanism()
         {
-            batch.delete_batch(&tables.deferred_transactions_v2, self.deleted_deferred_txns)?;
-            batch.insert_batch(&tables.deferred_transactions_v2, self.deferred_txns)?;
+            batch.delete_batch(
+                &tables.deferred_transactions_v2,
+                &self.deleted_deferred_txns,
+            )?;
+            batch.insert_batch(
+                &tables.deferred_transactions_v2,
+                self.deferred_txns.iter().map(|(key, txns)| (key, txns)),
+            )?;
         } else {
-            batch.delete_batch(&tables.deferred_transactions, self.deleted_deferred_txns)?;
+            batch.delete_batch(&tables.deferred_transactions, &self.deleted_deferred_txns)?;
             batch.insert_batch(
                 &tables.deferred_transactions,
                 self.deferred_txns
-                    .into_iter()
+                    .iter()
                     .map(|entry| {
                         (
-                            entry.0,
+                            &entry.0,
                             entry
                                 .1
-                                .into_iter()
-                                .map(|tx| tx.transaction)
+                                .iter()
+                                .map(|tx| tx.transaction.clone())
                                 .collect::<Vec<_>>(),
                         )
                     })
@@ -410,48 +417,48 @@ impl ConsensusCommitOutput {
             )?;
         }
 
-        batch.insert_batch(&tables.dkg_confirmations, self.dkg_confirmations)?;
-        batch.insert_batch(&tables.dkg_processed_messages, self.dkg_processed_messages)?;
+        batch.insert_batch(&tables.dkg_confirmations, &self.dkg_confirmations)?;
+        batch.insert_batch(&tables.dkg_processed_messages, &self.dkg_processed_messages)?;
         batch.insert_batch(
             &tables.dkg_used_messages,
             // using Option as iter
             self.dkg_used_message
-                .into_iter()
+                .iter()
                 .map(|used_msgs| (SINGLETON_KEY, used_msgs)),
         )?;
-        if let Some(output) = self.dkg_output {
+        if let Some(output) = &self.dkg_output {
             batch.insert_batch(&tables.dkg_output_v2, [(SINGLETON_KEY, output)])?;
         }
 
         batch.insert_batch(
             &tables.congestion_control_object_debts,
             self.congestion_control_object_debts
-                .into_iter()
+                .iter()
                 .map(|(object_id, debt)| {
                     (
-                        object_id,
-                        CongestionPerObjectDebt::new(self.consensus_round, debt),
+                        *object_id,
+                        CongestionPerObjectDebt::new(self.consensus_round, *debt),
                     )
                 }),
         )?;
         batch.insert_batch(
             &tables.congestion_control_randomness_object_debts,
             self.congestion_control_randomness_object_debts
-                .into_iter()
+                .iter()
                 .map(|(object_id, debt)| {
                     (
-                        object_id,
-                        CongestionPerObjectDebt::new(self.consensus_round, debt),
+                        *object_id,
+                        CongestionPerObjectDebt::new(self.consensus_round, *debt),
                     )
                 }),
         )?;
 
-        if let Some(debt) = self.congestion_control_worker_debt {
+        if let Some(debt) = &self.congestion_control_worker_debt {
             batch.insert_batch(
                 &tables.congestion_control_worker_debt,
                 [(
                     SINGLETON_KEY,
-                    CongestionWorkerDebt::new(self.consensus_round, debt),
+                    CongestionWorkerDebt::new(self.consensus_round, debt.clone()),
                 )],
             )?;
         }
@@ -474,7 +481,7 @@ impl ConsensusCommitOutput {
             )?;
         }
 
-        if let Some(scores) = self.final_validator_scores {
+        if let Some(scores) = &self.final_validator_scores {
             batch.insert_batch(&tables.final_validator_scores, [(SINGLETON_KEY, scores)])?;
         }
 
@@ -482,8 +489,8 @@ impl ConsensusCommitOutput {
             batch.insert_batch(
                 &tables.owned_object_locked_transactions,
                 self.owned_object_locks
-                    .into_iter()
-                    .map(|(obj_ref, lock)| (obj_ref, LockDetailsWrapper::from(lock))),
+                    .iter()
+                    .map(|(obj_ref, lock)| (obj_ref, LockDetailsWrapper::from(*lock))),
             )?;
         }
         if !self.root_transactions.is_empty() {
@@ -496,11 +503,11 @@ impl ConsensusCommitOutput {
         }
         batch.insert_batch(
             &tables.authority_overload_notifications,
-            self.overload_notifications,
+            &self.overload_notifications,
         )?;
 
-        batch.insert_batch(&tables.deny_rule_proposals, self.deny_rule_proposals)?;
-        if let Some(mirror) = self.deny_rule_mirror {
+        batch.insert_batch(&tables.deny_rule_proposals, &self.deny_rule_proposals)?;
+        if let Some(mirror) = &self.deny_rule_mirror {
             batch.insert_batch(&tables.deny_rule_mirror, [((), mirror)])?;
         }
 
@@ -704,6 +711,19 @@ pub(crate) struct ConsensusOutputQuarantine {
     metrics: Arc<EpochMetrics>,
 }
 
+/// What a flush staged into its batch and still holds in the quarantine.
+/// [`ConsensusOutputQuarantine::remove_flushed`] removes it once the batch is
+/// written.
+#[derive(Default)]
+pub(super) struct StagedFlush {
+    /// The staged builder summaries, lowest sequence number first.
+    builder_summaries: Vec<CheckpointSequenceNumber>,
+    /// The staged commit outputs, in the order of the queue.
+    commits: Vec<CommitIndex>,
+    /// The handler rows of the staged commits.
+    rows: Vec<FlushedCommitRows>,
+}
+
 impl ConsensusOutputQuarantine {
     pub(super) fn new(
         highest_executed_checkpoint: CheckpointSequenceNumber,
@@ -783,37 +803,47 @@ impl ConsensusOutputQuarantine {
     }
 
     // Commit methods.
-    /// Update the highest executed checkpoint and commit any data which is now
-    /// below the watermark.
-    ///
-    /// The returned rows must be evicted from the overlay once the caller's
-    /// `batch` is durably written.
+    /// Updates the highest executed checkpoint and stages into `batch` the
+    /// data that is now below the watermark, as [`Self::stage_flush`] does.
     pub(super) fn update_highest_executed_checkpoint(
         &mut self,
         checkpoint: CheckpointSequenceNumber,
         epoch_store: &AuthorityPerEpochStore,
         batch: &mut DBBatch,
-    ) -> IotaResult<Vec<FlushedCommitRows>> {
+    ) -> IotaResult<StagedFlush> {
         self.highest_executed_checkpoint = checkpoint;
-        self.commit_with_batch(epoch_store, batch)
+        self.stage_flush(epoch_store, batch)
     }
 
     pub(super) fn commit(&mut self, epoch_store: &AuthorityPerEpochStore) -> IotaResult {
+        // A flush that has staged its batch removes the front of the queue
+        // once the batch is written. Nothing else may flush until then. The
+        // next flush writes what is due now.
+        let Some(_flush) = epoch_store.quarantine_flush_lock.try_lock() else {
+            return Ok(());
+        };
         let mut batch = epoch_store.db_batch()?;
-        let flushed = self.commit_with_batch(epoch_store, &mut batch)?;
+        let staged = self.stage_flush(epoch_store, &mut batch)?;
         // No fsync: the write-then-evict order holds across a process crash
         // only; see the `handler_object_state` module docs.
         batch.write()?;
+        let flushed = self.remove_flushed(staged);
         epoch_store.evict_flushed_commit_rows(&flushed);
         Ok(())
     }
 
-    /// Commit all data below the watermark.
-    fn commit_with_batch(
-        &mut self,
+    /// Stages into `batch` all data below the watermark and leaves it in the
+    /// quarantine, so a read finds it there until the batch is written.
+    ///
+    /// The caller writes `batch` and then passes the result to
+    /// [`Self::remove_flushed`]. It holds
+    /// `AuthorityPerEpochStore::quarantine_flush_lock` from this call to that
+    /// one, so no other flush stages the same data.
+    fn stage_flush(
+        &self,
         epoch_store: &AuthorityPerEpochStore,
         batch: &mut DBBatch,
-    ) -> IotaResult<Vec<FlushedCommitRows>> {
+    ) -> IotaResult<StagedFlush> {
         // The commit algorithm is simple:
         // 1. First commit all checkpoint builder state which is below the watermark.
         // 2. Determine the consensus commit height that corresponds to the highest committed
@@ -821,6 +851,7 @@ impl ConsensusOutputQuarantine {
         // 3. Commit all consensus output at that height or below.
 
         let tables = epoch_store.tables()?;
+        let mut staged = StagedFlush::default();
 
         let mut highest_committed_height = None;
 
@@ -831,34 +862,19 @@ impl ConsensusOutputQuarantine {
         // of its checkpoints are executed.
         let flush_up_to = self.last_sequence_of_executed_height_groups();
 
-        while self
-            .builder_checkpoint_summary
-            .first_key_value()
-            .is_some_and(|(seq, _)| Some(*seq) <= flush_up_to)
-        {
-            let (seq, (builder_summary, contents)) =
-                self.builder_checkpoint_summary.pop_first().unwrap();
-
-            for tx in contents.iter() {
-                let digest = &tx.transaction;
-                assert_eq!(
-                    self.builder_digest_to_checkpoint
-                        .remove(digest)
-                        .unwrap_or_else(|| {
-                            panic!("transaction {digest} not found in builder_digest_to_checkpoint")
-                        }),
-                    seq
-                );
+        for (seq, (builder_summary, contents)) in &self.builder_checkpoint_summary {
+            if Some(*seq) > flush_up_to {
+                break;
             }
 
             batch.insert_batch(
                 &tables.builder_digest_to_checkpoint,
-                contents.iter().map(|tx| (tx.transaction, seq)),
+                contents.iter().map(|tx| (tx.transaction, *seq)),
             )?;
 
             batch.insert_batch(
                 &tables.builder_checkpoint_summary,
-                [(seq, &builder_summary)],
+                [(*seq, builder_summary)],
             )?;
 
             let checkpoint_height = builder_summary
@@ -873,66 +889,92 @@ impl ConsensusOutputQuarantine {
             }
 
             highest_committed_height = Some(checkpoint_height);
+            staged.builder_summaries.push(*seq);
         }
 
         let Some(highest_committed_height) = highest_committed_height else {
-            return Ok(Vec::new());
+            return Ok(staged);
         };
 
-        let mut flushed = Vec::new();
-        while !self.output_queue.is_empty() {
+        for output in &self.output_queue {
             // A consensus commit can have more than one pending checkpoint (a regular one
             // and a randomnes one). We can only write the consensus commit if
             // the highest pending checkpoint associated with it has
             // been processed by the builder.
-            let Some(highest_in_commit) = self
-                .output_queue
-                .front()
-                .unwrap()
-                .get_highest_pending_checkpoint_height()
-            else {
+            let Some(highest_in_commit) = output.get_highest_pending_checkpoint_height() else {
                 // if highest is none, we have already written the pending checkpoint for the
                 // final epoch, so there is no more data that needs to be
                 // committed.
                 break;
             };
-
-            if highest_in_commit <= highest_committed_height {
-                info!(
-                    "committing output with highest pending checkpoint height {:?}",
-                    highest_in_commit
-                );
-                // Remove the quarantined data for this consensus commit and write it to
-                // the epoch store.
-                let output = self.output_queue.pop_front().unwrap();
-                self.remove_shared_object_next_versions(&output);
-                self.remove_processed_consensus_messages(&output);
-                self.remove_congestion_control_debts(&output);
-                self.remove_owned_object_locks(&output);
-                self.remove_root_commits(&output);
-                // Advance the in-memory caches in lockstep with the table
-                // writes below, so they stay equal to the persisted state once
-                // this commit leaves the queue.
-                self.cached_overload_notifications
-                    .extend(&output.overload_notifications);
-                self.cached_deny_rule_proposals
-                    .extend(output.deny_rule_proposals.clone());
-                flushed.extend(epoch_store.stage_flushed_commit_rows(
-                    output.commit_index,
-                    &output.pending_checkpoints,
-                    batch,
-                )?);
-                output.write_to_batch(epoch_store, batch)?;
-            } else {
+            if highest_in_commit > highest_committed_height {
                 break;
             }
+
+            info!(
+                "committing output with highest pending checkpoint height {:?}",
+                highest_in_commit
+            );
+            staged.rows.extend(epoch_store.stage_flushed_commit_rows(
+                output.commit_index,
+                &output.pending_checkpoints,
+                batch,
+            )?);
+            output.write_to_batch(epoch_store, batch)?;
+            staged.commits.push(output.commit_index);
         }
 
+        Ok(staged)
+    }
+
+    /// Removes from the quarantine what `staged` wrote, and returns the rows
+    /// the caller must then evict from the handler object state. Call it only
+    /// after the batch of [`Self::stage_flush`] is written, so a read that
+    /// asks the quarantine first and the tables second always finds the data.
+    pub(super) fn remove_flushed(&mut self, staged: StagedFlush) -> Vec<FlushedCommitRows> {
+        for staged_seq in staged.builder_summaries {
+            let (seq, (_, contents)) = self
+                .builder_checkpoint_summary
+                .pop_first()
+                .expect("a staged builder summary should still be in the quarantine");
+            assert_eq!(
+                seq, staged_seq,
+                "the lowest builder summary should be the staged one"
+            );
+            for tx in contents.iter() {
+                let digest = &tx.transaction;
+                assert_eq!(
+                    self.builder_digest_to_checkpoint.remove(digest),
+                    Some(seq),
+                    "transaction {digest} should map to the checkpoint that holds it"
+                );
+            }
+        }
+        for staged_commit in staged.commits {
+            let output = self
+                .output_queue
+                .pop_front()
+                .expect("a staged commit output should still be in the quarantine");
+            assert_eq!(
+                output.commit_index, staged_commit,
+                "the front of the queue should be the staged commit"
+            );
+            self.remove_shared_object_next_versions(&output);
+            self.remove_processed_consensus_messages(&output);
+            self.remove_congestion_control_debts(&output);
+            self.remove_owned_object_locks(&output);
+            self.remove_root_commits(&output);
+            // Advance the in-memory caches as the commit leaves the queue, so
+            // they stay equal to the tables the batch wrote.
+            self.cached_overload_notifications
+                .extend(&output.overload_notifications);
+            self.cached_deny_rule_proposals
+                .extend(output.deny_rule_proposals);
+        }
         self.metrics
             .consensus_quarantine_queue_size
             .set(self.output_queue.len() as i64);
-
-        Ok(flushed)
+        staged.rows
     }
 
     /// The last executed builder checkpoint whose `checkpoint_height` is fully
@@ -1611,10 +1653,11 @@ mod tests {
         sequence_number: CheckpointSequenceNumber,
     ) {
         let mut batch = epoch_store.db_batch_for_test();
-        quarantine
+        let staged = quarantine
             .update_highest_executed_checkpoint(sequence_number, epoch_store, &mut batch)
             .unwrap();
         batch.write().unwrap();
+        quarantine.remove_flushed(staged);
     }
 
     fn persisted_builder_summary_heights(
