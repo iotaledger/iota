@@ -1217,11 +1217,6 @@ mod checked {
     /// `MoveAuthenticator::object_to_authenticate` is added as the first
     /// argument to the created PTB, followed by all arguments in
     /// `MoveAuthenticator::call_args`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the module or function name in `authenticator_function_ref`
-    /// is not a valid Move identifier.
     fn setup_authenticator_move_call(
         authenticator: MoveAuthenticator,
         authenticator_function_ref: AuthenticatorFunctionRefV1,
