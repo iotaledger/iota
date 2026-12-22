@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     dynamic_field,
-    error::{ExecutionError, IotaError, UserInputError, UserInputResult},
+    error::{ExecutionError, UserInputError, UserInputResult},
     execution::DynamicallyLoadedObjectMetadata,
     object::Object,
     transaction::CheckedInputObjects,
@@ -48,10 +48,6 @@ mod authenticator_function_ref_v1_ext {
 
 pub trait AuthenticatorFunctionRefV1Ext: Sized + authenticator_function_ref_v1_ext::Sealed {
     fn type_(type_param: StructTag) -> StructTag;
-
-    fn from_bcs_bytes(content: &[u8]) -> Result<Self, IotaError>;
-
-    fn is_authenticator_function_ref_v1(tag: &StructTag) -> bool;
 }
 
 impl AuthenticatorFunctionRefV1Ext for AuthenticatorFunctionRefV1 {
@@ -62,18 +58,6 @@ impl AuthenticatorFunctionRefV1Ext for AuthenticatorFunctionRefV1 {
             AUTHENTICATOR_FUNCTION_REF_V1_STRUCT_NAME,
             vec![TypeTag::Struct(Box::new(type_param))],
         )
-    }
-
-    fn from_bcs_bytes(content: &[u8]) -> Result<Self, IotaError> {
-        bcs::from_bytes(content).map_err(|err| IotaError::ObjectDeserialization {
-            error: format!("Unable to deserialize AuthenticatorFunctionRefV1 object: {err}"),
-        })
-    }
-
-    fn is_authenticator_function_ref_v1(tag: &StructTag) -> bool {
-        tag.address() == Address::FRAMEWORK
-            && tag.module() == &AUTHENTICATOR_FUNCTION_MODULE_NAME
-            && tag.name() == &AUTHENTICATOR_FUNCTION_REF_V1_STRUCT_NAME
     }
 }
 
