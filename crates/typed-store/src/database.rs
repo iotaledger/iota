@@ -1044,15 +1044,18 @@ impl<K, V> DBMap<K, V> {
         let db_iter = db
             .underlying
             .raw_iterator_cf_opt(&rocks_cf(db, self.column_family.name())?, readopts);
-        let (_timer, bytes_scanned, keys_scanned, _perf_ctx) = self.create_iter_context();
+        let (_timer, bytes_scanned, keys_scanned, perf_ctx) = self.create_iter_context();
+        // Only a sampled iterator reports the perf context, as a sampled read
+        // does.
+        let db_metrics = perf_ctx.is_some().then(|| self.db_metrics.clone());
         Ok(SafeIter::new(
             self.metrics_label().to_string(),
             db_iter,
             _timer,
-            _perf_ctx,
+            perf_ctx,
             bytes_scanned,
             keys_scanned,
-            Some(self.db_metrics.clone()),
+            db_metrics,
         ))
     }
 
