@@ -7295,13 +7295,16 @@ async fn test_smart_account_created_after_the_protocol_upgrade() -> Result<(), a
         .await
     {
         Err(_) => {}
-        Ok(response) => anyhow::ensure!(
-            response
-                .effects
-                .as_ref()
-                .is_some_and(|effects| effects.status().is_err()),
-            "a SmartAccount must not be created before the upgrade, got: {response:?}"
-        ),
+        Ok(response) => {
+            let created = matches!(
+                response.effects().unwrap().effects().unwrap().status(),
+                iota_sdk_types::ExecutionStatus::Success
+            );
+            anyhow::ensure!(
+                !created,
+                "a SmartAccount must not be created before the upgrade, got: {response:?}"
+            );
+        }
     }
 
     let system_state = test_env

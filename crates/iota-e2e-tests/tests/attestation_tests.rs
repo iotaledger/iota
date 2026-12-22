@@ -1889,9 +1889,10 @@ mod faulty_attestor {
                 .execute_transaction_may_fail(tx)
                 .await?;
             assert!(
-                !response
-                    .status_ok()
-                    .expect("the response carries the effects"),
+                !matches!(
+                    response.effects().unwrap().effects().unwrap().status(),
+                    iota_sdk_types::ExecutionStatus::Success
+                ),
                 "only the account may rotate its key"
             );
             wait_for_effects_on_every_node(&self.test_cluster, digest).await;
@@ -2658,7 +2659,7 @@ mod faulty_attestor {
             .object_ref();
         let gas = coins
             .iter()
-            .filter(|(_, coin)| coin.object_id != stake_coin.object_id)
+            .filter(|(_, coin)| coin.object_ref().object_id() != stake_coin.object_id())
             .max_by_key(|(balance, _)| *balance)
             .expect("the validator address must own a coin to pay for gas")
             .1

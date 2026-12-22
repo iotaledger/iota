@@ -15,7 +15,7 @@ use test_cluster::TestClusterBuilder;
 #[cfg(msim)]
 #[sim_test]
 async fn test_claim_account_succeeds() {
-    use iota_json_rpc_types::IotaTransactionBlockEffectsAPI;
+    use iota_types::effects::TransactionEffectsAPI;
     use iota_keys::keystore::AccountKeystore;
     use iota_sdk_crypto::simple::SimpleKeypair;
     use iota_sdk_types::{
@@ -73,17 +73,14 @@ async fn test_claim_account_succeeds() {
         .await
         .expect("ClaimAccount transaction must execute");
 
-    let effects = response.effects.expect("response must include effects");
+    let effects = response.effects().unwrap().effects().unwrap();
     assert!(
-        effects.status().is_ok(),
+        effects.status().is_success(),
         "ClaimAccount transaction must succeed; got {:?}",
         effects.status(),
     );
 
-    let object_changes = response
-        .object_changes
-        .expect("response must include object changes");
-    let smart_accounts = created_smart_accounts(&object_changes);
+    let smart_accounts = created_smart_accounts(&effects);
 
     assert_eq!(
         smart_accounts.len(),
@@ -102,7 +99,7 @@ async fn test_claim_account_succeeds() {
 #[cfg(msim)]
 #[sim_test]
 async fn test_claim_account_twice_is_rejected() {
-    use iota_json_rpc_types::IotaTransactionBlockEffectsAPI;
+    use iota_types::effects::TransactionEffectsAPI;
     use iota_keys::keystore::AccountKeystore;
     use iota_sdk_crypto::simple::SimpleKeypair;
     use iota_sdk_types::{
@@ -161,21 +158,17 @@ async fn test_claim_account_twice_is_rejected() {
         .execute_transaction_may_fail(test_cluster.wallet.sign_transaction(&first))
         .await
         .expect("the first claim must execute");
-    let effects = response.effects.expect("response must include effects");
-    assert!(effects.status().is_ok(), "{:?}", effects.status());
-    let (account_id, _) = created_smart_accounts(
-        &response
-            .object_changes
-            .expect("response must include object changes"),
-    )
-    .into_iter()
+    let effects = response.effects().unwrap().effects().unwrap();
+    assert!(effects.status().is_success(), "{:?}", effects.status());
+    let (account_id, _) = created_smart_accounts(&effects)
+        .into_iter()
     .next()
     .expect("the claim must create a SmartAccount");
     let first_version = effects
         .created()
         .iter()
-        .find(|o| o.reference.object_id == account_id)
-        .map(|o| o.reference.version)
+        .find(|o| o.reference().object_id == account_id)
+        .map(|o| o.reference().version)
         .expect("the SmartAccount must be reported as created");
 
     let second = claim_tx(first_gas_coin(&test_cluster.wallet, owner).await);
@@ -333,7 +326,7 @@ async fn test_claim_account_rejected_with_invalid_public_key() {
 #[cfg(msim)]
 #[sim_test]
 async fn test_claim_account_at_the_gas_floor_succeeds() {
-    use iota_json_rpc_types::IotaTransactionBlockEffectsAPI;
+    use iota_types::effects::TransactionEffectsAPI;
     use iota_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
     use iota_sdk_crypto::{Signer, ed25519::Ed25519PrivateKey, simple::SimpleKeypair};
     use iota_sdk_move_types::iota_framework::public_key::PublicKey as MovePublicKey;
@@ -407,17 +400,14 @@ async fn test_claim_account_at_the_gas_floor_succeeds() {
         .execute_transaction_may_fail(tx)
         .await
         .expect("a claim at the floor must execute");
-    let effects = response.effects.expect("response must include effects");
+    let effects = response.effects().unwrap().effects().unwrap();
     assert!(
-        effects.status().is_ok(),
+        effects.status().is_success(),
         "a claim at the floor must not run out of gas; got {:?}",
         effects.status(),
     );
-    let object_changes = response
-        .object_changes
-        .expect("response must include object changes");
     assert_eq!(
-        created_smart_accounts(&object_changes).len(),
+        created_smart_accounts(&effects).len(),
         1,
         "the claim must create the account object"
     );
@@ -785,7 +775,7 @@ async fn test_second_claim_with_a_newer_gas_coin_leaves_the_account_unchanged() 
 /// account still takes transactions.
 #[cfg(msim)]
 async fn run_second_claim_after_account_mutations(second_claim_with_newer_gas: bool) {
-    use iota_json_rpc_types::IotaTransactionBlockEffectsAPI;
+    use iota_types::effects::TransactionEffectsAPI;
     use iota_keys::keystore::AccountKeystore;
     use iota_sdk_crypto::simple::SimpleKeypair;
     use iota_sdk_types::{
@@ -852,20 +842,20 @@ async fn run_second_claim_after_account_mutations(second_claim_with_newer_gas: b
         .execute_transaction_may_fail(test_cluster.wallet.sign_transaction(&claim_tx(claim_coin)))
         .await
         .expect("the first claim must execute");
-    let first_effects = first.effects.expect("response must include effects");
+    let first_effects = first.effects().unwrap().effects().unwrap();
     assert!(
-        first_effects.status().is_ok(),
+        first_effects.status().is_success(),
         "{:?}",
         first_effects.status()
     );
     let first_created = first_effects
         .created()
         .iter()
-        .find(|o| o.reference.object_id == account_id)
+        .find(|o| o.reference().object_id == account_id)
         .expect("the first claim must create the account")
         .clone();
-    let Owner::Shared(initial_shared_version) = first_created.owner else {
-        panic!("the account must be shared, got {:?}", first_created.owner);
+    let Owner::Shared(initial_shared_version) = first_created.owner().clone() else {
+        panic!("the account must be shared, got {:?}", first_created.owner());
     };
 
     for i in 0..5u64 {
@@ -895,9 +885,9 @@ async fn run_second_claim_after_account_mutations(second_claim_with_newer_gas: b
         );
         let response =
             execute_as_claimed_account(&test_cluster, &keypair, tx, initial_shared_version).await;
-        let effects = response.effects.expect("response must include effects");
-        assert!(effects.status().is_ok(), "{:?}", effects.status());
-        mutation_coin = effects.gas_object().reference;
+        let effects = response.effects().unwrap().effects().unwrap();
+        assert!(effects.status().is_success(), "{:?}", effects.status());
+        mutation_coin = *effects.gas_object().reference();
     }
     let account_before = test_cluster
         .get_object_from_fullnode_store(&account_id)
@@ -967,15 +957,15 @@ async fn run_second_claim_after_account_mutations(second_claim_with_newer_gas: b
     let tx = Transaction::new_programmable(owner, vec![gas], builder.finish(), budget, rgp);
     let response =
         execute_as_claimed_account(&test_cluster, &keypair, tx, initial_shared_version).await;
-    let effects = response.effects.expect("response must include effects");
-    assert!(effects.status().is_ok(), "{:?}", effects.status());
+    let effects = response.effects().unwrap().effects().unwrap();
+    assert!(effects.status().is_success(), "{:?}", effects.status());
 }
 
 /// An address claimed in an earlier epoch cannot be claimed again.
 #[cfg(msim)]
 #[sim_test]
 async fn test_claim_in_a_later_epoch_is_rejected() {
-    use iota_json_rpc_types::IotaTransactionBlockEffectsAPI;
+    use iota_types::effects::TransactionEffectsAPI;
     use iota_keys::keystore::AccountKeystore;
     use iota_sdk_crypto::simple::SimpleKeypair;
     use iota_sdk_types::{
@@ -1028,8 +1018,8 @@ async fn test_claim_in_a_later_epoch_is_rejected() {
         .execute_transaction_may_fail(claim_tx(first_gas_coin(&test_cluster.wallet, owner).await))
         .await
         .expect("the first claim must execute");
-    let effects = response.effects.expect("response must include effects");
-    assert!(effects.status().is_ok(), "{:?}", effects.status());
+    let effects = response.effects().unwrap().effects().unwrap();
+    assert!(effects.status().is_success(), "{:?}", effects.status());
 
     test_cluster.force_new_epoch().await;
 
@@ -1050,7 +1040,7 @@ async fn test_claim_in_a_later_epoch_is_rejected() {
 #[cfg(msim)]
 #[sim_test]
 async fn test_plain_signature_for_a_claimed_address_is_rejected() {
-    use iota_json_rpc_types::IotaTransactionBlockEffectsAPI;
+    use iota_types::effects::TransactionEffectsAPI;
     use iota_keys::keystore::AccountKeystore;
     use iota_sdk_crypto::simple::SimpleKeypair;
     use iota_sdk_types::{
@@ -1103,15 +1093,15 @@ async fn test_plain_signature_for_a_claimed_address_is_rejected() {
         .execute_transaction_may_fail(test_cluster.wallet.sign_transaction(&claim))
         .await
         .expect("the claim must execute");
-    let effects = response.effects.expect("response must include effects");
-    assert!(effects.status().is_ok(), "{:?}", effects.status());
+    let effects = response.effects().unwrap().effects().unwrap();
+    assert!(effects.status().is_success(), "{:?}", effects.status());
     let account_id = ObjectId::from(owner);
     let Owner::Shared(initial_shared_version) = effects
         .created()
         .iter()
-        .find(|o| o.reference.object_id == account_id)
+        .find(|o| o.reference().object_id == account_id)
         .expect("the claim must create the account")
-        .owner
+        .owner()
         .clone()
     else {
         panic!("the account must be shared");
@@ -1156,8 +1146,8 @@ async fn test_plain_signature_for_a_claimed_address_is_rejected() {
 
     let response =
         execute_as_claimed_account(&test_cluster, &keypair, tx, initial_shared_version).await;
-    let effects = response.effects.expect("response must include effects");
-    assert!(effects.status().is_ok(), "{:?}", effects.status());
+    let effects = response.effects().unwrap().effects().unwrap();
+    assert!(effects.status().is_success(), "{:?}", effects.status());
 }
 
 // ---------------------------------------------------------------------------
@@ -1185,7 +1175,7 @@ async fn execute_as_claimed_account(
     keypair: &iota_sdk_crypto::simple::SimpleKeypair,
     tx: iota_sdk_types::Transaction,
     initial_shared_version: iota_sdk_types::Version,
-) -> iota_json_rpc_types::IotaTransactionBlockResponse {
+) -> iota_grpc_types::v1::transaction::ExecutedTransaction {
     use iota_sdk_crypto::Signer;
     use iota_sdk_types::{
         MoveAuthenticatorV1, ObjectId, SenderSignedTransaction, SharedObjectReference,
@@ -1242,30 +1232,21 @@ async fn first_gas_coin(
         .expect("owner must have at least one gas coin")
 }
 
-/// Return the `(ObjectId, Owner)` pairs for every `SmartAccount` object in the
-/// provided object-change list.  The `ClaimAccount` transaction also creates
-/// internal dynamic-field objects (authenticator ref, public key), so callers
-/// should not assume the SmartAccount is the only created object.
+/// Return the `(ObjectId, Owner)` pairs for every shared-owned object the
+/// transaction created.  A `ClaimAccount` transaction creates its `SmartAccount`
+/// as a shared object; its other created objects (authenticator ref, public
+/// key) are dynamic fields owned by the account, so filtering on shared
+/// ownership isolates the SmartAccount.
 #[cfg(msim)]
 fn created_smart_accounts(
-    object_changes: &[iota_json_rpc_types::ObjectChange],
+    effects: &iota_sdk_types::TransactionEffects,
 ) -> Vec<(iota_sdk_types::ObjectId, iota_sdk_types::Owner)> {
-    use iota_json_rpc_types::ObjectChange;
-    object_changes
+    use iota_types::effects::TransactionEffectsAPI;
+    effects
+        .created()
         .iter()
-        .filter_map(|c| match c {
-            ObjectChange::Created {
-                object_type,
-                object_id,
-                owner,
-                ..
-            } if object_type.module().as_str() == "smart_account"
-                && object_type.name().as_str() == "SmartAccount" =>
-            {
-                Some((*object_id, owner.clone()))
-            }
-            _ => None,
-        })
+        .filter(|created| matches!(created.owner(), Owner::Shared(_)))
+        .map(|created| (created.reference().object_id, created.owner().clone()))
         .collect()
 }
 
@@ -1866,7 +1847,7 @@ async fn second_claim_admitted_by_a_faulty_validator_is_dropped_at_the_commit() 
 #[cfg(msim)]
 #[sim_test]
 async fn plain_signature_admitted_by_a_faulty_validator_is_dropped_at_the_commit() {
-    use iota_json_rpc_types::IotaTransactionBlockEffectsAPI;
+    use iota_types::effects::TransactionEffectsAPI;
     use iota_sdk_types::ObjectId;
 
     telemetry_subscribers::init_for_testing();
@@ -1885,13 +1866,13 @@ async fn plain_signature_admitted_by_a_faulty_validator_is_dropped_at_the_commit
         .execute_transaction_may_fail(test_cluster.wallet.sign_transaction(&claim))
         .await
         .expect("the claim must execute");
-    let effects = response.effects.expect("response must include effects");
+    let effects = response.effects().unwrap().effects().unwrap();
     let Owner::Shared(initial_shared_version) = effects
         .created()
         .iter()
-        .find(|created| created.reference.object_id == ObjectId::from(owner))
+        .find(|created| created.reference().object_id == ObjectId::from(owner))
         .expect("the claim creates the account")
-        .owner
+        .owner()
         .clone()
     else {
         panic!("the account must be shared");
@@ -1934,9 +1915,9 @@ async fn plain_signature_admitted_by_a_faulty_validator_is_dropped_at_the_commit
     );
     let response =
         execute_as_claimed_account(&test_cluster, &keypair, transfer, initial_shared_version).await;
-    assert_eq!(response.digest, digest);
-    let effects = response.effects.expect("response must include effects");
-    assert!(effects.status().is_ok(), "{:?}", effects.status());
+    assert_eq!(response.transaction().unwrap().digest().unwrap(), digest);
+    let effects = response.effects().unwrap().effects().unwrap();
+    assert!(effects.status().is_success(), "{:?}", effects.status());
 }
 
 /// A validator that skips its admission checks puts in a block a claim whose
@@ -1948,7 +1929,7 @@ async fn plain_signature_admitted_by_a_faulty_validator_is_dropped_at_the_commit
 #[sim_test]
 async fn claim_whose_key_does_not_derive_the_sender_from_a_faulty_validator_is_dropped_at_the_commit()
  {
-    use iota_json_rpc_types::IotaTransactionBlockEffectsAPI;
+    use iota_types::effects::TransactionEffectsAPI;
     use iota_types::error::{IotaError, UserInputError};
 
     telemetry_subscribers::init_for_testing();
@@ -1994,6 +1975,6 @@ async fn claim_whose_key_does_not_derive_the_sender_from_a_faulty_validator_is_d
         )))
         .await
         .expect("the rightful claim must execute");
-    let effects = response.effects.expect("response must include effects");
-    assert!(effects.status().is_ok(), "{:?}", effects.status());
+    let effects = response.effects().unwrap().effects().unwrap();
+    assert!(effects.status().is_success(), "{:?}", effects.status());
 }
