@@ -71,19 +71,19 @@ pub async fn get_object_changes<P: ObjectProvider<Error = E>, E>(
                     unimplemented!("a new WriteKind enum variant was added and needs to be handled")
                 }
             }
-        } else if let Some(p) = o.data.as_opt_package() {
-            if kind == WriteKind::Create {
-                object_changes.push(ObjectChange::Published {
-                    package_id: p.id(),
-                    version: p.version(),
-                    digest,
-                    modules: p
-                        .serialized_module_map()
-                        .keys()
-                        .map(|k| k.to_string())
-                        .collect(),
-                })
-            }
+        } else if let Some(p) = o.data.as_opt_package()
+            && kind == WriteKind::Create
+        {
+            object_changes.push(ObjectChange::Published {
+                package_id: p.id(),
+                version: p.version(),
+                digest,
+                modules: p
+                    .serialized_module_map()
+                    .keys()
+                    .map(|k| k.to_string())
+                    .collect(),
+            })
         };
     }
 
@@ -106,26 +106,26 @@ pub async fn get_object_changes<P: ObjectProvider<Error = E>, E>(
                     .await?
             }
         };
-        if let Some(o) = o {
-            if let Some(object_type) = o.data.opt_object_type() {
-                let object_type: StructTag = object_type.clone().into();
-                match kind {
-                    ObjectRemoveKind::Delete => object_changes.push(ObjectChange::Deleted {
-                        sender,
-                        object_type,
-                        object_id: id,
-                        version,
-                    }),
-                    ObjectRemoveKind::Wrap => object_changes.push(ObjectChange::Wrapped {
-                        sender,
-                        object_type,
-                        object_id: id,
-                        version,
-                    }),
-                    _ => unimplemented!(
-                        "a new ObjectRemoveKind enum variant was added and needs to be handled"
-                    ),
-                }
+        if let Some(o) = o
+            && let Some(object_type) = o.data.opt_object_type()
+        {
+            let object_type: StructTag = object_type.clone().into();
+            match kind {
+                ObjectRemoveKind::Delete => object_changes.push(ObjectChange::Deleted {
+                    sender,
+                    object_type,
+                    object_id: id,
+                    version,
+                }),
+                ObjectRemoveKind::Wrap => object_changes.push(ObjectChange::Wrapped {
+                    sender,
+                    object_type,
+                    object_id: id,
+                    version,
+                }),
+                _ => unimplemented!(
+                    "a new ObjectRemoveKind enum variant was added and needs to be handled"
+                ),
             }
         };
     }

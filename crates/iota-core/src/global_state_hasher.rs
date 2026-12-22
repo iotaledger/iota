@@ -215,15 +215,14 @@ impl GlobalStateHasher {
         // there is nothing to wait for. Look up the previous epoch explicitly: when
         // this checkpoint is rebuilt after a restart, the root of the current epoch
         // may already be stored.
-        if let Some(prev_epoch) = epoch_store.epoch().checked_sub(1) {
-            if self
+        if let Some(prev_epoch) = epoch_store.epoch().checked_sub(1)
+            && self
                 .store
                 .get_root_state_hash_for_epoch(prev_epoch)?
                 .map(|(last_checkpoint_prev_epoch, _)| last_checkpoint_prev_epoch)
                 == Some(checkpoint_seq_num - 1)
-            {
-                return Ok(());
-            }
+        {
+            return Ok(());
         }
 
         // There is an edge case here where checkpoint_seq_num is 1. This means the
@@ -251,14 +250,12 @@ impl GlobalStateHasher {
             return Ok(prior_running_root);
         }
 
-        if let Some(prev_epoch) = epoch_store.epoch().checked_sub(1) {
-            if let Some((last_checkpoint_prev_epoch, prev_acc)) =
+        if let Some(prev_epoch) = epoch_store.epoch().checked_sub(1)
+            && let Some((last_checkpoint_prev_epoch, prev_acc)) =
                 self.store.get_root_state_hash_for_epoch(prev_epoch)?
-            {
-                if last_checkpoint_prev_epoch == checkpoint_seq_num - 1 {
-                    return Ok(prev_acc);
-                }
-            }
+            && last_checkpoint_prev_epoch == checkpoint_seq_num - 1
+        {
+            return Ok(prev_acc);
         }
 
         fatal!(

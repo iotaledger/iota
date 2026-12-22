@@ -151,16 +151,13 @@ fn select_gas_coin_by_balance(
             GAS_SELECTION_PAGE,
         )?;
         for row in &rows {
-            if !input_objects.contains(&row.object_id) {
-                if let ObjectRead::Exists(object_ref, object, _) =
+            if !input_objects.contains(&row.object_id)
+                && let ObjectRead::Exists(object_ref, object, _) =
                     state.get_object_read(&row.object_id)?
-                {
-                    if object.owner == Owner::Address(signer)
-                        && GasCoin::try_from(&object).is_ok_and(|gas| gas.value() >= gas_budget)
-                    {
-                        return Ok(Some(object_ref));
-                    }
-                }
+                && object.owner == Owner::Address(signer)
+                && GasCoin::try_from(&object).is_ok_and(|gas| gas.value() >= gas_budget)
+            {
+                return Ok(Some(object_ref));
             }
             // A coin row always carries its balance.
             if row

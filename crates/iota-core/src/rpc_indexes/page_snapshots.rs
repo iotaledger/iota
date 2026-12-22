@@ -57,7 +57,10 @@ pub(crate) struct PageSnapshot {
 impl PageSnapshot {
     /// `rows`, read from this snapshot, which keep the object versions they
     /// name readable until they are dropped.
-    pub(crate) fn holding_objects<I: Iterator>(&self, rows: I) -> impl Iterator<Item = I::Item> {
+    pub(crate) fn holding_objects<I: Iterator>(
+        &self,
+        rows: I,
+    ) -> impl Iterator<Item = I::Item> + use<I> {
         RowsHoldingObjects {
             rows,
             _object_retention: self.object_retention.clone(),
@@ -184,11 +187,11 @@ impl PageSnapshots {
             }
         }
 
-        if let Some(checkpoint) = watermark.get(&())? {
-            if let Some(page) = self.kept_page(checkpoint, now) {
-                self.record_request(missed, "shared");
-                return Ok(page);
-            }
+        if let Some(checkpoint) = watermark.get(&())?
+            && let Some(page) = self.kept_page(checkpoint, now)
+        {
+            self.record_request(missed, "shared");
+            return Ok(page);
         }
         // Full until the sweep drops expired snapshots, so a page does not
         // take a snapshot only to throw it away.
@@ -223,11 +226,11 @@ impl PageSnapshots {
 
         let mut kept = self.kept.lock();
         // Another query may have taken one since the watermark was read.
-        if let Some(existing) = kept.get(&checkpoint) {
-            if now < self.expires_at(existing) {
-                self.record_request(missed, "shared");
-                return Ok(self.page_of(checkpoint, existing));
-            }
+        if let Some(existing) = kept.get(&checkpoint)
+            && now < self.expires_at(existing)
+        {
+            self.record_request(missed, "shared");
+            return Ok(self.page_of(checkpoint, existing));
         }
         if !kept.contains_key(&checkpoint) && kept.len() >= self.max_snapshots {
             self.record_request(missed, "full");
@@ -261,10 +264,10 @@ impl PageSnapshots {
         }
         let now = Instant::now();
         let mut kept = self.kept.lock();
-        if let Some(kept) = kept.get_mut(&reference.checkpoint) {
-            if now < kept.taken + self.max_lifetime {
-                kept.extended = Some(now);
-            }
+        if let Some(kept) = kept.get_mut(&reference.checkpoint)
+            && now < kept.taken + self.max_lifetime
+        {
+            kept.extended = Some(now);
         }
     }
 

@@ -676,18 +676,18 @@ fn publish_scoring_gauges(
         metrics.validator_presence_round.set(round as i64);
     }
     let epoch = epoch_store.epoch() as i64;
-    if metrics.validator_final_scores_epoch.get() != epoch {
-        if let Some(final_scores) = epoch_store.scoreboard.final_scores() {
-            // Drops the authorities of the previous epoch's committee.
-            metrics.validator_final_scores.reset();
-            for (i, authority) in committee.authorities() {
-                metrics
-                    .validator_final_scores
-                    .with_label_values(&[authority.hostname.as_str()])
-                    .set(final_scores[i.value()] as i64);
-            }
-            metrics.validator_final_scores_epoch.set(epoch);
+    if metrics.validator_final_scores_epoch.get() != epoch
+        && let Some(final_scores) = epoch_store.scoreboard.final_scores()
+    {
+        // Drops the authorities of the previous epoch's committee.
+        metrics.validator_final_scores.reset();
+        for (i, authority) in committee.authorities() {
+            metrics
+                .validator_final_scores
+                .with_label_values(&[authority.hostname.as_str()])
+                .set(final_scores[i.value()] as i64);
         }
+        metrics.validator_final_scores_epoch.set(epoch);
     }
 }
 

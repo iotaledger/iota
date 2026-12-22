@@ -222,7 +222,7 @@ fn parse_masks_and_filters(
 pub(crate) fn get_checkpoint(
     service: &LedgerGrpcService,
     request: Request<grpc_ledger_service::GetCheckpointRequest>,
-) -> Result<impl Stream<Item = CheckpointStreamResult> + Send, RpcError> {
+) -> Result<impl Stream<Item = CheckpointStreamResult> + Send + use<>, RpcError> {
     let metrics = RequestMetrics::from_extensions(request.extensions());
     let req = request.into_inner();
     metrics.record_requested_max_message_size(req.max_message_size_bytes);
@@ -320,7 +320,7 @@ pub(crate) fn get_checkpoint(
 pub(crate) fn stream_checkpoints(
     service: &LedgerGrpcService,
     request: Request<grpc_ledger_service::StreamCheckpointsRequest>,
-) -> Result<impl Stream<Item = CheckpointStreamResult> + Send, RpcError> {
+) -> Result<impl Stream<Item = CheckpointStreamResult> + Send + use<>, RpcError> {
     let metrics = RequestMetrics::from_extensions(request.extensions());
     let req = request.into_inner();
     let start_sequence_number = req.start_sequence_number;

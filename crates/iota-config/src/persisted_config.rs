@@ -66,10 +66,10 @@ pub fn ssfn_config_file(address: Multiaddr, i: usize) -> String {
 
 /// Derive a `<hostname>-<port>.yaml` file name from a multiaddr, if possible.
 fn multiaddr_to_filename(address: Multiaddr) -> Option<String> {
-    if let Some(hostname) = address.hostname() {
-        if let Some(port) = address.port() {
-            return Some(format!("{hostname}-{port}.yaml"));
-        }
+    if let Some(hostname) = address.hostname()
+        && let Some(port) = address.port()
+    {
+        return Some(format!("{hostname}-{port}.yaml"));
     }
     None
 }

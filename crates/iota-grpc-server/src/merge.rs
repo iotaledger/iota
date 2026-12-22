@@ -405,12 +405,10 @@ pub(crate) fn merge_object_with_layout(
             .and_then(|layout| layout.as_ref())
     });
 
-    if wants_json {
-        if let iota_sdk_types::ObjectData::Struct(move_struct) = sdk_object.data() {
-            object.json = json_layout.and_then(|layout| {
-                render_json_with_layout(max_json_move_value_size, layout, move_struct.contents())
-            });
-        }
+    if wants_json && let iota_sdk_types::ObjectData::Struct(move_struct) = sdk_object.data() {
+        object.json = json_layout.and_then(|layout| {
+            render_json_with_layout(max_json_move_value_size, layout, move_struct.contents())
+        });
     }
 
     if wants_display {
@@ -835,28 +833,28 @@ impl Merge<&ExecutedTransaction> for ExecutedTransaction {
             ..
         } = source;
 
-        if let Some(submask) = mask.subtree(Self::TRANSACTION_FIELD.name) {
-            if let Some(tx) = transaction {
-                self.transaction = Some(Transaction::merge_from(tx, &submask)?);
-            }
+        if let Some(submask) = mask.subtree(Self::TRANSACTION_FIELD.name)
+            && let Some(tx) = transaction
+        {
+            self.transaction = Some(Transaction::merge_from(tx, &submask)?);
         }
 
-        if let Some(submask) = mask.subtree(Self::SIGNATURES_FIELD.name) {
-            if let Some(sigs) = signatures {
-                self.signatures = Some(UserSignatures::merge_from(sigs, &submask)?);
-            }
+        if let Some(submask) = mask.subtree(Self::SIGNATURES_FIELD.name)
+            && let Some(sigs) = signatures
+        {
+            self.signatures = Some(UserSignatures::merge_from(sigs, &submask)?);
         }
 
-        if let Some(submask) = mask.subtree(Self::EFFECTS_FIELD.name) {
-            if let Some(fx) = effects {
-                self.effects = Some(TransactionEffects::merge_from(fx, &submask)?);
-            }
+        if let Some(submask) = mask.subtree(Self::EFFECTS_FIELD.name)
+            && let Some(fx) = effects
+        {
+            self.effects = Some(TransactionEffects::merge_from(fx, &submask)?);
         }
 
-        if let Some(submask) = mask.subtree(Self::EVENTS_FIELD.name) {
-            if let Some(ev) = events {
-                self.events = Some(TransactionEvents::merge_from(ev, &submask)?);
-            }
+        if let Some(submask) = mask.subtree(Self::EVENTS_FIELD.name)
+            && let Some(ev) = events
+        {
+            self.events = Some(TransactionEvents::merge_from(ev, &submask)?);
         }
 
         if mask.contains(Self::CHECKPOINT_FIELD.name) {
@@ -867,16 +865,16 @@ impl Merge<&ExecutedTransaction> for ExecutedTransaction {
             self.timestamp = *timestamp;
         }
 
-        if let Some(submask) = mask.subtree(Self::INPUT_OBJECTS_FIELD.name) {
-            if let Some(objs) = input_objects {
-                self.input_objects = Some(Objects::merge_from(objs, &submask)?);
-            }
+        if let Some(submask) = mask.subtree(Self::INPUT_OBJECTS_FIELD.name)
+            && let Some(objs) = input_objects
+        {
+            self.input_objects = Some(Objects::merge_from(objs, &submask)?);
         }
 
-        if let Some(submask) = mask.subtree(Self::OUTPUT_OBJECTS_FIELD.name) {
-            if let Some(objs) = output_objects {
-                self.output_objects = Some(Objects::merge_from(objs, &submask)?);
-            }
+        if let Some(submask) = mask.subtree(Self::OUTPUT_OBJECTS_FIELD.name)
+            && let Some(objs) = output_objects
+        {
+            self.output_objects = Some(Objects::merge_from(objs, &submask)?);
         }
 
         Ok(())

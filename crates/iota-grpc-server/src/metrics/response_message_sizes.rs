@@ -100,12 +100,12 @@ where
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         let this = self.project();
         let poll = this.inner.poll_frame(cx);
-        if let Poll::Ready(Some(Ok(frame))) = &poll {
-            if let Some(data) = frame.data_ref() {
-                let sizes = &*this.sizes;
-                this.reader
-                    .read(data, |length| sizes.observe(f64::from(length)));
-            }
+        if let Poll::Ready(Some(Ok(frame))) = &poll
+            && let Some(data) = frame.data_ref()
+        {
+            let sizes = &*this.sizes;
+            this.reader
+                .read(data, |length| sizes.observe(f64::from(length)));
         }
         poll
     }

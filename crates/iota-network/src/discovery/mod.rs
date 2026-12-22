@@ -411,10 +411,10 @@ impl DiscoveryEventLoop {
         // Cleans out the pending_dials.
         self.pending_dials.retain(|_k, v| !v.is_finished());
         // Cleans out the dial_seed_peers_task if it's done.
-        if let Some(abort_handle) = &self.dial_seed_peers_task {
-            if abort_handle.is_finished() {
-                self.dial_seed_peers_task = None;
-            }
+        if let Some(abort_handle) = &self.dial_seed_peers_task
+            && abort_handle.is_finished()
+        {
+            self.dial_seed_peers_task = None;
         }
 
         // Selects a subset of known peers to dial if we're not connected to enough
@@ -423,7 +423,7 @@ impl DiscoveryEventLoop {
         let eligible: Vec<_> = state
             .known_peers
             .iter()
-            .filter(|(&peer_id, info)| {
+            .filter(|&(&peer_id, info)| {
                 peer_id != self.network.peer_id()
                     && !info.addresses.is_empty() // Peer has addresses we can dial
                     && !state.connected_peers.contains_key(&peer_id) // We're not already connected
@@ -1248,10 +1248,10 @@ fn evict_oldest_known_peers(
 
     candidates.select_nth_unstable(number_to_evict - 1);
     for (_, peer_id) in &candidates[..number_to_evict] {
-        if let Some(removed) = state.known_peers.remove(peer_id) {
-            if !removed.addresses.is_empty() {
-                metrics.dec_num_peers_with_external_address();
-            }
+        if let Some(removed) = state.known_peers.remove(peer_id)
+            && !removed.addresses.is_empty()
+        {
+            metrics.dec_num_peers_with_external_address();
         }
     }
     debug!(

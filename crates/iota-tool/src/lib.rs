@@ -1322,10 +1322,10 @@ pub async fn download_formal_snapshot(
             // fails because it was aborted; the mismatch is the error to
             // report.
             abort_handle.abort();
-            if let Err(join_error) = snapshot_handle.await {
-                if join_error.is_panic() {
-                    std::panic::resume_unwind(join_error.into_panic());
-                }
+            if let Err(join_error) = snapshot_handle.await
+                && join_error.is_panic()
+            {
+                std::panic::resume_unwind(join_error.into_panic());
             }
             return forget_restore_on_digest_mismatch(&path, Err(error));
         }

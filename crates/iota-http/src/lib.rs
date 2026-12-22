@@ -398,15 +398,14 @@ where
     ) {
         if let (Some(max), Some(peer)) =
             (self.config.max_connections_per_peer, peer_public_key(&io))
+            && !count_guard.add_peer_public_key(peer, max.get())
         {
-            if !count_guard.add_peer_public_key(peer, max.get()) {
-                // Dropping the connection closes it, releasing its file descriptor.
-                trace!("peer already holds {max} connections, closing the new one");
-                if let Some(metrics) = &self.config.metrics {
-                    metrics.record_refused(RefusedReason::PeerLimit);
-                }
-                return;
+            // Dropping the connection closes it, releasing its file descriptor.
+            trace!("peer already holds {max} connections, closing the new one");
+            if let Some(metrics) = &self.config.metrics {
+                metrics.record_refused(RefusedReason::PeerLimit);
             }
+            return;
         }
 
         let connection_shutdown_token = self.graceful_shutdown_token.child_token();

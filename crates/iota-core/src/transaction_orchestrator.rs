@@ -1186,7 +1186,7 @@ where
         transaction: VerifiedTransaction,
         request: ExecuteTransactionRequestV1,
         client_addr: Option<SocketAddr>,
-    ) -> IotaResult<impl Future<Output = IotaResult<QuorumDriverResult>> + '_> {
+    ) -> IotaResult<impl Future<Output = IotaResult<QuorumDriverResult>> + '_ + use<'_, A>> {
         let tx_digest = *transaction.digest();
         let ticket = self.notifier.register_one(&tx_digest);
         // TODO(william) need to also write client adr to pending tx log below
@@ -1216,7 +1216,8 @@ where
                     &digests,
                 ));
             // let-and-return necessary to satisfy borrow checker.
-            let res = match select(ticket, effects_await.boxed()).await {
+
+            match select(ticket, effects_await.boxed()).await {
                 Either::Left((quorum_driver_response, _)) => Ok(quorum_driver_response),
                 Either::Right((_, unfinished_quorum_driver_task)) => {
                     debug!(
@@ -1227,8 +1228,7 @@ where
                         .await?;
                     Ok(unfinished_quorum_driver_task.await)
                 }
-            };
-            res
+            }
         })
     }
 
@@ -1378,7 +1378,7 @@ where
     fn update_metrics(
         &'_ self,
         transaction: &VerifiedTransaction,
-    ) -> (impl Drop, &'_ GenericCounter<AtomicU64>) {
+    ) -> (impl Drop + use<A>, &'_ GenericCounter<AtomicU64>) {
         let (in_flight, good_response) = if transaction.contains_shared_object() {
             self.metrics.total_req_received_shared_object.inc();
             (

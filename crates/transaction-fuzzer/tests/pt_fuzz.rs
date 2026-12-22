@@ -76,10 +76,10 @@ pub fn run_pt_success(
     cap: ObjectReference,
 ) -> ObjectReference {
     for i in 0..pt.inputs.len() {
-        if let CallArg::ImmutableOrOwned(obj_ref) = &pt.inputs[i] {
-            if obj_ref.object_id == cap.object_id {
-                pt.inputs[i] = CallArg::ImmutableOrOwned(cap);
-            }
+        if let CallArg::ImmutableOrOwned(obj_ref) = &pt.inputs[i]
+            && obj_ref.object_id == cap.object_id
+        {
+            pt.inputs[i] = CallArg::ImmutableOrOwned(cap);
         }
     }
 

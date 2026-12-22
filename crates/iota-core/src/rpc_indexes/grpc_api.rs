@@ -84,7 +84,7 @@ impl RpcIndexesStore {
         cursor: Option<&OwnedObjectCursor>,
         object_type: Option<StructTag>,
         snapshot: Option<Arc<SharedDbSnapshot>>,
-    ) -> Result<impl Iterator<Item = OwnedObjectIteratorItem> + '_, StorageError> {
+    ) -> Result<impl Iterator<Item = OwnedObjectIteratorItem> + '_ + use<'_>, StorageError> {
         self.require_grpc()?;
         let cursor_key = cursor.map(|cursor| OwnerIndexKey::for_cursor(owner, cursor));
         let cursor_object_id = cursor.map(|cursor| cursor.object_id);

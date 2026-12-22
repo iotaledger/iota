@@ -756,10 +756,10 @@ impl HistoricLedger {
         let holds = || -> Result<bool, TypedStoreError> {
             // Outputs that are only in memory usually miss all of them, so
             // one lookup settles most calls before the full check.
-            if let Some(last) = effects.last() {
-                if !bucket.effects.contains_key(last)? {
-                    return Ok(false);
-                }
+            if let Some(last) = effects.last()
+                && !bucket.effects.contains_key(last)?
+            {
+                return Ok(false);
             }
             Ok(bucket
                 .transactions

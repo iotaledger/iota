@@ -59,27 +59,27 @@ pub(crate) fn get_coin_info(
     let mut response = GetCoinInfoResponse::default().with_coin_type(coin_type_str.to_string());
 
     // Populate metadata if available
-    if let Some(coin_metadata_object_id) = coin_info.coin_metadata_object_id {
-        if let Some(object) = reader.get_object(&coin_metadata_object_id)? {
-            match iota_types::coin::CoinMetadata::try_from(object) {
-                Ok(metadata) => {
-                    let mut grpc_metadata = CoinMetadata::default()
-                        .with_id(object_id_proto(&metadata.id.id.bytes))
-                        .with_decimals(metadata.decimals as u32)
-                        .with_name(metadata.name)
-                        .with_symbol(metadata.symbol)
-                        .with_description(metadata.description);
-                    if let Some(icon_url) = metadata.icon_url {
-                        grpc_metadata = grpc_metadata.with_icon_url(icon_url);
-                    }
-                    response.metadata = Some(grpc_metadata);
+    if let Some(coin_metadata_object_id) = coin_info.coin_metadata_object_id
+        && let Some(object) = reader.get_object(&coin_metadata_object_id)?
+    {
+        match iota_types::coin::CoinMetadata::try_from(object) {
+            Ok(metadata) => {
+                let mut grpc_metadata = CoinMetadata::default()
+                    .with_id(object_id_proto(&metadata.id.id.bytes))
+                    .with_decimals(metadata.decimals as u32)
+                    .with_name(metadata.name)
+                    .with_symbol(metadata.symbol)
+                    .with_description(metadata.description);
+                if let Some(icon_url) = metadata.icon_url {
+                    grpc_metadata = grpc_metadata.with_icon_url(icon_url);
                 }
-                Err(e) => {
-                    tracing::error!(
-                        "Unable to read object {coin_metadata_object_id} as CoinMetadata \
-                         for coin type {coin_type_str}: {e}"
-                    );
-                }
+                response.metadata = Some(grpc_metadata);
+            }
+            Err(e) => {
+                tracing::error!(
+                    "Unable to read object {coin_metadata_object_id} as CoinMetadata \
+                     for coin type {coin_type_str}: {e}"
+                );
             }
         }
     }

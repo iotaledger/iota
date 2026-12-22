@@ -107,10 +107,10 @@ where
 
         // If this checkpoint is higher than our highest verified checkpoint notify the
         // event loop to potentially sync it
-        if checkpoint_seq > highest_verified_checkpoint {
-            if let Some(sender) = self.sender.upgrade() {
-                sender.send(StateSyncMessage::StartSyncJob).await.unwrap();
-            }
+        if checkpoint_seq > highest_verified_checkpoint
+            && let Some(sender) = self.sender.upgrade()
+        {
+            sender.send(StateSyncMessage::StartSyncJob).await.unwrap();
         }
 
         Ok(Response::new(()))
@@ -220,14 +220,12 @@ where
                 highest_verified_checkpoint,
             );
 
-        if on_same_chain {
-            if let Some(sender) = self.sender.upgrade() {
-                // Kick the event loop so it can start syncing from the new
-                // peer if they are ahead of us.  No separate push needed —
-                // both sides already exchanged full checkpoint objects in
-                // the handshake request/response.
-                let _ = sender.send(StateSyncMessage::StartSyncJob).await;
-            }
+        if on_same_chain && let Some(sender) = self.sender.upgrade() {
+            // Kick the event loop so it can start syncing from the new
+            // peer if they are ahead of us.  No separate push needed —
+            // both sides already exchanged full checkpoint objects in
+            // the handshake request/response.
+            let _ = sender.send(StateSyncMessage::StartSyncJob).await;
         }
 
         // Return our own state so the caller can register us immediately.

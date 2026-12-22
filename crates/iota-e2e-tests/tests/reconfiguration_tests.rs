@@ -118,8 +118,12 @@ async fn test_reconfig_with_execution_scheduler() {
     // Selected at node construction; set before the cluster is built. The
     // opt-out variable is cleared too since it takes precedence.
     // Process-per-test isolation keeps this from leaking to other tests.
-    std::env::set_var("ENABLE_EXECUTION_SCHEDULER", "1");
-    std::env::remove_var("ENABLE_TRANSACTION_MANAGER");
+    // SAFETY: runs on the test thread before the cluster is built, so nothing
+    // else reads or writes the environment yet.
+    unsafe {
+        std::env::set_var("ENABLE_EXECUTION_SCHEDULER", "1");
+        std::env::remove_var("ENABLE_TRANSACTION_MANAGER");
+    }
     let test_cluster = TestClusterBuilder::new().build().await;
     for handle in test_cluster.all_node_handles() {
         handle.with(|node| {

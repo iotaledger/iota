@@ -143,13 +143,13 @@ impl ConsensusManagerTrait for StarfishManager {
         #[cfg(feature = "dag-visualizer")]
         let parameters = {
             let mut p = parameters;
-            if let Ok(port_str) = std::env::var("DAG_VISUALIZER_PORT") {
-                if let Ok(port) = port_str.parse::<u16>() {
-                    info!(
-                        "DAG visualizer enabled on port {port} for validator {own_index} (from DAG_VISUALIZER_PORT env var)"
-                    );
-                    p.dag_visualizer_port = Some(port);
-                }
+            if let Ok(port_str) = std::env::var("DAG_VISUALIZER_PORT")
+                && let Ok(port) = port_str.parse::<u16>()
+            {
+                info!(
+                    "DAG visualizer enabled on port {port} for validator {own_index} (from DAG_VISUALIZER_PORT env var)"
+                );
+                p.dag_visualizer_port = Some(port);
             }
             p
         };

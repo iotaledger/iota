@@ -201,10 +201,10 @@ impl PreConsensusSoftLocks {
                 Err(e) => {
                     // Rollback locks we just acquired in this call.
                     for rolled in &acquired {
-                        if let Some(record) = inner.locks.get(rolled) {
-                            if record.digest == tx_digest {
-                                inner.locks.remove(rolled);
-                            }
+                        if let Some(record) = inner.locks.get(rolled)
+                            && record.digest == tx_digest
+                        {
+                            inner.locks.remove(rolled);
                         }
                     }
                     self.lock_count.store(inner.locks.len(), Ordering::Relaxed);
@@ -335,11 +335,11 @@ impl PreConsensusSoftLocks {
             for obj_ref in &obj_refs {
                 // Only remove if still owned by this transaction (the lock may
                 // have been expired and overwritten by another digest).
-                if let Some(record) = inner.locks.get(obj_ref) {
-                    if record.digest == *tx_digest {
-                        trace!(?tx_digest, ?obj_ref, "soft-lock released");
-                        inner.locks.remove(obj_ref);
-                    }
+                if let Some(record) = inner.locks.get(obj_ref)
+                    && record.digest == *tx_digest
+                {
+                    trace!(?tx_digest, ?obj_ref, "soft-lock released");
+                    inner.locks.remove(obj_ref);
                 }
             }
         }

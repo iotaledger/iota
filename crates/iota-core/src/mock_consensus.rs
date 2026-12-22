@@ -87,20 +87,20 @@ impl MockConsensusClient {
                     Some(assigned_versions.into_map())
                 }
             };
-            if let ConsensusTransactionKind::CertifiedTransaction(tx) = tx.kind {
-                if tx.contains_shared_object() {
-                    let transaction = VerifiedExecutableTransaction::new_from_certificate(
-                        VerifiedCertificate::new_unchecked(*tx),
-                    );
-                    let env = ExecutionEnv::new().with_assigned_versions(
-                        assigned_versions
-                            .and_then(|mut map| map.remove(&transaction.key()))
-                            .unwrap_or_default(),
-                    );
-                    validator
-                        .execution_scheduler()
-                        .enqueue(vec![(transaction.into(), env)], &epoch_store);
-                }
+            if let ConsensusTransactionKind::CertifiedTransaction(tx) = tx.kind
+                && tx.contains_shared_object()
+            {
+                let transaction = VerifiedExecutableTransaction::new_from_certificate(
+                    VerifiedCertificate::new_unchecked(*tx),
+                );
+                let env = ExecutionEnv::new().with_assigned_versions(
+                    assigned_versions
+                        .and_then(|mut map| map.remove(&transaction.key()))
+                        .unwrap_or_default(),
+                );
+                validator
+                    .execution_scheduler()
+                    .enqueue(vec![(transaction.into(), env)], &epoch_store);
             }
         }
     }

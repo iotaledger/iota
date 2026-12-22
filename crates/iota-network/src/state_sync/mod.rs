@@ -1090,10 +1090,8 @@ where
                                     )
                             };
                             // Kick the event loop so it can start syncing.
-                            if on_same_chain {
-                                if let Some(sender) = weak_sender.upgrade() {
-                                    let _ = sender.send(StateSyncMessage::StartSyncJob).await;
-                                }
+                            if on_same_chain && let Some(sender) = weak_sender.upgrade() {
+                                let _ = sender.send(StateSyncMessage::StartSyncJob).await;
                             }
                             return;
                         }
@@ -1807,15 +1805,15 @@ async fn request_checkpoint_summary_from_peers(
         // before the call computes the digest again.
         let checkpoint_digest = checkpoint.digest();
         // Peer gave us a checkpoint whose digest does not match pinned digest
-        if let Some(pinned_digest) = pinned_digest {
-            if pinned_digest != *checkpoint_digest {
-                tracing::debug!(
-                    "peer returned checkpoint with digest that does not match pinned digest: expected {:?}, got {:?}",
-                    pinned_digest,
-                    checkpoint_digest
-                );
-                continue;
-            }
+        if let Some(pinned_digest) = pinned_digest
+            && pinned_digest != *checkpoint_digest
+        {
+            tracing::debug!(
+                "peer returned checkpoint with digest that does not match pinned digest: expected {:?}, got {:?}",
+                pinned_digest,
+                checkpoint_digest
+            );
+            continue;
         }
 
         return Some((checkpoint, peer.inner().peer_id()));
@@ -1959,7 +1957,7 @@ async fn sync_checkpoint_contents_from_checkpoint_archive_iteration<S>(
             .checked_add(1)
             .expect("Checkpoint seq num overflow");
 
-        let Some(ref checkpoint_archive_config) = checkpoint_archive_config else {
+        let Some(checkpoint_archive_config) = checkpoint_archive_config else {
             warn!("Checkpoint archive for state sync is not configured");
             return;
         };
@@ -2434,13 +2432,12 @@ where
             .ok()
             .and_then(Response::into_inner)
             .tap_none(|| trace!("peer unable to help sync"))
+            && let Ok(verified_contents) = contents.verify(digest)
         {
-            if let Ok(verified_contents) = contents.verify(digest) {
-                store
-                    .try_insert_checkpoint_contents(checkpoint, verified_contents.clone())
-                    .expect("store operation should not fail");
-                return Some(verified_contents.into_inner());
-            }
+            store
+                .try_insert_checkpoint_contents(checkpoint, verified_contents.clone())
+                .expect("store operation should not fail");
+            return Some(verified_contents.into_inner());
         }
     }
     debug!("no peers had checkpoint contents");

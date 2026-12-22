@@ -162,10 +162,10 @@ impl RestoreWithIndexes {
             if index_error.is_some() {
                 return;
             }
-            if let Some(indexer) = &mut partition_indexer {
-                if let Err(e) = indexer.index_object(&live_object.object) {
-                    index_error = Some(e);
-                }
+            if let Some(indexer) = &mut partition_indexer
+                && let Err(e) = indexer.index_object(&live_object.object)
+            {
+                index_error = Some(e);
             }
         });
         AuthorityStore::bulk_insert_live_objects(

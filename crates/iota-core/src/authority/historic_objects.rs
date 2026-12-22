@@ -238,7 +238,7 @@ impl HistoricObjects {
         // gone first.
         let interrupted: Vec<(EpochId, Arc<HistoricObjectsBucket>)> = buckets
             .iter()
-            .filter(|(&epoch, bucket)| epoch < earliest_retained || bucket.is_expiring())
+            .filter(|&(&epoch, bucket)| epoch < earliest_retained || bucket.is_expiring())
             .map(|(&epoch, bucket)| (epoch, bucket.clone()))
             .collect();
         for (epoch, bucket) in interrupted {
