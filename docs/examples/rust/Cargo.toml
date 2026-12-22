@@ -20,11 +20,11 @@ tokio = "1.46.1"
 iota-keys = { path = "../../../crates/iota-keys" }
 iota-move-build = { path = "../../../crates/iota-move-build" }
 iota-sdk = { path = "../../../crates/iota-sdk" }
-iota-sdk-crypto = { git = "https://github.com/iotaledger/iota-rust-sdk.git", rev = "ada7d977b25ad21ef6c7f91148def7bd892f3a5d", features = ["ed25519", "secp256k1", "secp256r1", "rand"] }
-iota-sdk-grpc-client = { git = "https://github.com/iotaledger/iota-rust-sdk.git", rev = "ada7d977b25ad21ef6c7f91148def7bd892f3a5d", features = ["unstable"] }
-iota-sdk-move-types = { git = "https://github.com/iotaledger/iota-rust-sdk.git", rev = "ada7d977b25ad21ef6c7f91148def7bd892f3a5d", features = ["serde", "unstable"] }
-iota-sdk-transaction-builder = { git = "https://github.com/iotaledger/iota-rust-sdk.git", rev = "ada7d977b25ad21ef6c7f91148def7bd892f3a5d", features = ["unstable"] }
-iota-sdk-types = { git = "https://github.com/iotaledger/iota-rust-sdk.git", rev = "ada7d977b25ad21ef6c7f91148def7bd892f3a5d", features = ["hash", "serde", "unstable"] }
+iota-sdk-crypto = { git = "https://github.com/iotaledger/iota-rust-sdk.git", rev = "b5209473a75f156b6c0be62557884efd161734a6", features = ["ed25519", "secp256k1", "secp256r1", "rand"] }
+iota-sdk-grpc-client = { git = "https://github.com/iotaledger/iota-rust-sdk.git", rev = "b5209473a75f156b6c0be62557884efd161734a6", features = ["unstable"] }
+iota-sdk-move-types = { git = "https://github.com/iotaledger/iota-rust-sdk.git", rev = "b5209473a75f156b6c0be62557884efd161734a6", features = ["serde", "unstable"] }
+iota-sdk-transaction-builder = { git = "https://github.com/iotaledger/iota-rust-sdk.git", rev = "b5209473a75f156b6c0be62557884efd161734a6", features = ["unstable"] }
+iota-sdk-types = { git = "https://github.com/iotaledger/iota-rust-sdk.git", rev = "b5209473a75f156b6c0be62557884efd161734a6", features = ["hash", "serde", "unstable"] }
 iota-types = { path = "../../../crates/iota-types" }
 move-binary-format = { path = "../../../external-crates/move/crates/move-binary-format", features = ["fuzzing"] }
 
