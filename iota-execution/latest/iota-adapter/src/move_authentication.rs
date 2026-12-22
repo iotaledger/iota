@@ -1247,7 +1247,9 @@ mod checked {
             .ok()
             .and_then(|name| Identifier::new(name).ok())
         else {
-            invariant_violation!("the authenticator function name should be a valid identifier")
+            invariant_violation!(
+                "the authenticator module or function name should be a valid identifier"
+            )
         };
         Ok(identifier)
     }
