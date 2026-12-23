@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"struct":["account_id","key_id","object_id","object_version","star"]};
