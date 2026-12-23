@@ -23,7 +23,7 @@ derive_more.workspace = true
 diesel = { workspace = true, features = ["chrono", "r2d2", "serde_json", "postgres"] }
 diesel_migrations = "2.2.0"
 downcast.workspace = true
-fastcrypto = { workspace = true, features = ["copy_key"] }
+fastcrypto.workspace = true
 futures.workspace = true
 indicatif.workspace = true
 itertools.workspace = true

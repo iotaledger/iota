@@ -14,7 +14,7 @@ use std::{
 
 use anyhow::{Context, bail};
 use camino::Utf8Path;
-use fastcrypto::{hash::HashFunction, traits::KeyPair};
+use fastcrypto::hash::HashFunction;
 use iota_config::genesis::{
     Genesis, GenesisCeremonyParameters, GenesisChainParameters, TokenDistributionSchedule,
     UnsignedGenesis,
@@ -33,7 +33,7 @@ use iota_types::{
     committee::Committee,
     crypto::{
         AuthorityKeyPair, AuthorityPublicKeyBytes, AuthoritySignInfo, AuthoritySignInfoTrait,
-        AuthoritySignature, DefaultHash, IotaAuthoritySignature,
+        AuthoritySignature, DefaultHash, IotaAuthoritySignature, to_fastcrypto_signature,
     },
     deny_list_v1::DENY_LIST_CREATE_FUNC,
     digests::ChainIdentifier,
@@ -152,7 +152,7 @@ impl Builder {
     }
 
     pub fn add_validator_signature(mut self, keypair: &AuthorityKeyPair) -> Self {
-        let name = keypair.public().into();
+        let name = keypair.into();
         assert!(
             self.validators.contains_key(&name),
             "provided keypair does not correspond to a validator in the validator set"
@@ -382,7 +382,7 @@ impl Builder {
             assert_eq!(validator.info.network_key, metadata.network_pubkey);
             assert_eq!(validator.info.protocol_key, metadata.protocol_pubkey);
             assert_eq!(
-                validator.proof_of_possession.as_ref().to_vec(),
+                validator.proof_of_possession.bytes().to_vec(),
                 metadata.proof_of_possession_bytes
             );
             assert_eq!(validator.info.name(), &metadata.name);
@@ -595,6 +595,9 @@ impl Builder {
 
             let path = entry.path();
             let sigs: AuthoritySignInfo = bcs::from_bytes(&fs::read(path)?)
+                .with_context(|| format!("unable to load validator signature for {path}"))?;
+            // Decoding accepts any 48 bytes as a signature.
+            to_fastcrypto_signature(&sigs.signature)
                 .with_context(|| format!("unable to load validator signature for {path}"))?;
             signatures.insert(sigs.authority, sigs);
         }
@@ -1180,7 +1183,6 @@ pub fn generate_genesis_system_object(
 
 #[cfg(test)]
 mod test {
-    use fastcrypto::traits::KeyPair;
     use iota_config::{
         genesis::*,
         local_ip_utils,
@@ -1189,10 +1191,11 @@ mod test {
     use iota_protocol_config::ProtocolVersion;
     use iota_sdk_types::Address;
     use iota_types::crypto::{
-        AuthorityKeyPair, NetworkPrivateKey, generate_proof_of_possession, get_key_pair_from_rng,
+        AuthorityKeyPair, AuthoritySignInfo, AuthoritySignature, NetworkPrivateKey,
+        generate_proof_of_possession, get_key_pair_from_rng,
     };
 
-    use crate::{Builder, validator_info::ValidatorInfo};
+    use crate::{Builder, GENESIS_BUILDER_SIGNATURE_DIR, validator_info::ValidatorInfo};
 
     #[test]
     fn allocation_csv() {
@@ -1213,11 +1216,7 @@ mod test {
         std::io::Write::write_all(&mut std::io::stdout(), &output).unwrap();
     }
 
-    #[test]
-    #[cfg_attr(msim, ignore)]
-    fn ceremony() {
-        let dir = tempfile::TempDir::new().unwrap();
-
+    fn builder_with_one_validator() -> (Builder, AuthorityKeyPair) {
         let authority_key: AuthorityKeyPair =
             get_key_pair_from_rng(&mut rand::rand_core::UnwrapErr(rand::rngs::SysRng)).1;
         let protocol_key: NetworkPrivateKey =
@@ -1227,7 +1226,7 @@ mod test {
             get_key_pair_from_rng(&mut rand::rand_core::UnwrapErr(rand::rngs::SysRng)).1;
         let validator = ValidatorInfo {
             name: "0".into(),
-            authority_key: authority_key.public().into(),
+            authority_key: (&authority_key).into(),
             protocol_key: protocol_key.public_key(),
             account_address,
             network_key: network_key.public_key(),
@@ -1241,7 +1240,14 @@ mod test {
             project_url: String::new(),
         };
         let pop = generate_proof_of_possession(&authority_key, account_address);
-        let mut builder = Builder::new().add_validator(validator, pop);
+        (Builder::new().add_validator(validator, pop), authority_key)
+    }
+
+    #[test]
+    #[cfg_attr(msim, ignore)]
+    fn ceremony() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut builder, _) = builder_with_one_validator();
 
         let genesis = builder.get_or_build_unsigned_genesis();
         for object in genesis.objects() {
@@ -1253,5 +1259,26 @@ mod test {
         }
         builder.save(dir.path()).unwrap();
         Builder::load(dir.path()).unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(msim, ignore)]
+    fn load_names_the_file_of_a_malformed_signature() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (builder, authority_key) = builder_with_one_validator();
+        builder
+            .add_validator_signature(&authority_key)
+            .save(dir.path())
+            .unwrap();
+        Builder::load(dir.path()).unwrap();
+
+        let signature_file = dir.path().join(GENESIS_BUILDER_SIGNATURE_DIR).join("0");
+        let mut signature: AuthoritySignInfo =
+            bcs::from_bytes(&std::fs::read(&signature_file).unwrap()).unwrap();
+        signature.signature = AuthoritySignature::new([0xff; AuthoritySignature::LENGTH]);
+        std::fs::write(&signature_file, bcs::to_bytes(&signature).unwrap()).unwrap();
+
+        let error = Builder::load(dir.path()).err().unwrap().to_string();
+        assert!(error.contains(signature_file.to_str().unwrap()), "{error}");
     }
 }

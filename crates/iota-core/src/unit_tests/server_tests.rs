@@ -4,7 +4,6 @@
 
 use std::{net::SocketAddr, num::NonZeroUsize};
 
-use fastcrypto::traits::KeyPair;
 use iota_config::{
     node::AuthorityOverloadConfig,
     setting::Setting,
@@ -25,8 +24,8 @@ use iota_test_transaction_builder::TestTransactionBuilder;
 use iota_types::{
     base_types::{AuthorityName, dbg_addr, dbg_object_id, random_object_ref},
     crypto::{
-        AccountPrivateKey, AuthorityKeyPair, AuthoritySignInfo, AuthoritySignature,
-        IotaAuthoritySignature, get_authority_key_pair, get_key_pair,
+        AccountPrivateKey, AuthorityKeyPair, AuthorityPublicKeyBytes, AuthoritySignInfo,
+        AuthoritySignature, IotaAuthoritySignature, get_authority_key_pair, get_key_pair,
     },
     error::{IotaError, UserInputError},
     executable_transaction::VerifiedExecutableTransaction,
@@ -124,11 +123,11 @@ async fn test_authority_reject_authority_capabilities() {
     // Create an authority capabilities message containing the authority's identity
     // and supported features
     let capabilities = AuthorityCapabilitiesV1::new(
-        AuthorityName::new(sender_key.public().pubkey.to_bytes()), // Authority identifier
-        Chain::Mainnet,                                            // Target blockchain network
-        SupportedProtocolVersions::new_for_testing(1, 10),         // Protocol version range
-        vec![],                                                    /* Empty capabilities list
-                                                                    * for this test */
+        AuthorityName::from(&sender_key), // Authority identifier
+        Chain::Mainnet,                   // Target blockchain network
+        SupportedProtocolVersions::new_for_testing(1, 10), // Protocol version range
+        vec![],                           /* Empty capabilities list
+                                           * for this test */
     );
 
     // Sign the capability message with the authority's private key
@@ -220,7 +219,7 @@ async fn test_handle_capability_notification_v1_feature_disabled() {
     ));
 
     let capabilities = AuthorityCapabilitiesV1::new(
-        AuthorityName::new(sender_key.public().pubkey.to_bytes()),
+        AuthorityName::from(&sender_key),
         Chain::Mainnet,
         SupportedProtocolVersions::new_for_testing(1, 10),
         vec![],
@@ -2247,7 +2246,7 @@ async fn test_v2_notify_capabilities_reject_unauthorized() {
 
     // Request from an unknown authority — should be rejected.
     let capabilities = AuthorityCapabilitiesV1::new(
-        AuthorityName::new(sender_key.public().pubkey.to_bytes()),
+        AuthorityName::from(&sender_key),
         Chain::Mainnet,
         SupportedProtocolVersions::new_for_testing(1, 10),
         vec![],
@@ -2327,7 +2326,7 @@ async fn test_v2_notify_capabilities_feature_disabled() {
     ));
 
     let capabilities = AuthorityCapabilitiesV1::new(
-        AuthorityName::new(sender_key.public().pubkey.to_bytes()),
+        AuthorityName::from(&sender_key),
         Chain::Mainnet,
         SupportedProtocolVersions::new_for_testing(1, 10),
         vec![],
@@ -2469,7 +2468,9 @@ async fn oversized_capability_notification_refused_without_holding_submit_permit
     let mut active_validators = committee_validators.clone();
     active_validators.push(EpochStartValidatorInfoV1 {
         iota_address: sender_address,
-        authority_pubkey: sender_key.public().clone(),
+        authority_pubkey: AuthorityPublicKeyBytes::from(&sender_key)
+            .try_into()
+            .unwrap(),
         network_pubkey: sender_network_key.public_key(),
         protocol_pubkey: sender_network_key.public_key(),
         iota_net_address: Multiaddr::empty(),
@@ -2540,7 +2541,7 @@ async fn oversized_capability_notification_refused_without_holding_submit_permit
         Arc::new(ValidatorServiceMetrics::new_for_tests()),
     );
 
-    let sender_name: AuthorityName = sender_key.public().into();
+    let sender_name: AuthorityName = (&sender_key).into();
     let sign = |capabilities: AuthorityCapabilitiesV1| {
         let signature = AuthoritySignature::new_secure(
             &IntentMessage::new(Intent::iota_app(AuthorityCapabilities), &capabilities),

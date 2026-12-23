@@ -384,36 +384,48 @@ impl IotaTxValidatorMetrics {
 mod tests {
     use std::sync::Arc;
 
-    use fastcrypto::traits::KeyPair as _;
+    use iota_config::node::ExpensiveSafetyCheckConfig;
     use iota_macros::sim_test;
+    use iota_multiaddr::Multiaddr;
     use iota_protocol_config::{Chain, OverrideGuard, ProtocolConfig, ProtocolVersion};
     use iota_sdk_types::{
         Identifier, ObjectId, SharedObjectReference, TransactionDigest, UserSignature,
+        crypto::{Intent, IntentMessage, IntentScope},
     };
     use iota_types::{
         attestation::{Attestation, AttestationData, AttestedTransaction},
-        crypto::AuthorityKeyPair,
+        base_types::AuthorityName,
+        crypto::{
+            AuthorityKeyPair, AuthoritySignInfo, AuthoritySignature, IotaAuthoritySignature,
+            NetworkPrivateKey, get_key_pair,
+        },
         error::{IotaError, IotaResult, UserInputError},
+        iota_system_state::epoch_start_iota_system_state::{
+            EpochStartSystemState, EpochStartSystemStateTrait, EpochStartValidatorInfoV1,
+        },
         messages_checkpoint::{CheckpointSignatureMessage, SignedCheckpointSummary},
         messages_consensus::{
-            ConsensusTransaction, ConsensusTransactionKind, MisbehaviorObservationsV1,
-            VersionedMisbehaviorReport,
+            AuthorityCapabilitiesV1, ConsensusTransaction, ConsensusTransactionKind,
+            MisbehaviorObservationsV1, SignedAuthorityCapabilitiesV1, VersionedMisbehaviorReport,
         },
         object::Object,
+        supported_protocol_versions::SupportedProtocolVersions,
         transaction::{
             CallArg, CertifiedTransaction, SenderSignedTransactionAPI, TransactionEnvelope,
         },
     };
-    use starfish_core::TransactionVerifier as _;
+    use starfish_core::{TransactionVerifier as _, ValidationError};
 
     use crate::{
         authority::{
-            AuthorityState, authority_per_epoch_store::AuthorityPerEpochStore,
+            AuthorityState,
+            authority_per_epoch_store::AuthorityPerEpochStore,
+            epoch_start_configuration::{EpochFlag, EpochStartConfiguration},
             test_authority_builder::TestAuthorityBuilder,
         },
         checkpoints::{CheckpointServiceNoop, CheckpointServiceNotify},
         consensus_adapter::consensus_tests::{test_certificates, test_gas_objects},
-        consensus_validator::{IotaTxValidator, IotaTxValidatorMetrics},
+        consensus_validator::{IotaTxValidator, IotaTxValidatorMetrics, tx_from_bytes},
         test_utils::{certified_summary, consensus_transaction_feature_gate},
     };
 
@@ -764,7 +776,7 @@ mod tests {
         let network_config = network_config_builder.build();
         let keypair = network_config.validator_configs()[0]
             .authority_key_pair()
-            .copy();
+            .clone();
         let mut builder = TestAuthorityBuilder::new().with_network_config(&network_config, 0);
         if let Some(version) = protocol_version {
             builder = builder
@@ -1085,6 +1097,133 @@ mod tests {
         );
         let result = validator.verify_batch(&[&bytes]);
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// Any 48 bytes decode as an authority signature, so block verification is
+    /// what rejects one that is not a curve point.
+    #[tokio::test]
+    async fn reject_authority_signature_that_is_not_a_curve_point() {
+        let state = TestAuthorityBuilder::new().build().await;
+        let genesis_store = state.epoch_store_for_testing();
+
+        // Signed capabilities are only accepted from an active validator outside
+        // the committee, so the next epoch gets one.
+        let (outsider_address, outsider_key): (_, AuthorityKeyPair) = get_key_pair();
+        let outsider = AuthorityName::from(&outsider_key);
+        let outsider_network_key = NetworkPrivateKey::random().public_key();
+        let start = genesis_store.epoch_start_state();
+        let committee_validators = start.committee_validators().to_vec();
+        let mut active_validators = committee_validators.clone();
+        active_validators.push(EpochStartValidatorInfoV1 {
+            iota_address: outsider_address,
+            authority_pubkey: outsider.try_into().unwrap(),
+            network_pubkey: outsider_network_key,
+            protocol_pubkey: outsider_network_key,
+            iota_net_address: Multiaddr::empty(),
+            p2p_address: Multiaddr::empty(),
+            primary_address: Multiaddr::empty(),
+            voting_power: 0,
+            hostname: "outsider".to_string(),
+        });
+        let epoch = genesis_store.epoch() + 1;
+        let next_start = EpochStartSystemState::new_v2(
+            epoch,
+            start.protocol_version().as_u64(),
+            start.reference_gas_price(),
+            false,
+            start.epoch_start_timestamp_ms(),
+            start.epoch_duration_ms(),
+            committee_validators,
+            active_validators,
+        );
+        let epoch_store = genesis_store
+            .new_at_next_epoch(
+                state.name,
+                next_start.get_iota_committee(),
+                EpochStartConfiguration::new(
+                    next_start,
+                    Default::default(),
+                    state.get_object_store(),
+                    EpochFlag::default_flags_for_new_epoch(&state.config),
+                )
+                .unwrap(),
+                state.get_backing_package_store().clone(),
+                &ExpensiveSafetyCheckConfig::new_disable_all(),
+                0,
+            )
+            .unwrap();
+        let validator = IotaTxValidator::new(
+            epoch_store,
+            Arc::new(CheckpointServiceNoop {}),
+            IotaTxValidatorMetrics::new(&Default::default()),
+        );
+
+        let summary = certified_summary(epoch, 1, None).into_data();
+        let summary_signature =
+            SignedCheckpointSummary::sign(epoch, &summary, &*state.secret, state.name).signature;
+        let checkpoint_signature = |signature| {
+            ConsensusTransaction::new_checkpoint_signature_message(CheckpointSignatureMessage {
+                summary: SignedCheckpointSummary::new_from_data_and_sig(
+                    summary.clone(),
+                    AuthoritySignInfo {
+                        epoch,
+                        authority: state.name,
+                        signature,
+                    },
+                ),
+            })
+        };
+
+        let capabilities = AuthorityCapabilitiesV1::new(
+            outsider,
+            Chain::Unknown,
+            SupportedProtocolVersions::SYSTEM_DEFAULT,
+            vec![],
+        );
+        let capabilities_signature = AuthoritySignature::new_secure(
+            &IntentMessage::new(
+                Intent::iota_app(IntentScope::AuthorityCapabilities),
+                &capabilities,
+            ),
+            &epoch,
+            &outsider_key,
+        );
+        let signed_capabilities = |signature| {
+            ConsensusTransaction::new_signed_capability_notification_v1(
+                SignedAuthorityCapabilitiesV1::new_from_data_and_sig(
+                    capabilities.clone(),
+                    signature,
+                ),
+            )
+        };
+
+        let malformed = AuthoritySignature::new([0xff; AuthoritySignature::LENGTH]);
+        for (valid, invalid) in [
+            (
+                checkpoint_signature(summary_signature),
+                checkpoint_signature(malformed),
+            ),
+            (
+                signed_capabilities(capabilities_signature),
+                signed_capabilities(malformed),
+            ),
+        ] {
+            validator
+                .verify_batch(&[&bcs::to_bytes(&valid).unwrap()])
+                .unwrap();
+
+            let bytes = bcs::to_bytes(&invalid).unwrap();
+            tx_from_bytes(&bytes).unwrap();
+            let result = validator.verify_batch(&[&bytes]);
+            assert!(
+                matches!(
+                    &result,
+                    Err(ValidationError::InvalidTransaction(error))
+                        if error.contains("Signature is not valid")
+                ),
+                "{result:?}"
+            );
+        }
     }
 
     /// Validator attestation off, as for `validator_attestation_off`, with
