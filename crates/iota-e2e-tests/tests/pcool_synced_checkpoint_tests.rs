@@ -10,7 +10,11 @@
 //! They are gated to the simulator because they stop nodes at fail points and
 //! pick the node to stop by its simulator node id.
 //!
-//! Run with: `cargo simtest -p iota-e2e-tests --test pcool_synced_checkpoint_tests`.
+//! Run with:
+//!
+//! ```sh
+//! cargo simtest -p iota-e2e-tests --test pcool_and_orchestrator_tests pcool_synced_checkpoint_tests::
+//! ```
 
 #![cfg(msim)]
 

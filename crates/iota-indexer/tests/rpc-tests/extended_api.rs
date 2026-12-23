@@ -1,7 +1,7 @@
 // Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{str::FromStr, sync::OnceLock, time::Duration};
+use std::{str::FromStr, sync::OnceLock};
 
 use diesel::{PgConnection, QueryDsl, RunQueryDsl, dsl::min, prelude::ExpressionMethods};
 use iota_indexer::{
@@ -31,7 +31,7 @@ use simulacrum::Simulacrum;
 use test_cluster::TestCluster;
 
 use crate::common::{
-    ApiTestSetup, SimulacrumTestSetup, indexer_wait_for_checkpoint,
+    ApiTestSetup, INDEXER_WAIT_TIMEOUT, SimulacrumTestSetup, indexer_wait_for_checkpoint,
     indexer_wait_for_checkpoint_pruned, indexer_wait_for_latest_checkpoint, retry_with_timeout,
     start_test_cluster_with_read_write_indexer,
 };
@@ -563,7 +563,7 @@ async fn analytics_resume_from_the_first_available_checkpoint_on_a_pruned_databa
     move_call_processor.move_call_processor_parallelism = 1;
     let move_call_task = tokio::spawn(async move { move_call_processor.start().await });
 
-    let first_tx_count_checkpoint = retry_with_timeout(Duration::from_secs(60), || async move {
+    let first_tx_count_checkpoint = retry_with_timeout(INDEXER_WAIT_TIMEOUT, || async move {
         query(store, |conn| {
             tx_count_metrics::table
                 .select(min(tx_count_metrics::checkpoint_sequence_number))
@@ -574,7 +574,7 @@ async fn analytics_resume_from_the_first_available_checkpoint_on_a_pruned_databa
     .await
     .expect("timeout waiting for a tx count metrics row");
     let first_address_metrics_checkpoint =
-        retry_with_timeout(Duration::from_secs(60), || async move {
+        retry_with_timeout(INDEXER_WAIT_TIMEOUT, || async move {
             query(store, |conn| {
                 address_metrics::table
                     .select(min(address_metrics::checkpoint))
@@ -584,7 +584,7 @@ async fn analytics_resume_from_the_first_available_checkpoint_on_a_pruned_databa
         })
         .await
         .expect("timeout waiting for an address metrics row");
-    let first_move_call_checkpoint = retry_with_timeout(Duration::from_secs(60), || async move {
+    let first_move_call_checkpoint = retry_with_timeout(INDEXER_WAIT_TIMEOUT, || async move {
         query(store, |conn| {
             move_calls::table
                 .select(min(move_calls::checkpoint_sequence_number))
