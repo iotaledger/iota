@@ -93,8 +93,8 @@ use crate::{
     },
     schema::{
         address_metrics, addresses, chain_identifier, checkpoints, display, epochs, events,
-        objects, objects_version, optimistic_transactions, packages, pruner_cp_watermark,
-        smart_account_keys, transactions, tx_global_order,
+        objects, objects_version, optimistic_transactions, packages, smart_account_keys,
+        transactions, tx_global_order,
     },
     store::{diesel_macro::*, package_resolver::IndexerStorePackageResolver},
     types::{IndexerResult, OwnerType},
@@ -3039,20 +3039,25 @@ impl<'a> DBReader<'a> {
         // After watermark checks, we can safely assume data is present in all tables
         let pool = self.main_reader.get_pool();
         let tx_range = run_query_async!(&pool, move |conn| {
-            pruner_cp_watermark::dsl::pruner_cp_watermark
+            checkpoints::dsl::checkpoints
                 .select((
-                    pruner_cp_watermark::min_tx_sequence_number,
-                    pruner_cp_watermark::max_tx_sequence_number,
+                    checkpoints::min_tx_sequence_number,
+                    checkpoints::max_tx_sequence_number,
                 ))
-                // we filter the pruner_cp_watermark table because it is indexed by
-                // checkpoint_sequence_number, transactions is not
-                .filter(pruner_cp_watermark::checkpoint_sequence_number.eq(checkpoint_seq as i64))
-                .first::<(i64, i64)>(conn)
+                // we filter the checkpoints table because it is indexed by
+                // sequence_number, transactions is not indexed by checkpoint
+                .filter(checkpoints::sequence_number.eq(checkpoint_seq as i64))
+                .first::<(Option<i64>, Option<i64>)>(conn)
         })
-        .context("failed to get transaction range from pruner_cp_watermark table")?;
+        .context("failed to get transaction range from checkpoints table")?;
+        let (Some(min_tx), Some(max_tx)) = tx_range else {
+            return Err(IndexerError::PersistentStorageDataCorruption(format!(
+                "checkpoint {checkpoint_seq} has no transaction range"
+            )));
+        };
 
         let mut query = transactions::dsl::transactions
-            .filter(transactions::tx_sequence_number.between(tx_range.0, tx_range.1))
+            .filter(transactions::tx_sequence_number.between(min_tx, max_tx))
             .into_boxed();
 
         let (min_tx_seq, max_tx_seq) = tx_seq_range;

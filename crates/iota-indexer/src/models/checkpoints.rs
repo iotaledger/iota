@@ -12,7 +12,7 @@ use iota_types::storage::EpochInfoV1Entry;
 
 use crate::{
     errors::IndexerError,
-    schema::{chain_identifier, checkpoints, pruner_cp_watermark},
+    schema::{chain_identifier, checkpoints},
     types::IndexedCheckpoint,
 };
 
@@ -270,24 +270,6 @@ impl TryFrom<StoredCheckpoint> for CheckpointSummary {
             end_of_epoch_data,
             version_specific_data,
         })
-    }
-}
-
-#[derive(Queryable, Insertable, Selectable, Debug, Clone, Default)]
-#[diesel(table_name = pruner_cp_watermark)]
-pub struct StoredCpTx {
-    pub checkpoint_sequence_number: i64,
-    pub min_tx_sequence_number: i64,
-    pub max_tx_sequence_number: i64,
-}
-
-impl From<&IndexedCheckpoint> for StoredCpTx {
-    fn from(c: &IndexedCheckpoint) -> Self {
-        Self {
-            checkpoint_sequence_number: c.sequence_number as i64,
-            min_tx_sequence_number: c.min_tx_sequence_number as i64,
-            max_tx_sequence_number: c.max_tx_sequence_number as i64,
-        }
     }
 }
 

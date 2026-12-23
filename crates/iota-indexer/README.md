@@ -155,7 +155,7 @@ When pruning is enabled, the following tables are subject to pruning:
 | Strategy                                          | Tables                                                                           |
 | ------------------------------------------------- | -------------------------------------------------------------------------------- |
 | **Epoch partition** (drop partition)              | `transactions`, `events`                                                         |
-| **By checkpoint** (DELETE)                        | `checkpoints`, `pruner_cp_watermark`                                             |
+| **By checkpoint** (DELETE)                        | `checkpoints`                                                                    |
 | **By transaction** (DELETE)                       | `event_*` (7 index tables), `tx_*` (10 index tables including `tx_global_order`) |
 | **By global sequence number** (DELETE with LIMIT) | `optimistic_transactions`                                                        |
 
