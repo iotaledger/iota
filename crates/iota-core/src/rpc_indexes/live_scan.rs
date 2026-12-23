@@ -348,16 +348,16 @@ impl<'a> RpcIndexesPartitionIndexer<'a> {
                 },
             );
         }
-        if self.groups.contains(&IndexGroup::Grpc) {
-            if let Some((key, info)) = try_create_package_version_info(object) {
-                self.buffers.package_version.insert(&key, &info)?;
-            }
+        if self.groups.contains(&IndexGroup::Grpc)
+            && let Some((key, info)) = try_create_package_version_info(object)
+        {
+            self.buffers.package_version.insert(&key, &info)?;
         }
         // `display` is shared by both API groups, unlike `package_version`.
-        if super::schema::maintains_display(self.groups) {
-            if let Some((key, info)) = try_create_display_index_info_from_object(object) {
-                merge_display_into(&mut self.display_metadata.lock(), key, info);
-            }
+        if super::schema::maintains_display(self.groups)
+            && let Some((key, info)) = try_create_display_index_info_from_object(object)
+        {
+            merge_display_into(&mut self.display_metadata.lock(), key, info);
         }
         // `account_key` is shared by both API groups, unlike `package_version`.
         if super::schema::maintains_account_key(self.groups) {
@@ -470,10 +470,10 @@ pub(super) struct LiveSetBackfillPartition<'a> {
 
 impl crate::par_index_live_object_set::LiveObjectIndexer for LiveSetBackfillPartition<'_> {
     fn index_object(&mut self, object: &Object) -> Result<(), StorageError> {
-        if let Some(display_metadata) = self.display_metadata {
-            if let Some((key, info)) = try_create_display_index_info_from_object(object) {
-                merge_display_into(&mut display_metadata.lock(), key, info);
-            }
+        if let Some(display_metadata) = self.display_metadata
+            && let Some((key, info)) = try_create_display_index_info_from_object(object)
+        {
+            merge_display_into(&mut display_metadata.lock(), key, info);
         }
         if let Some(rows) = &mut self.account_key_rows {
             // Written for every parent: the rows of parents that are not a
@@ -525,10 +525,10 @@ fn write_display_metadata(
     // type; the seed never replaces it with another object's.
     let mut rows = Vec::new();
     for (key, info) in display_metadata.into_inner() {
-        if let Some(stored) = tables.display.get(&key)? {
-            if stored.object_id != info.object_id || info.version <= stored.version {
-                continue;
-            }
+        if let Some(stored) = tables.display.get(&key)?
+            && (stored.object_id != info.object_id || info.version <= stored.version)
+        {
+            continue;
         }
         rows.push((key, info));
     }

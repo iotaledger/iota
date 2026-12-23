@@ -244,10 +244,10 @@ fn build_execution_error(
             .as_ref()
             .map(|source| source.to_string());
     }
-    if error_mask.contains(ExecutionError::COMMAND_INDEX_FIELD.name) {
-        if let Some(command_idx) = execution_error.command() {
-            exec_error.command_index = Some(command_idx);
-        }
+    if error_mask.contains(ExecutionError::COMMAND_INDEX_FIELD.name)
+        && let Some(command_idx) = execution_error.command()
+    {
+        exec_error.command_index = Some(command_idx);
     }
     Ok(ViewFunctionCallOutputs::default().with_execution_error(exec_error))
 }

@@ -2053,16 +2053,16 @@ impl AuthorityState {
         let signed = self.handle_transaction_impl(transaction, epoch_store).await;
         match signed {
             Ok(s) => {
-                if self.is_committee_validator(epoch_store) {
-                    if let Some(validator_tx_finalizer) = &self.validator_tx_finalizer {
-                        let tx = s.clone();
-                        let validator_tx_finalizer = validator_tx_finalizer.clone();
-                        let cache_reader = self.get_transaction_cache_reader().clone();
-                        let epoch_store = epoch_store.clone();
-                        spawn_monitored_task!(epoch_store.within_alive_epoch(
-                            validator_tx_finalizer.track_signed_tx(cache_reader, &epoch_store, tx)
-                        ));
-                    }
+                if self.is_committee_validator(epoch_store)
+                    && let Some(validator_tx_finalizer) = &self.validator_tx_finalizer
+                {
+                    let tx = s.clone();
+                    let validator_tx_finalizer = validator_tx_finalizer.clone();
+                    let cache_reader = self.get_transaction_cache_reader().clone();
+                    let epoch_store = epoch_store.clone();
+                    spawn_monitored_task!(epoch_store.within_alive_epoch(
+                        validator_tx_finalizer.track_signed_tx(cache_reader, &epoch_store, tx)
+                    ));
                 }
                 Ok(HandleTransactionResponse {
                     status: TransactionStatus::Signed(s.into_inner().into_sig()),
@@ -2722,42 +2722,42 @@ impl AuthorityState {
                 Ok(res) => res,
             };
 
-        if let Some(expected_effects_digest) = expected_effects_digest {
-            if effects.digest() != expected_effects_digest {
-                // We dont want to mask the original error, so we log it and continue.
-                match self.debug_dump_transaction_state(
-                    &digest,
-                    &effects,
-                    expected_effects_digest,
-                    &inner_temporary_store,
-                    transaction,
-                    transaction_dependency,
-                    &self.config.state_debug_dump_config,
-                ) {
-                    Ok(out_path) => {
-                        info!(
-                            "Dumped node state for transaction {} to {}",
-                            digest,
-                            out_path.as_path().display().to_string()
-                        );
-                    }
-                    Err(e) => {
-                        error!("Error dumping state for transaction {}: {e}", digest);
-                    }
+        if let Some(expected_effects_digest) = expected_effects_digest
+            && effects.digest() != expected_effects_digest
+        {
+            // We dont want to mask the original error, so we log it and continue.
+            match self.debug_dump_transaction_state(
+                &digest,
+                &effects,
+                expected_effects_digest,
+                &inner_temporary_store,
+                transaction,
+                transaction_dependency,
+                &self.config.state_debug_dump_config,
+            ) {
+                Ok(out_path) => {
+                    info!(
+                        "Dumped node state for transaction {} to {}",
+                        digest,
+                        out_path.as_path().display().to_string()
+                    );
                 }
-                error!(
-                    tx_digest = ?digest,
-                    ?expected_effects_digest,
-                    actual_effects = ?effects,
-                    "fork detected!"
-                );
-                panic!(
-                    "Transaction {} is expected to have effects digest {}, but got {}!",
-                    digest,
-                    expected_effects_digest,
-                    effects.digest(),
-                );
+                Err(e) => {
+                    error!("Error dumping state for transaction {}: {e}", digest);
+                }
             }
+            error!(
+                tx_digest = ?digest,
+                ?expected_effects_digest,
+                actual_effects = ?effects,
+                "fork detected!"
+            );
+            panic!(
+                "Transaction {} is expected to have effects digest {}, but got {}!",
+                digest,
+                expected_effects_digest,
+                effects.digest(),
+            );
         }
 
         fail_point!("crash");
@@ -4412,10 +4412,10 @@ impl AuthorityState {
             .historic_checkpoints
             .ensure(new_epoch)?;
         // Not fatal: checkpoint ingest also creates this bucket on demand.
-        if let Some(indexes) = &self.rpc_indexes_store {
-            if let Err(err) = indexes.ensure_history_bucket_exists(new_epoch) {
-                error!("Failed to open the RPC index history bucket of {new_epoch}: {err:?}");
-            }
+        if let Some(indexes) = &self.rpc_indexes_store
+            && let Err(err) = indexes.ensure_history_bucket_exists(new_epoch)
+        {
+            error!("Failed to open the RPC index history bucket of {new_epoch}: {err:?}");
         }
         Ok(())
     }
@@ -6230,27 +6230,27 @@ impl AuthorityState {
         effects_digest: &TransactionEffectsDigest,
         surface: &'static str,
     ) -> IotaResult<()> {
-        if let Some(previously_signed_digest) = epoch_store.get_signed_effects_digest(tx_digest)? {
-            if previously_signed_digest != *effects_digest {
-                self.metrics
-                    .signed_effects_equivocation_prevented
-                    .with_label_values(&[surface])
-                    .inc();
-                error!(
-                    ?tx_digest,
-                    ?previously_signed_digest,
-                    executed_digest = ?effects_digest,
-                    surface,
-                    "refusing to report effects that differ from previously signed effects"
-                );
-                return Err(IotaError::GenericAuthority {
-                    error: format!(
-                        "Refusing to report effects for transaction {tx_digest}: effects digest \
-                         {effects_digest} differs from previously signed effects digest \
-                         {previously_signed_digest}"
-                    ),
-                });
-            }
+        if let Some(previously_signed_digest) = epoch_store.get_signed_effects_digest(tx_digest)?
+            && previously_signed_digest != *effects_digest
+        {
+            self.metrics
+                .signed_effects_equivocation_prevented
+                .with_label_values(&[surface])
+                .inc();
+            error!(
+                ?tx_digest,
+                ?previously_signed_digest,
+                executed_digest = ?effects_digest,
+                surface,
+                "refusing to report effects that differ from previously signed effects"
+            );
+            return Err(IotaError::GenericAuthority {
+                error: format!(
+                    "Refusing to report effects for transaction {tx_digest}: effects digest \
+                     {effects_digest} differs from previously signed effects digest \
+                     {previously_signed_digest}"
+                ),
+            });
         }
         Ok(())
     }
@@ -6698,15 +6698,14 @@ impl AuthorityState {
             if let Some(digest) = capability
                 .supported_protocol_versions
                 .get_version_digest(target_protocol_version)
+                && digest == target_digest
             {
-                if digest == target_digest {
-                    // Find the validator's index in the active validators list
-                    if let Some(index) = active_validators
-                        .iter()
-                        .position(|name| AuthorityName::from(name) == capability.authority)
-                    {
-                        eligible_validators.push(index as u64);
-                    }
+                // Find the validator's index in the active validators list
+                if let Some(index) = active_validators
+                    .iter()
+                    .position(|name| AuthorityName::from(name) == capability.authority)
+                {
+                    eligible_validators.push(index as u64);
                 }
             }
         }

@@ -128,22 +128,22 @@ where
     Fut: Future<Output = Result<T, tonic::Status>>,
 {
     for _ in 0..attempts {
-        if let Err(status) = request().await {
-            if status.code() == Code::ResourceExhausted {
-                assert!(
-                    status.message().contains("Too many requests"),
-                    "unexpected block message: {status:?}"
-                );
-                assert_eq!(
-                    status
-                        .metadata()
-                        .get(X_IOTA_SDK_GRPC_CLIENT_VERSION_MIN)
-                        .and_then(|value| value.to_str().ok()),
-                    Some(IOTA_SDK_GRPC_CLIENT_VERSION_MIN),
-                    "blocked response without the minimum SDK client version: {status:?}"
-                );
-                return;
-            }
+        if let Err(status) = request().await
+            && status.code() == Code::ResourceExhausted
+        {
+            assert!(
+                status.message().contains("Too many requests"),
+                "unexpected block message: {status:?}"
+            );
+            assert_eq!(
+                status
+                    .metadata()
+                    .get(X_IOTA_SDK_GRPC_CLIENT_VERSION_MIN)
+                    .and_then(|value| value.to_str().ok()),
+                Some(IOTA_SDK_GRPC_CLIENT_VERSION_MIN),
+                "blocked response without the minimum SDK client version: {status:?}"
+            );
+            return;
         }
     }
     panic!("expected the traffic controller to block the client within {attempts} requests");

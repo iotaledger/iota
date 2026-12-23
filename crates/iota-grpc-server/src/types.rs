@@ -512,16 +512,15 @@ impl GrpcReader {
                     match result {
                         Ok(checkpoint_transaction) => {
                             // Collect and yield events as they reach size limits
-                            if let Some(events_mask) = events_mask {
-                                if let Some(ref tx_events) = checkpoint_transaction.events {
+                            if let Some(events_mask) = events_mask
+                                && let Some(ref tx_events) = checkpoint_transaction.events {
                                     // Filter raw events before SDK conversion
                                     for raw_event in &tx_events.0 {
                                         // Apply event filter if present
-                                        if let Some(evt_filter) = event_filter {
-                                            if !evt_filter.matches_event(raw_event) {
+                                        if let Some(evt_filter) = event_filter
+                                            && !evt_filter.matches_event(raw_event) {
                                                 continue; // Skip non-matching events
                                             }
-                                        }
                                         let grpc_event = grpc_event::Event::merge_from(raw_event, events_mask)
                                             .map_err(|e| e.with_context("failed to merge event"))?;
                                         let event_encoded_len = grpc_event.encoded_len();
@@ -555,16 +554,14 @@ impl GrpcReader {
                                         }
                                     }
                                 }
-                            }
 
                             // Build transaction only if transactions_mask is requested
                             if let Some(transactions_mask) = transactions_mask {
                                 // Apply transaction filter if present
-                                if let Some(tx_filter) = transaction_filter {
-                                    if !tx_filter.matches_transaction(&checkpoint_transaction) {
+                                if let Some(tx_filter) = transaction_filter
+                                    && !tx_filter.matches_transaction(&checkpoint_transaction) {
                                         continue; // Skip non-matching transactions
                                     }
-                                }
 
                                 let checkpoint_tx_ctx = CheckpointTransactionWithContext::new(
                                     checkpoint_transaction,
@@ -840,7 +837,7 @@ impl GrpcReader {
 
     /// Generic stream implementation for checkpoints
     fn create_generic_checkpoint_stream<T, S, R>(
-        &self,
+        self: Arc<Self>,
         mut rx: Receiver<Arc<T>>,
         subscriber_guard: SubscriberGuard,
         start_sequence_number: Option<u64>,
@@ -986,18 +983,18 @@ impl GrpcReader {
             let checkpoint_transaction =
                 result.map_err(|e| Status::internal(format!("failed to read transaction: {e}")))?;
 
-            if let Some(tx_filter) = transaction_filter {
-                if tx_filter.matches_transaction(&checkpoint_transaction) {
-                    return Ok(true);
-                }
+            if let Some(tx_filter) = transaction_filter
+                && tx_filter.matches_transaction(&checkpoint_transaction)
+            {
+                return Ok(true);
             }
 
-            if let Some(evt_filter) = event_filter {
-                if let Some(ref tx_events) = checkpoint_transaction.events {
-                    for event in &tx_events.0 {
-                        if evt_filter.matches_event(event) {
-                            return Ok(true);
-                        }
+            if let Some(evt_filter) = event_filter
+                && let Some(ref tx_events) = checkpoint_transaction.events
+            {
+                for event in &tx_events.0 {
+                    if evt_filter.matches_event(event) {
+                        return Ok(true);
                     }
                 }
             }
@@ -1069,7 +1066,7 @@ impl GrpcReader {
         // Clone for closures
         let masks_and_filters_historical = masks_and_filters.clone();
 
-        Box::new(Box::pin(reader.create_generic_checkpoint_stream(
+        Box::new(Box::pin(reader.clone().create_generic_checkpoint_stream(
             subscription.rx,
             subscription.guard,
             start_sequence_number,
@@ -1149,7 +1146,7 @@ impl GrpcReader {
             // Live data processor - extracts transactions from CheckpointData
             {
                 let last_message_time_live = last_message_time;
-                let reader_live = reader.clone();
+                let reader_live = reader;
                 move |item: Arc<IotaTypesCheckpointData>| {
                     let metrics = metrics.clone();
                     let masks_and_filters = masks_and_filters.clone();
@@ -1260,18 +1257,18 @@ impl GrpcReader {
             read_pruned_transactions(store, &mut reads, &needs, store_budget).await;
         }
         for read in &mut reads {
-            if let Ok(pending) = read {
-                if let Err(error) = pending.check_found(&needs) {
-                    *read = Err(error);
-                }
+            if let Ok(pending) = read
+                && let Err(error) = pending.check_found(&needs)
+            {
+                *read = Err(error);
             }
         }
         if needs.checkpoint {
             for read in &mut reads {
-                if let Ok(pending) = read {
-                    if let Err(error) = self.read_checkpoint(pending) {
-                        *read = Err(error);
-                    }
+                if let Ok(pending) = read
+                    && let Err(error) = self.read_checkpoint(pending)
+                {
+                    *read = Err(error);
                 }
             }
         }
@@ -1297,10 +1294,10 @@ impl GrpcReader {
         needs: &ReadNeeds,
     ) -> Result<PendingRead, RpcError> {
         let mut pending = PendingRead::new(*digest);
-        if needs.transaction {
-            if let Some(transaction) = self.state_reader.try_get_transaction(digest)? {
-                pending.set_transaction(&transaction, &needs.fields);
-            }
+        if needs.transaction
+            && let Some(transaction) = self.state_reader.try_get_transaction(digest)?
+        {
+            pending.set_transaction(&transaction, &needs.fields);
         }
         if needs.effects || (needs.checkpoint && self.has_transaction_fallback()) {
             pending.data.effects = self.state_reader.try_get_transaction_effects(digest)?;

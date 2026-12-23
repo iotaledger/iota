@@ -170,10 +170,9 @@ impl ValidatorClientMonitor {
     ) -> Vec<&'a AuthorityName> {
         let rng = rand::rng();
         let now = Instant::now();
-        let validators = self
-            .client_stats
+
+        self.client_stats
             .read()
-            .select_shuffled_preferred_validators(committee, now, rng);
-        validators
+            .select_shuffled_preferred_validators(committee, now, rng)
     }
 }

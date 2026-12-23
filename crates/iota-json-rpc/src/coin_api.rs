@@ -346,13 +346,11 @@ async fn find_package_object_id(
             .await?;
 
         for created in effect.created() {
-            if let Ok(object_read) = state.get_object_read(&created.reference().object_id) {
-                if let Ok(object) = object_read.into_object() {
-                    if matches!(object.data.opt_object_type(), Some(object_type) if object_type == &object_struct_tag) {
+            if let Ok(object_read) = state.get_object_read(&created.reference().object_id)
+                && let Ok(object) = object_read.into_object()
+                    && matches!(object.data.opt_object_type(), Some(object_type) if object_type == &object_struct_tag) {
                         return Ok(created.reference().object_id);
                     }
-                }
-            }
         }
         Err(IotaRpcInputError::GenericNotFound(format!(
             "Cannot find object [{object_struct_tag}] from [{package_id}] package event.",

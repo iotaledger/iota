@@ -595,9 +595,10 @@ impl LocalExec {
         &self,
         object_id: &ObjectId,
     ) -> Result<Option<Object>, ReplayEngineError> {
+        let object_ids = [*object_id];
         let resp = block_on({
             // info!("Downloading latest object {object_id}");
-            self.multi_download_latest(&[*object_id])
+            self.multi_download_latest(&object_ids)
         })
         .map(|mut q| {
             q.pop()

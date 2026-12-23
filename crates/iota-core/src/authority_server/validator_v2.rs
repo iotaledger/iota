@@ -540,10 +540,10 @@ impl ValidatorService {
         // A validator whose execution is overloaded sheds a share of the dry
         // runs, which use the same cores. Before the slot, so nothing is spent
         // on a submission it refuses.
-        if epoch_store.protocol_config().enable_validator_attestation() {
-            if let Err(e) = state.check_authority_overload_for_attestation(transaction.data()) {
-                return reject_for_overload(metrics, e);
-            }
+        if epoch_store.protocol_config().enable_validator_attestation()
+            && let Err(e) = state.check_authority_overload_for_attestation(transaction.data())
+        {
+            return reject_for_overload(metrics, e);
         }
 
         // Take this transaction's slot in the consensus queue and run the
@@ -558,18 +558,18 @@ impl ValidatorService {
         // A validator that is behind attests at old object versions, which the
         // judge refutes once they are older than the freshness window. This
         // check reads storage, so it comes after the ones that do not.
-        if epoch_store.protocol_config().enable_validator_attestation() {
-            if let Err(e) = state.check_execution_lag_for_attestation() {
-                return reject_for_overload(metrics, e);
-            }
+        if epoch_store.protocol_config().enable_validator_attestation()
+            && let Err(e) = state.check_execution_lag_for_attestation()
+        {
+            return reject_for_overload(metrics, e);
         }
 
         // Validate transaction.
-        if checks_admitted_validity() {
-            if let Err(e) = transaction.validity_check(&epoch_store.tx_validity_check_context()) {
-                let weight = normalize(&e);
-                return (TxStatusUpdate::Rejected { error: e }, weight);
-            }
+        if checks_admitted_validity()
+            && let Err(e) = transaction.validity_check(&epoch_store.tx_validity_check_context())
+        {
+            let weight = normalize(&e);
+            return (TxStatusUpdate::Rejected { error: e }, weight);
         }
 
         // Suppress duplicate resubmissions of a transaction that is still in
@@ -611,12 +611,12 @@ impl ValidatorService {
         iota_macros::fail_point_if!("attest-despite-cutoff", || {
             rejects_when_cut_off.set(false)
         });
-        if rejects_when_cut_off.get() {
-            if let Some(attestor) = epoch_store.own_index_if_cut_off() {
-                let error = IotaError::AttestorCutOff { attestor };
-                let weight = normalize(&error);
-                return (TxStatusUpdate::Rejected { error }, weight);
-            }
+        if rejects_when_cut_off.get()
+            && let Some(attestor) = epoch_store.own_index_if_cut_off()
+        {
+            let error = IotaError::AttestorCutOff { attestor };
+            let weight = normalize(&error);
+            return (TxStatusUpdate::Rejected { error }, weight);
         }
 
         // Verify user signature.
@@ -1248,13 +1248,12 @@ impl ValidatorService {
         if let Some(existing) = existing_capabilities
             .iter()
             .find(|cap| cap.authority == incoming_capability.authority)
+            && incoming_capability.generation <= existing.generation
         {
-            if incoming_capability.generation <= existing.generation {
-                return Ok((
-                    HandleCapabilityNotificationResponseV1 { _unused: false },
-                    Weight::one(),
-                ));
-            }
+            return Ok((
+                HandleCapabilityNotificationResponseV1 { _unused: false },
+                Weight::one(),
+            ));
         }
 
         if let Err(error) = self.consensus_adapter.check_consensus_overload() {

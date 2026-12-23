@@ -2070,10 +2070,10 @@ impl ObjectStoreGetExt for ObservedStore {
             "download panic injected by the test"
         );
         let started = self.num_downloads_started.fetch_add(1, Ordering::SeqCst);
-        if started == 0 {
-            if let Some(hook) = &self.before_first_download {
-                hook();
-            }
+        if started == 0
+            && let Some(hook) = &self.before_first_download
+        {
+            hook();
         }
         if let Some(max_in_flight) = self.throttle_above {
             let num_in_flight = self.num_downloads_in_flight();

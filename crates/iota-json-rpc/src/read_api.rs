@@ -1196,51 +1196,48 @@ async fn convert_to_response<S: PackageStore>(
     response.errors = cache.errors;
     let mut conversion_errors = vec![];
 
-    if opts.show_raw_input {
-        if let Some(transaction) = &cache.transaction {
-            match bcs::to_bytes(transaction.data()) {
-                Ok(raw_tx) => response.raw_transaction = raw_tx,
-                Err(e) => {
-                    conversion_errors.push(format!("failed to serialize raw transaction: {e}"))
-                }
+    if opts.show_raw_input
+        && let Some(transaction) = &cache.transaction
+    {
+        match bcs::to_bytes(transaction.data()) {
+            Ok(raw_tx) => response.raw_transaction = raw_tx,
+            Err(e) => conversion_errors.push(format!("failed to serialize raw transaction: {e}")),
+        }
+    }
+
+    if opts.show_input
+        && let Some(transaction) = cache.transaction
+    {
+        match module_cache {
+            Some(module_cache) => match IotaTransactionBlock::try_from(
+                transaction.into_data(),
+                module_cache,
+                cache.digest,
+            ) {
+                Ok(tx_block) => response.transaction = Some(tx_block),
+                Err(e) => conversion_errors.push(format!("failed to convert transaction: {e}")),
+            },
+            None => {
+                conversion_errors.push("failed to convert transaction: no module cache".to_string())
             }
         }
     }
 
-    if opts.show_input {
-        if let Some(transaction) = cache.transaction {
-            match module_cache {
-                Some(module_cache) => match IotaTransactionBlock::try_from(
-                    transaction.into_data(),
-                    module_cache,
-                    cache.digest,
-                ) {
-                    Ok(tx_block) => response.transaction = Some(tx_block),
-                    Err(e) => conversion_errors.push(format!("failed to convert transaction: {e}")),
-                },
-                None => conversion_errors
-                    .push("failed to convert transaction: no module cache".to_string()),
-            }
+    if opts.show_raw_effects
+        && let Some(effects) = &cache.effects
+    {
+        match bcs::to_bytes(effects) {
+            Ok(raw_effects) => response.raw_effects = raw_effects,
+            Err(e) => conversion_errors.push(format!("failed to serialize raw effects: {e}")),
         }
     }
 
-    if opts.show_raw_effects {
-        if let Some(effects) = &cache.effects {
-            match bcs::to_bytes(effects) {
-                Ok(raw_effects) => response.raw_effects = raw_effects,
-                Err(e) => conversion_errors.push(format!("failed to serialize raw effects: {e}")),
-            }
-        }
-    }
-
-    if opts.show_effects {
-        if let Some(effects) = cache.effects {
-            match IotaTransactionBlockEffects::from_native_with_clever_error(effects, resolver)
-                .await
-            {
-                Ok(effects) => response.effects = Some(effects),
-                Err(e) => conversion_errors.push(format!("failed to convert effects: {e}")),
-            }
+    if opts.show_effects
+        && let Some(effects) = cache.effects
+    {
+        match IotaTransactionBlockEffects::from_native_with_clever_error(effects, resolver).await {
+            Ok(effects) => response.effects = Some(effects),
+            Err(e) => conversion_errors.push(format!("failed to convert effects: {e}")),
         }
     }
 

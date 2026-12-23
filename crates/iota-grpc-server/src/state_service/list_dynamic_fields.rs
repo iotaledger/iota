@@ -254,11 +254,11 @@ fn load_dynamic_field(
                             //
                             // Clients should use `child_object` to access the full
                             // object, not BCS-decode `value` using `value_type`.
-                            if read_mask.contains(DynamicField::VALUE_TYPE_FIELD.name) {
-                                if let Some(struct_tag) = child_object.struct_tag() {
-                                    let type_tag = TypeTag::from(struct_tag);
-                                    message.value_type = Some(type_tag.to_canonical_string(true));
-                                }
+                            if read_mask.contains(DynamicField::VALUE_TYPE_FIELD.name)
+                                && let Some(struct_tag) = child_object.struct_tag()
+                            {
+                                let type_tag = TypeTag::from(struct_tag);
+                                message.value_type = Some(type_tag.to_canonical_string(true));
                             }
 
                             if let Some(submask) =
@@ -338,10 +338,10 @@ pub(crate) fn list_dynamic_fields(
     )?;
 
     let page_token: Option<PageToken> = decode_page_token(&page_token)?;
-    if let Some(ref t) = page_token {
-        if t.parent != parent_id {
-            return Err(page_token_mismatch());
-        }
+    if let Some(ref t) = page_token
+        && t.parent != parent_id
+    {
+        return Err(page_token_mismatch());
     }
 
     let cursor = page_token.as_ref().map(|t| t.cursor);
@@ -420,10 +420,8 @@ pub(crate) fn list_dynamic_fields(
     let has_more = iter.next().transpose().map_err(RpcError::from)?.is_some();
 
     let mut response = ListDynamicFieldsResponse::default().with_dynamic_fields(items);
-    if has_more {
-        if let Some(cursor_id) = last_read {
-            response = response.with_next_page_token(next_page_token(cursor_id));
-        }
+    if has_more && let Some(cursor_id) = last_read {
+        response = response.with_next_page_token(next_page_token(cursor_id));
     }
 
     Ok(response)

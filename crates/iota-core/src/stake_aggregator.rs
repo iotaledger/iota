@@ -322,7 +322,10 @@ where
     K: Hash + Eq,
 {
     #[expect(dead_code)]
-    pub fn authorities_for_key(&self, k: &K) -> Option<impl Iterator<Item = &AuthorityName>> {
+    pub fn authorities_for_key(
+        &self,
+        k: &K,
+    ) -> Option<impl Iterator<Item = &AuthorityName> + use<'_, K, V, STRENGTH>> {
         self.stake_maps.get(k).map(|(_, agg)| agg.keys())
     }
 

@@ -195,16 +195,16 @@ impl TrafficController {
             self.metrics.tally_handled.inc();
             self.client_access.block(response, BlockReason::Spam);
         }
-        if let Some((error_weight, error_type)) = &tally.error_info {
-            if error_weight.is_sampled() {
-                self.metrics
-                    .tally_error_types
-                    .with_label_values(&[error_type.as_str()])
-                    .inc();
-                let response = policies.error.charge(&tally);
-                self.metrics.error_tally_handled.inc();
-                self.client_access.block(response, BlockReason::Error);
-            }
+        if let Some((error_weight, error_type)) = &tally.error_info
+            && error_weight.is_sampled()
+        {
+            self.metrics
+                .tally_error_types
+                .with_label_values(&[error_type.as_str()])
+                .inc();
+            let response = policies.error.charge(&tally);
+            self.metrics.error_tally_handled.inc();
+            self.client_access.block(response, BlockReason::Error);
         }
     }
 

@@ -99,10 +99,10 @@ impl BucketPaths {
         options: &rocksdb::Options,
         epoch: EpochId,
     ) -> rocksdb::Options {
-        if self.root.exists() {
-            if let Err(e) = self.create_dir(epoch) {
-                warn!("{e}");
-            }
+        if self.root.exists()
+            && let Err(e) = self.create_dir(epoch)
+        {
+            warn!("{e}");
         }
         self.cf_options(options, epoch)
     }

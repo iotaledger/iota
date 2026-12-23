@@ -843,17 +843,14 @@ impl<T: Send + Sync, V: store::SimulatorStore + Send + Sync> GrpcStateReader for
                 .map(|cp| cp.sequence_number())?;
 
             for seq in (0..=highest_seq).rev() {
-                if let Some(checkpoint) = store.get_checkpoint_by_sequence_number(seq) {
-                    if let Some(contents) =
+                if let Some(checkpoint) = store.get_checkpoint_by_sequence_number(seq)
+                    && let Some(contents) =
                         store.get_checkpoint_contents_by_digest(&checkpoint.contents_digest)
-                    {
-                        if contents
-                            .iter()
-                            .any(|exec_digests| exec_digests.transaction == *digest)
-                        {
-                            return Some(checkpoint.sequence_number());
-                        }
-                    }
+                    && contents
+                        .iter()
+                        .any(|exec_digests| exec_digests.transaction == *digest)
+                {
+                    return Some(checkpoint.sequence_number());
                 }
             }
             None

@@ -1094,7 +1094,7 @@ async fn test_tto_two_receives_of_one_child_in_one_commit(
         .unwrap();
 
     let receive_through = async |parent: OwnedObjectReference, gas_index: usize| {
-        let transaction = build_programmable_transaction(
+        build_programmable_transaction(
             &runner.authority_state,
             &runner.gas_object_ids[gas_index],
             &runner.sender,
@@ -1111,8 +1111,7 @@ async fn test_tto_two_receives_of_one_child_in_one_commit(
             TEST_ONLY_GAS_UNIT_FOR_PUBLISH,
         )
         .await
-        .unwrap();
-        transaction
+        .unwrap()
     };
     let valid = receive_through(parent, 1).await;
     let fake = receive_through(fake_parent, 2).await;

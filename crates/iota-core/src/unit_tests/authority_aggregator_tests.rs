@@ -3277,12 +3277,11 @@ async fn aggregator_with_one_validator_forging_extended_data(
             };
             v1.events_digest = Some(forged_events.digest());
             for changed in v1.changed_objects.iter_mut() {
-                if changed.object_id == gas3.id() {
-                    if let iota_sdk_types::ObjectOut::ObjectWrite { digest, .. } =
+                if changed.object_id == gas3.id()
+                    && let iota_sdk_types::ObjectOut::ObjectWrite { digest, .. } =
                         &mut changed.output_state
-                    {
-                        *digest = forged_gas.object_ref().digest;
-                    }
+                {
+                    *digest = forged_gas.object_ref().digest;
                 }
             }
             let state = states.iter().find(|s| s.name == forger).unwrap();

@@ -780,14 +780,13 @@ impl ValidatorService {
         if let Some(existing) = existing_capabilities
             .iter()
             .find(|cap| cap.authority == incoming_capability.authority)
+            && incoming_capability.generation <= existing.generation
         {
-            if incoming_capability.generation <= existing.generation {
-                // Return successfully if generation is lower or equal - already processed
-                return Ok((
-                    tonic::Response::new(HandleCapabilityNotificationResponseV1 { _unused: false }),
-                    Weight::one(),
-                ));
-            }
+            // Return successfully if generation is lower or equal - already processed
+            return Ok((
+                tonic::Response::new(HandleCapabilityNotificationResponseV1 { _unused: false }),
+                Weight::one(),
+            ));
         }
         if let Err(error) = self.consensus_adapter.check_consensus_overload() {
             self.metrics

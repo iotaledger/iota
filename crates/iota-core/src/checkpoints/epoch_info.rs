@@ -333,10 +333,10 @@ impl CheckpointStore {
             }
             next += 1;
         }
-        if let Some(highest) = next.checked_sub(1) {
-            if Some(highest) > current {
-                self.tables.epoch_info_watermark.insert(&(), &highest)?;
-            }
+        if let Some(highest) = next.checked_sub(1)
+            && Some(highest) > current
+        {
+            self.tables.epoch_info_watermark.insert(&(), &highest)?;
         }
         Ok(())
     }

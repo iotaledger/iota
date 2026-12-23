@@ -46,7 +46,11 @@ pub async fn quorum_map_then_reduce_with_timeout_and_prefs<
 ) -> Result<
     (
         R,
-        FuturesUnordered<impl Future<Output = (K, Result<V, E>)> + 'a>,
+        FuturesUnordered<
+            impl Future<Output = (K, Result<V, E>)>
+            + 'a
+            + use<'a, C, K, Client, S, V, R, E, FMap, FReduce>,
+        >,
     ),
     S,
 >

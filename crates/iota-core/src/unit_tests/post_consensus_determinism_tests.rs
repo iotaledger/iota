@@ -1549,10 +1549,10 @@ impl FakeStore {
         };
         let is_latest = versions.keys().next_back() == Some(&key.1);
         assert!(!is_latest, "expiry never deletes the latest version");
-        if let Some(entry) = versions.get_mut(&key.1) {
-            if let StoredVersion::Live { pruned, .. } = &mut entry.version {
-                *pruned = true;
-            }
+        if let Some(entry) = versions.get_mut(&key.1)
+            && let StoredVersion::Live { pruned, .. } = &mut entry.version
+        {
+            *pruned = true;
         }
     }
 
@@ -3174,13 +3174,13 @@ impl<'a> Validator<'a> {
                         && self.executed.contains_key(&candidate.digest) =>
                 {
                     for reference in &candidate.owned_inputs {
-                        if let Some(holder) = self.find_lock(reference, &commit_locks)? {
-                            if holder != candidate.digest {
-                                return self.fail(format!(
-                                    "executed {} has {reference:?} locked by {holder}",
-                                    candidate.digest
-                                ));
-                            }
+                        if let Some(holder) = self.find_lock(reference, &commit_locks)?
+                            && holder != candidate.digest
+                        {
+                            return self.fail(format!(
+                                "executed {} has {reference:?} locked by {holder}",
+                                candidate.digest
+                            ));
                         }
                     }
                     if let Some(address) = candidate.claim {
@@ -3208,14 +3208,14 @@ impl<'a> Validator<'a> {
                 _ => {
                     let mut conflict = None;
                     for reference in &candidate.owned_inputs {
-                        if let Some(holder) = self.find_lock(reference, &commit_locks)? {
-                            if holder != candidate.digest {
-                                conflict = Some(IotaError::ObjectLockConflict {
-                                    obj_ref: *reference,
-                                    pending_transaction: holder,
-                                });
-                                break;
-                            }
+                        if let Some(holder) = self.find_lock(reference, &commit_locks)?
+                            && holder != candidate.digest
+                        {
+                            conflict = Some(IotaError::ObjectLockConflict {
+                                obj_ref: *reference,
+                                pending_transaction: holder,
+                            });
+                            break;
                         }
                     }
                     let account_rule = match conflict {
@@ -3244,13 +3244,13 @@ impl<'a> Validator<'a> {
                     }
                 }
             };
-            if let Some(saved) = &saved {
-                if *saved != verdict {
-                    return self.fail(format!(
-                        "saved decision changed at {commit} for {}: saved {saved:?}, now {verdict:?}",
-                        describe_candidate(candidate)
-                    ));
-                }
+            if let Some(saved) = &saved
+                && *saved != verdict
+            {
+                return self.fail(format!(
+                    "saved decision changed at {commit} for {}: saved {saved:?}, now {verdict:?}",
+                    describe_candidate(candidate)
+                ));
             }
             let expected_verdict = expected
                 .verdict(&candidate.digest)

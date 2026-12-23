@@ -57,13 +57,20 @@ async fn build_pcool_cluster(use_execution_scheduler: bool) -> TestCluster {
     // node in this one process, so this selects the scheduler
     // cluster-wide; nextest/simtest isolate each test in its own process, so it
     // does not leak. Must be set before the nodes are constructed.
-    // SAFETY (edition 2021): plain env mutation, no other threads race it here.
     if use_execution_scheduler {
-        std::env::set_var("ENABLE_EXECUTION_SCHEDULER", "1");
-        std::env::remove_var("ENABLE_TRANSACTION_MANAGER");
+        // SAFETY: runs on the test thread before the cluster is built, so nothing
+        // else reads or writes the environment yet.
+        unsafe {
+            std::env::set_var("ENABLE_EXECUTION_SCHEDULER", "1");
+            std::env::remove_var("ENABLE_TRANSACTION_MANAGER");
+        }
     } else {
-        std::env::set_var("ENABLE_TRANSACTION_MANAGER", "1");
-        std::env::remove_var("ENABLE_EXECUTION_SCHEDULER");
+        // SAFETY: runs on the test thread before the cluster is built, so nothing
+        // else reads or writes the environment yet.
+        unsafe {
+            std::env::set_var("ENABLE_TRANSACTION_MANAGER", "1");
+            std::env::remove_var("ENABLE_EXECUTION_SCHEDULER");
+        }
     }
     TestClusterBuilder::new()
         // Long epoch so reconfiguration never interferes mid-test.

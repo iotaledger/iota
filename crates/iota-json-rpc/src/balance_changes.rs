@@ -136,24 +136,24 @@ async fn fetch_coins<P: ObjectProvider<Error = E>, E>(
     for (id, version, digest_opt) in objects {
         // TODO: use multi get object
         let o = object_provider.get_object(id, version).await?;
-        if let Some(object_type) = o.data.opt_object_type() {
-            if object_type.is_coin() {
-                if let Some(digest) = digest_opt {
-                    // TODO: can we return Err here instead?
-                    assert_eq!(
-                        *digest,
-                        o.digest(),
-                        "Object digest mismatch--got bad data from object_provider?"
-                    )
-                }
-                let coin_type = object_type.type_params()[0].clone();
-                all_mutated_coins.push((
-                    o.owner,
-                    coin_type,
-                    // we know this is a coin, safe to unwrap
-                    Coin::extract_balance_if_coin(&o).unwrap().unwrap(),
-                ))
+        if let Some(object_type) = o.data.opt_object_type()
+            && object_type.is_coin()
+        {
+            if let Some(digest) = digest_opt {
+                // TODO: can we return Err here instead?
+                assert_eq!(
+                    *digest,
+                    o.digest(),
+                    "Object digest mismatch--got bad data from object_provider?"
+                )
             }
+            let coin_type = object_type.type_params()[0].clone();
+            all_mutated_coins.push((
+                o.owner,
+                coin_type,
+                // we know this is a coin, safe to unwrap
+                Coin::extract_balance_if_coin(&o).unwrap().unwrap(),
+            ))
         }
     }
     Ok(all_mutated_coins)

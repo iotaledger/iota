@@ -539,10 +539,10 @@ impl CheckpointStore {
         &self,
         watermark: CheckpointWatermark,
     ) -> Result<Option<(CheckpointSequenceNumber, CheckpointDigest)>, TypedStoreError> {
-        if matches!(watermark, CheckpointWatermark::HighestSynced) {
-            if let Some(in_memory) = self.synced_in_memory.get() {
-                return Ok(*in_memory.highest_synced.lock());
-            }
+        if matches!(watermark, CheckpointWatermark::HighestSynced)
+            && let Some(in_memory) = self.synced_in_memory.get()
+        {
+            return Ok(*in_memory.highest_synced.lock());
         }
         self.tables.watermarks.get(&watermark)
     }
@@ -2087,14 +2087,13 @@ impl CheckpointBuilder {
                 .tables
                 .locally_computed_checkpoints
                 .get(&summary.sequence_number)?
+                && previously_computed_summary != *summary
             {
-                if previously_computed_summary != *summary {
-                    // Panic so that we don't send out an equivocating checkpoint sig.
-                    fatal!(
-                        "Checkpoint {} was previously built with a different result: {previously_computed_summary:?} vs {summary:?}",
-                        summary.sequence_number,
-                    );
-                }
+                // Panic so that we don't send out an equivocating checkpoint sig.
+                fatal!(
+                    "Checkpoint {} was previously built with a different result: {previously_computed_summary:?} vs {summary:?}",
+                    summary.sequence_number,
+                );
             }
 
             all_tx_digests.extend(contents.iter().map(|digests| digests.transaction));
@@ -2432,15 +2431,15 @@ impl CheckpointBuilder {
                 .map(|(_, c)| c.sequence_number + 1)
                 .unwrap_or_default();
             let mut timestamp_ms = details.timestamp_ms;
-            if let Some((_, last_checkpoint)) = &last_checkpoint {
-                if last_checkpoint.timestamp_ms > timestamp_ms {
-                    // The first consensus commit of an epoch can have zero timestamp.
-                    debug!(
-                        "Decrease of checkpoint timestamp, possibly due to epoch change. Sequence: {}, previous: {}, current: {}",
-                        sequence_number, last_checkpoint.timestamp_ms, timestamp_ms,
-                    );
-                    timestamp_ms = last_checkpoint.timestamp_ms;
-                }
+            if let Some((_, last_checkpoint)) = &last_checkpoint
+                && last_checkpoint.timestamp_ms > timestamp_ms
+            {
+                // The first consensus commit of an epoch can have zero timestamp.
+                debug!(
+                    "Decrease of checkpoint timestamp, possibly due to epoch change. Sequence: {}, previous: {}, current: {}",
+                    sequence_number, last_checkpoint.timestamp_ms, timestamp_ms,
+                );
+                timestamp_ms = last_checkpoint.timestamp_ms;
             }
 
             let (chunk_transactions, mut effects, mut signatures, mut attestations): (
@@ -3667,17 +3666,16 @@ impl CheckpointServiceNotify for CheckpointService {
 
         if let Some(highest_verified_checkpoint) =
             self.tables.get_highest_verified_checkpoint_seq_number()?
+            && sequence <= highest_verified_checkpoint
         {
-            if sequence <= highest_verified_checkpoint {
-                trace!(
-                    checkpoint_seq = sequence,
-                    "Ignore checkpoint signature from {} - already certified", signer,
-                );
-                self.metrics
-                    .last_ignored_checkpoint_signature_received
-                    .set(sequence as i64);
-                return Ok(());
-            }
+            trace!(
+                checkpoint_seq = sequence,
+                "Ignore checkpoint signature from {} - already certified", signer,
+            );
+            self.metrics
+                .last_ignored_checkpoint_signature_received
+                .set(sequence as i64);
+            return Ok(());
         }
         trace!(
             checkpoint_seq = sequence,

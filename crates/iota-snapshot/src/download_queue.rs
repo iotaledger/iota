@@ -725,8 +725,11 @@ mod tests {
 
         fn start_attempt<'a>(
             &self,
-        ) -> impl FnMut(&Path, &&'static str) -> BoxFuture<'a, Result<&'static str, FailedAttempt>>
-        {
+        ) -> impl FnMut(
+            &Path,
+            &&'static str,
+        ) -> BoxFuture<'a, Result<&'static str, FailedAttempt>>
+        + use<'a> {
             let attempts = self.attempts.clone();
             let log = self.log.clone();
             let start = self.start;

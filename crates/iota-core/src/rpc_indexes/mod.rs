@@ -542,10 +542,10 @@ impl IndexStoreTables {
                             &self.dynamic_field,
                             [DynamicFieldKey::new(object_id, removed_object.id())],
                         )?;
-                        if index_account_key {
-                            if let Some(key) = try_create_account_key(removed_object) {
-                                batch.delete_batch(&self.account_key, [key])?;
-                            }
+                        if index_account_key
+                            && let Some(key) = try_create_account_key(removed_object)
+                        {
+                            batch.delete_batch(&self.account_key, [key])?;
                         }
                     }
                     Owner::Shared(_) | Owner::Immutable => {}
@@ -577,10 +577,10 @@ impl IndexStoreTables {
                             }
                             // The key is part of the row, so a rotation
                             // replaces the row even under the same owner.
-                            if index_account_key {
-                                if let Some(key) = try_create_account_key(old_object) {
-                                    batch.delete_batch(&self.account_key, [key])?;
-                                }
+                            if index_account_key
+                                && let Some(key) = try_create_account_key(old_object)
+                            {
+                                batch.delete_batch(&self.account_key, [key])?;
                             }
                         }
                         Owner::Shared(_) | Owner::Immutable => {}
@@ -608,17 +608,15 @@ impl IndexStoreTables {
                                 [(DynamicFieldKey::new(parent, object.id()), ())],
                             )?;
                         }
-                        if index_account_key {
-                            if let Some(key) = try_create_account_key(object) {
-                                // Attaching or rotating a key takes the
-                                // account's `&mut UID`, so the account is among
-                                // this transaction's outputs.
-                                let outputs = outputs_by_id.get_or_insert_with(|| {
-                                    tx.output_objects.iter().map(|o| (o.id(), o)).collect()
-                                });
-                                if outputs.get(&parent).is_some_and(|o| is_smart_account(o)) {
-                                    batch.insert_batch(&self.account_key, [(key, ())])?;
-                                }
+                        if index_account_key && let Some(key) = try_create_account_key(object) {
+                            // Attaching or rotating a key takes the
+                            // account's `&mut UID`, so the account is among
+                            // this transaction's outputs.
+                            let outputs = outputs_by_id.get_or_insert_with(|| {
+                                tx.output_objects.iter().map(|o| (o.id(), o)).collect()
+                            });
+                            if outputs.get(&parent).is_some_and(|o| is_smart_account(o)) {
+                                batch.insert_batch(&self.account_key, [(key, ())])?;
                             }
                         }
                     }
@@ -645,10 +643,8 @@ impl IndexStoreTables {
                         },
                     );
                 }
-                if index_grpc {
-                    if let Some((key, info)) = try_create_package_version_info(object) {
-                        package_versions.push((key, info));
-                    }
+                if index_grpc && let Some((key, info)) = try_create_package_version_info(object) {
+                    package_versions.push((key, info));
                 }
             }
         }
@@ -1897,15 +1893,15 @@ impl RpcIndexesStore {
                 );
                 break;
             }
-            if let Some(horizon) = self.backfill_retention_horizon(summary.epoch) {
-                if summary.epoch < horizon {
-                    info!(
-                        "Stopping the RPC index history backfill at checkpoint {next}: epoch {} \
-                         is past the index retention, the next pruning pass would drop it again",
-                        summary.epoch
-                    );
-                    break;
-                }
+            if let Some(horizon) = self.backfill_retention_horizon(summary.epoch)
+                && summary.epoch < horizon
+            {
+                info!(
+                    "Stopping the RPC index history backfill at checkpoint {next}: epoch {} \
+                     is past the index retention, the next pruning pass would drop it again",
+                    summary.epoch
+                );
+                break;
             }
             if let Err(e) =
                 self.replay_checkpoint_history(authority_store, checkpoint_store, &summary)

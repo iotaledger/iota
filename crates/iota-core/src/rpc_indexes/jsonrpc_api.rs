@@ -917,7 +917,7 @@ impl RpcIndexesStore {
         cursor: Option<&OwnerIndexKey>,
         type_filter: OwnerTypeFilter,
     ) -> IotaResult<
-        impl Iterator<Item = Result<(OwnerIndexKey, OwnerIndexInfo), TypedStoreError>> + '_,
+        impl Iterator<Item = Result<(OwnerIndexKey, OwnerIndexInfo), TypedStoreError>> + '_ + use<'_>,
     > {
         self.owner_iter_at(owner, cursor, type_filter, None)
     }
@@ -931,7 +931,7 @@ impl RpcIndexesStore {
         type_filter: OwnerTypeFilter,
         snapshot: Option<Arc<SharedDbSnapshot>>,
     ) -> IotaResult<
-        impl Iterator<Item = Result<(OwnerIndexKey, OwnerIndexInfo), TypedStoreError>> + '_,
+        impl Iterator<Item = Result<(OwnerIndexKey, OwnerIndexInfo), TypedStoreError>> + '_ + use<'_>,
     > {
         let (lower_bound, upper_bound) = owner_bounds(owner, cursor, &type_filter);
         let range = (lower_bound, Bound::Excluded(upper_bound));
@@ -1135,10 +1135,10 @@ impl RpcIndexesStore {
             return balance;
         }
         // cache miss, lookup in all balance cache
-        if let Some(Ok(all_balance)) = self.caches.all_balances.get(&owner) {
-            if let Some(balance) = all_balance.get(&coin_type) {
-                return Ok(*balance);
-            }
+        if let Some(Ok(all_balance)) = self.caches.all_balances.get(&owner)
+            && let Some(balance) = all_balance.get(&coin_type)
+        {
+            return Ok(*balance);
         }
         let commits = self.caches.commit_count(owner);
         let balance = self.get_balance_from_db(owner, &coin_type);

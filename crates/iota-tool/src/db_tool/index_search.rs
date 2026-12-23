@@ -274,10 +274,10 @@ where
         for result in map.safe_iter_with_bounds(Some(start.clone()), upper_bound) {
             let (key, value) = result?;
             entries.push((format!("{key:?}"), format!("{value:?}")));
-            if let SearchRange::Count(count) = &termination {
-                if entries.len() as u64 >= *count {
-                    return Ok(entries);
-                }
+            if let SearchRange::Count(count) = &termination
+                && entries.len() as u64 >= *count
+            {
+                return Ok(entries);
             }
         }
     }

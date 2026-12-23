@@ -580,15 +580,14 @@ fn is_valid_fqdn(hostname: &str, allow_localhost_dns: bool) -> bool {
     }
 
     // For TLD, we allow punycode (xn--) or pure alphabetic
-    let is_valid_tld = if tld.starts_with("xn--") {
+
+    if tld.starts_with("xn--") {
         // Punycode TLD - already validated as DNS label above
         true
     } else {
         // Regular TLD - should be alphabetic only
         tld.chars().all(|c| c.is_ascii_alphabetic())
-    };
-
-    is_valid_tld
+    }
 }
 
 /// Validates a single DNS label according to RFC 1035

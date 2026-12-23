@@ -105,10 +105,10 @@ pub(crate) fn list_smart_accounts_by_key(
     )?;
 
     let page_token: Option<PageToken> = decode_page_token(&page_token)?;
-    if let Some(ref t) = page_token {
-        if t.scheme != public_key.scheme.flag || t.public_key != public_key.raw_bytes {
-            return Err(page_token_mismatch());
-        }
+    if let Some(ref t) = page_token
+        && (t.scheme != public_key.scheme.flag || t.public_key != public_key.raw_bytes)
+    {
+        return Err(page_token_mismatch());
     }
     let next_page_token = |cursor: ObjectId| {
         encode_page_token(&PageToken {
@@ -170,10 +170,8 @@ pub(crate) fn list_smart_accounts_by_key(
     let has_more = iter.next().transpose().map_err(RpcError::from)?.is_some();
 
     let mut response = ListSmartAccountsByKeyResponse::default().with_smart_accounts(accounts);
-    if has_more {
-        if let Some(cursor) = last_cursor {
-            response = response.with_next_page_token(next_page_token(cursor));
-        }
+    if has_more && let Some(cursor) = last_cursor {
+        response = response.with_next_page_token(next_page_token(cursor));
     }
     Ok(response)
 }

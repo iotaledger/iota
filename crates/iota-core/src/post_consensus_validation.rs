@@ -527,16 +527,15 @@ pub async fn validate_and_resolve_conflicts(
                 // consumed, stay in the set and weaken this invariant.)
                 if let Some(other) =
                     find_existing_lock(obj_ref, &current_commit_locks, epoch_store)?
+                    && other != digest
                 {
-                    if other != digest {
-                        fatal!(
-                            "already-executed transaction {:?} has owned input {:?} \
-                             locked by a different transaction {:?}",
-                            digest,
-                            obj_ref,
-                            other,
-                        );
-                    }
+                    fatal!(
+                        "already-executed transaction {:?} has owned input {:?} \
+                         locked by a different transaction {:?}",
+                        digest,
+                        obj_ref,
+                        other,
+                    );
                 }
                 current_commit_locks.insert(*obj_ref, digest);
             }

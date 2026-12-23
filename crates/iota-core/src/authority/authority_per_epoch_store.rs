@@ -4300,14 +4300,14 @@ impl AuthorityPerEpochStore {
 
         // Read-compare-write pattern assumes we are only called from the consensus
         // handler task.
-        if let Some(cap) = tables.authority_capabilities_v1.get(authority)? {
-            if cap.generation >= capabilities.generation {
-                debug!(
-                    "ignoring new capabilities {:?} in favor of previous capabilities {:?}",
-                    capabilities, cap
-                );
-                return Ok(());
-            }
+        if let Some(cap) = tables.authority_capabilities_v1.get(authority)?
+            && cap.generation >= capabilities.generation
+        {
+            debug!(
+                "ignoring new capabilities {:?} in favor of previous capabilities {:?}",
+                capabilities, cap
+            );
+            return Ok(());
         }
         tables
             .authority_capabilities_v1
@@ -4950,34 +4950,33 @@ impl AuthorityPerEpochStore {
         // A user transaction from an authority that has sent EndOfPublish must not be processed.
         // Drop it here, before its key enters the duplicate checks of this commit, so that it
         // cannot make a later transaction with the same key be skipped.
-        if let Some(digest) = transaction.transaction.user_transaction_digest() {
-            if self
+        if let Some(digest) = transaction.transaction.user_transaction_digest()
+            && self
                 .protocol_config()
                 .consensus_dedup_only_recorded_messages()
-                && self
-                    .has_sent_end_of_publish(&transaction.certificate_author)
-                    .expect("the end-of-publish set is readable")
+            && self
+                .has_sent_end_of_publish(&transaction.certificate_author)
+                .expect("the end-of-publish set is readable")
+        {
+            warn!(
+                "[Byzantine authority] Authority {:?} sent user transaction {:?} after it \
+                 sent EndOfPublish message to consensus",
+                transaction.certificate_author.concise(),
+                digest,
+            );
+            // The copy is not recorded as processed, so the consensus
+            // adapter that submitted it would hold its submit permit until
+            // the epoch ends. Only this validator's adapter is told: another
+            // author's copy can still be kept. Without the P-COOL flow the
+            // adapter waits until the epoch ends, as for the other copies
+            // ignored at the end of the epoch.
+            if self.protocol_config().enable_pcool_flow()
+                && transaction.certificate_author == self.name
             {
-                warn!(
-                    "[Byzantine authority] Authority {:?} sent user transaction {:?} after it \
-                     sent EndOfPublish message to consensus",
-                    transaction.certificate_author.concise(),
-                    digest,
-                );
-                // The copy is not recorded as processed, so the consensus
-                // adapter that submitted it would hold its submit permit until
-                // the epoch ends. Only this validator's adapter is told: another
-                // author's copy can still be kept. Without the P-COOL flow the
-                // adapter waits until the epoch ends, as for the other copies
-                // ignored at the end of the epoch.
-                if self.protocol_config().enable_pcool_flow()
-                    && transaction.certificate_author == self.name
-                {
-                    self.dropped_tx_status_cache
-                        .notify_dropped_copies(&[(digest, IotaError::ValidatorHaltedAtEpochEnd)]);
-                }
-                return None;
+                self.dropped_tx_status_cache
+                    .notify_dropped_copies(&[(digest, IotaError::ValidatorHaltedAtEpochEnd)]);
             }
+            return None;
         }
         // Signatures are verified as part of the consensus payload verification in
         // IotaTxValidator
@@ -5328,21 +5327,20 @@ impl AuthorityPerEpochStore {
                 current_commit_sequenced_randomness_transactions.push(tx);
             } else {
                 // Only user-originated transactions are eligible for load shedding
-                if drop_percentage > 0 {
-                    if let Some(digest) = tx.0.transaction.user_transaction_digest() {
-                        if should_reject_tx(drop_percentage, digest, drop_seed) {
-                            authority_metrics
-                                .consensus_handler_load_shedding_dropped_transactions
-                                .inc();
-                            load_shedding_dropped.push((
-                                digest,
-                                IotaError::ValidatorOverloadedRetryAfter {
-                                    retry_after_secs: POST_CONSENSUS_LOAD_SHEDDING_RETRY_AFTER_SECS,
-                                },
-                            ));
-                            continue;
-                        }
-                    }
+                if drop_percentage > 0
+                    && let Some(digest) = tx.0.transaction.user_transaction_digest()
+                    && should_reject_tx(drop_percentage, digest, drop_seed)
+                {
+                    authority_metrics
+                        .consensus_handler_load_shedding_dropped_transactions
+                        .inc();
+                    load_shedding_dropped.push((
+                        digest,
+                        IotaError::ValidatorOverloadedRetryAfter {
+                            retry_after_secs: POST_CONSENSUS_LOAD_SHEDDING_RETRY_AFTER_SECS,
+                        },
+                    ));
+                    continue;
                 }
                 current_commit_sequenced_consensus_transactions.push(tx);
             }
@@ -5827,22 +5825,22 @@ impl AuthorityPerEpochStore {
                 && lock
                     .as_ref()
                     .is_some_and(|lock| !lock.should_accept_consensus_certs());
-            if completes_end_of_publish_quorum {
-                if let Some(scores) = self.scoreboard.finalize_scores(
+            if completes_end_of_publish_quorum
+                && let Some(scores) = self.scoreboard.finalize_scores(
                     &self.report_aggregator,
                     self.committee.quorum_threshold(),
                     &consensus_stats.stats,
                     consensus_commit_info.round,
-                ) {
-                    info!(
-                        epoch = self.epoch(),
-                        commit_index = consensus_commit_info.index,
-                        round = consensus_commit_info.round,
-                        ?scores,
-                        "Final validator scores, by authority index",
-                    );
-                    output.record_final_validator_scores(scores);
-                }
+                )
+            {
+                info!(
+                    epoch = self.epoch(),
+                    commit_index = consensus_commit_info.index,
+                    round = consensus_commit_info.round,
+                    ?scores,
+                    "Final validator scores, by authority index",
+                );
+                output.record_final_validator_scores(scores);
             }
         }
         self.process_user_signatures(
@@ -6627,15 +6625,14 @@ impl AuthorityPerEpochStore {
             if !ignored {
                 output.record_consensus_message_processed(key.clone());
             }
-            if filter_roots {
-                if let Some(txn_key) =
+            if filter_roots
+                && let Some(txn_key) =
                     tx.0.transaction
                         .executable_transaction_digest()
                         .map(TransactionKey::Digest)
-                {
-                    non_randomness_roots.remove(&txn_key);
-                    randomness_roots.remove(&txn_key);
-                }
+            {
+                non_randomness_roots.remove(&txn_key);
+                randomness_roots.remove(&txn_key);
             }
         }
 
@@ -6784,12 +6781,12 @@ impl AuthorityPerEpochStore {
             && randomness_manager
                 .as_ref()
                 .is_some_and(|rm| rm.dkg_status() == DkgStatus::Pending);
-        if randomness_state_updated || dkg_pending {
-            if let Some(randomness_manager) = randomness_manager.as_mut() {
-                randomness_manager
-                    .advance_dkg(output, consensus_commit_info.round)
-                    .await?;
-            }
+        if (randomness_state_updated || dkg_pending)
+            && let Some(randomness_manager) = randomness_manager.as_mut()
+        {
+            randomness_manager
+                .advance_dkg(output, consensus_commit_info.round)
+                .await?;
         }
 
         // Inject deny-rule updates before the prologue is prepended, so the

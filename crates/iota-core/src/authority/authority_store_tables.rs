@@ -514,10 +514,10 @@ impl AuthorityPerpetualTables {
             {
                 continue;
             }
-            if let Some(candidate) = &sst_file_for_compaction {
-                if candidate.size > sst_file.size {
-                    continue;
-                }
+            if let Some(candidate) = &sst_file_for_compaction
+                && candidate.size > sst_file.size
+            {
+                continue;
             }
             sst_file_for_compaction = Some(sst_file);
         }
@@ -766,14 +766,12 @@ impl Iterator for LiveSetIter<'_> {
                     let prev = self.prev.take();
                     self.prev = Some((next_key, next_value));
 
-                    if let Some((prev_key, prev_value)) = prev {
-                        if prev_key.0 != next_key.0 {
-                            if let Some(live_object) =
-                                self.store_object_wrapper_to_live_object(prev_key, prev_value)
-                            {
-                                return Some(Ok(live_object));
-                            }
-                        }
+                    if let Some((prev_key, prev_value)) = prev
+                        && prev_key.0 != next_key.0
+                        && let Some(live_object) =
+                            self.store_object_wrapper_to_live_object(prev_key, prev_value)
+                    {
+                        return Some(Ok(live_object));
                     }
                 }
                 Some(Err(err)) => {
@@ -783,12 +781,11 @@ impl Iterator for LiveSetIter<'_> {
                     return Some(Err(err));
                 }
                 None => {
-                    if let Some((key, value)) = self.prev.take() {
-                        if let Some(live_object) =
+                    if let Some((key, value)) = self.prev.take()
+                        && let Some(live_object) =
                             self.store_object_wrapper_to_live_object(key, value)
-                        {
-                            return Some(Ok(live_object));
-                        }
+                    {
+                        return Some(Ok(live_object));
                     }
                     return None;
                 }

@@ -272,10 +272,10 @@ async fn test_validator_traffic_control_error_blocked(pcool: bool) -> Result<(),
     // observed within n requests.
     for _ in 0..n {
         let response = send_to_validator(auth_client, &tx, pcool).await;
-        if let Err(err) = response {
-            if err.to_string().contains("Too many requests") {
-                return Ok(());
-            }
+        if let Err(err) = response
+            && err.to_string().contains("Too many requests")
+        {
+            return Ok(());
         }
     }
     panic!("Expected error policy to trigger within {n} requests");
@@ -357,10 +357,10 @@ async fn test_validator_traffic_control_error_blocked_with_policy_reconfig(
     // state should still be intact. A single additional erroneous request from
     // the client should trigger enforcement.
     let response = send_to_validator(auth_client, &tx, pcool).await;
-    if let Err(err) = response {
-        if err.to_string().contains("Too many requests") {
-            return Ok(());
-        }
+    if let Err(err) = response
+        && err.to_string().contains("Too many requests")
+    {
+        return Ok(());
     }
     panic!("Expected error policy to trigger on next requests after reconfiguration");
 }

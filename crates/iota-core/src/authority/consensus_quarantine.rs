@@ -327,22 +327,21 @@ impl ConsensusCommitOutput {
         let tables = epoch_store.tables()?;
         // Once this batch is durable the handler resumes above this commit and
         // never replays it, so its saved validation decisions retire with it.
-        if epoch_store.pcool_bookkeeping_enabled() {
-            if let Some(candidates) = tables
+        if epoch_store.pcool_bookkeeping_enabled()
+            && let Some(candidates) = tables
                 .post_consensus_decision_candidates
                 .get(&self.commit_index)?
-            {
-                batch.delete_batch(
-                    &tables.post_consensus_decisions,
-                    candidates
-                        .into_iter()
-                        .map(|digest| (self.commit_index, digest)),
-                )?;
-                batch.delete_batch(
-                    &tables.post_consensus_decision_candidates,
-                    [self.commit_index],
-                )?;
-            }
+        {
+            batch.delete_batch(
+                &tables.post_consensus_decisions,
+                candidates
+                    .into_iter()
+                    .map(|digest| (self.commit_index, digest)),
+            )?;
+            batch.delete_batch(
+                &tables.post_consensus_decision_candidates,
+                [self.commit_index],
+            )?;
         }
         batch.insert_batch(
             &tables.consensus_message_processed,
@@ -1243,7 +1242,7 @@ impl ConsensusOutputQuarantine {
         current_round: CommitRound,
         for_randomness: bool,
         transactions: &[VerifiedSequencedConsensusTransaction],
-    ) -> IotaResult<impl IntoIterator<Item = (ObjectId, u64)>> {
+    ) -> IotaResult<impl IntoIterator<Item = (ObjectId, u64)> + use<>> {
         let protocol_config = epoch_store.protocol_config();
         let tables = epoch_store.tables()?;
         let default_per_commit_limit = protocol_config
