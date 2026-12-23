@@ -13,7 +13,7 @@ use iota_types::{
     attestation::{
         Attestation, AttestationData, AttestationRecord, AttestedTransaction, SharedInputIndex,
     },
-    error::IotaResult,
+    error::{ExecutionError, IotaResult},
     messages_consensus::ConsensusTransaction,
     transaction::TransactionEnvelope,
 };
@@ -111,6 +111,19 @@ impl AbstractAccountTestEnv {
             .expect("the effects of the one submitted transaction")
     }
 
+    /// Like [`Self::submit()`], but also returns the execution error, whose
+    /// source the effects do not carry.
+    pub async fn submit_with_execution_error(
+        &self,
+        tx: TransactionEnvelope,
+        attestation: Option<Attestation>,
+    ) -> (TransactionEffects, Option<ExecutionError>) {
+        self.execute_in_one_commit(vec![(tx, attestation, None)])
+            .await
+            .pop()
+            .expect("the effects of the one submitted transaction")
+    }
+
     /// Submits the transactions to consensus in one commit, in the given order,
     /// and executes what consensus schedules, in the same order. A
     /// transaction's [`AttestationSource`], when given, replaces what consensus
@@ -124,6 +137,23 @@ impl AbstractAccountTestEnv {
             Option<AttestationSource>,
         )>,
     ) -> Vec<TransactionEffects> {
+        self.execute_in_one_commit(txs)
+            .await
+            .into_iter()
+            .map(|(effects, _)| effects)
+            .collect()
+    }
+
+    /// Like [`Self::submit_in_one_commit()`], but also returns each
+    /// transaction's execution error.
+    async fn execute_in_one_commit(
+        &self,
+        txs: Vec<(
+            TransactionEnvelope,
+            Option<Attestation>,
+            Option<AttestationSource>,
+        )>,
+    ) -> Vec<(TransactionEffects, Option<ExecutionError>)> {
         let order: Vec<TransactionDigest> = txs.iter().map(|(tx, ..)| *tx.digest()).collect();
         let mut sources: HashMap<TransactionDigest, AttestationSource> = HashMap::new();
         let consensus_txs = txs
@@ -182,7 +212,7 @@ impl AbstractAccountTestEnv {
             let execution_env = ExecutionEnv::new()
                 .with_assigned_versions(assigned_versions.get(&key).cloned().unwrap_or_default())
                 .with_attestation(sources.remove(&digest).unwrap_or(attestation));
-            let (executed, _) = self
+            let executed = self
                 .authority
                 .try_execute_immediately(&executable, execution_env, &epoch_store)
                 .unwrap();

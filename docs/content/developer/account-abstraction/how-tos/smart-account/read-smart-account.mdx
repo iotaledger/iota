@@ -1,0 +1,92 @@
+---
+description: 'How to tell whether an address has a SmartAccount, read the authenticator and public key of the account, and decode its events, with the Rust SDK.'
+tags:
+  - how-to
+  - account-abstraction
+  - rust-sdk
+  - grpc
+---
+
+# Read a SmartAccount
+
+import SmartAccountAvailability from '../../../../_snippets/developer/move/smart-account.mdx';
+import SmartAccountExamples from '../../../../_snippets/developer/move/smart-account-examples.mdx';
+
+<SmartAccountAvailability />
+
+This how-to demonstrates how to read a [`SmartAccount`](../../explanations/smart-account/overview.mdx) as a wallet or an explorer does: whether an address has one, which authenticator it uses, which public key it holds, and the events that record its key changes. The Rust SDK crate `iota-sdk-move-types` (with its `serde` and `unstable` features) has Rust types for the Move types involved, so their BCS bytes decode directly.
+
+<SmartAccountExamples />
+
+## Example Code
+
+1. Check whether an address has a `SmartAccount`: the account is the object whose ID is the address, with the type `0x2::smart_account::SmartAccount`. An address derived from a key has no object at its own ID until it is claimed. This tells a wallet which signature to put on a transaction from the address: a `MoveAuthenticator` for a `SmartAccount`, and a plain signature only if no object exists at the address (another type of account object there also needs a `MoveAuthenticator`).
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/read.rs#L74-L89
+```
+
+2. The account's state is in two dynamic fields. Derive a field's object ID from the account's ID, the Move type of the field's name and the name's BCS bytes, then decode the field object.
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/read.rs#L91-L137
+```
+
+3. Read the authenticator: the package, module and function of the authenticator function. `is_builtin_authenticator_function_ref` tells whether it is the built-in authenticator.
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/read.rs#L47-L58
+```
+
+4. Read the public key, present only while the account uses the built-in authenticator. Its scheme flag says which signature scheme the account's key signs with.
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/read.rs#L60-L70
+```
+
+5. Decode the events of a transaction. Each event names its Move type, and its contents are the BCS bytes of that type. The creation of an account emits `PublicKeyAttached` and `MutableAccountCreated`.
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/read.rs#L168-L183
+```
+
+## The Events to Watch
+
+| Event | When |
+| --- | --- |
+| `0x2::builtin_authenticator_functions::PublicKeyAttached` | An account is created or claimed with a key, or switches to the built-in authenticator. |
+| `0x2::builtin_authenticator_functions::PublicKeyRotated` | An account replaces its key. |
+| `0x2::builtin_authenticator_functions::PublicKeyDetached` | An account switches to a custom authenticator. |
+| `0x2::account::MutableAccountCreated<0x2::smart_account::SmartAccount>` | An account is created or claimed. |
+| `0x2::account::AuthenticatorFunctionRefV1Rotated<0x2::smart_account::SmartAccount>` | An account switches authenticator. |
+
+To follow these events over time rather than per transaction, query them by type over JSON-RPC (`iotax_queryEvents` with a `MoveEventType` filter) or GraphQL (`events` with an `eventType` filter). To find the accounts of one key, use [Find the SmartAccounts of a Public Key](./find-accounts-by-key.mdx) rather than the events.
+
+## How a Claim Appears in the APIs
+
+A `ClaimAccount` transaction has a kind of its own in every API:
+
+- JSON-RPC shows it as the transaction kind `ClaimAccount`, with the claimed key's scheme and bytes;
+- GraphQL shows it as a `ClaimAccountTransaction` and filters it with `kind: CLAIM_ACCOUNT`;
+- gRPC filters it with the transaction kind `CLAIM_ACCOUNT`.
+
+A service that decodes transactions with a client library that predates `ClaimAccount` fails on such a transaction: update the client library before the network you follow enables claims. With the Rust SDK, the claim types also need the `unstable` feature of `iota-sdk-types`.
+
+## Expected Behavior
+
+- For an account created with `builder_v1` or a claim, the authenticator is `0x2::builtin_authenticator_functions::builtin_authenticator_v1` and the public key field holds the account's key.
+- After a switch to a custom authenticator, the authenticator names the custom function and the public key field is gone.
+
+## Full Example Code
+
+The example's name is `smart-account-read`.
+
+<Tabs groupId="file" queryString>
+<TabItem value="example" label="read.rs">
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/read.rs
+```
+
+</TabItem>
+<TabItem value="shared" label="smart_account.rs (shared steps)">
+
+```rust file=<rootDir>/docs/examples/rust/src/smart_account.rs
+```
+
+</TabItem>
+</Tabs>

@@ -191,6 +191,24 @@ impl TransactionDriverError {
         overloaded > 0 && overloaded > other
     }
 
+    /// True when some validator refused an aborted attempt as overloaded.
+    /// Such a refusal says nothing about the transaction itself.
+    pub(crate) fn has_overloaded_validators(&self) -> bool {
+        let TransactionDriverError::Aborted {
+            submission_non_retriable_errors,
+            submission_retriable_errors,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        submission_retriable_errors
+            .errors
+            .iter()
+            .chain(submission_non_retriable_errors.errors.iter())
+            .any(|(_, _, _, category)| *category == ErrorCategory::ValidatorOverloaded)
+    }
+
     pub fn categorize(&self) -> ErrorCategory {
         match self {
             TransactionDriverError::ClientInternal { .. } => ErrorCategory::Internal,
@@ -563,6 +581,35 @@ mod tests {
         assert_eq!(missing.is_retryable(), (true, true));
     }
 
+    /// A pending claim may still fail and leave its address claimable, so
+    /// both drivers retry a transaction refused or dropped for one. A claim
+    /// of an address with too many failed claims is dropped for good.
+    #[test]
+    fn pending_claim_is_retried() {
+        use iota_sdk_types::{Address, TransactionDigest};
+        use iota_types::error::UserInputError;
+
+        let address = Address::random();
+        let pending = IotaError::from(UserInputError::AccountClaimPending {
+            address,
+            pending_transaction: TransactionDigest::random(),
+        });
+        let too_many =
+            IotaError::from(UserInputError::TooManyFailedAccountClaims { address, limit: 2 });
+
+        assert_eq!(pending.categorize(), ErrorCategory::Aborted);
+        assert!(
+            TransactionRequestError::RejectedAtValidator(pending.clone()).is_submission_retriable()
+        );
+        assert_eq!(pending.is_retryable(), (true, true));
+        assert_eq!(too_many.categorize(), ErrorCategory::InvalidTransaction);
+        assert!(
+            !TransactionRequestError::RejectedAtValidator(too_many.clone())
+                .is_submission_retriable()
+        );
+        assert_eq!(too_many.is_retryable(), (false, true));
+    }
+
     /// Authenticator failures are invalid transactions, so neither driver
     /// retries them.
     #[test]
@@ -632,5 +679,55 @@ mod tests {
             ),
         ]);
         assert!(!not_dominated.is_overload_dominated());
+    }
+
+    /// One overloaded validator is enough, whatever the other validators
+    /// answered; an unreachable validator is not an overloaded one.
+    #[test]
+    fn overloaded_validators_are_found_among_other_errors() {
+        use fastcrypto::traits::VerifyingKey;
+        use iota_sdk_types::ObjectId;
+        use iota_types::error::UserInputError;
+
+        let name = |i: u8| AuthorityPublicKeyBytes([i; AuthorityPublicKey::LENGTH]);
+        let unreachable = TransactionRequestError::Aborted(IotaError::Rpc(
+            "transport error".to_string(),
+            String::new(),
+        ));
+        let aborted = |retriable: Vec<_>| TransactionDriverError::Aborted {
+            submission_non_retriable_errors: AggregatedRequestErrors::default(),
+            submission_retriable_errors: aggregate_request_errors(retriable),
+            observed_effects_digests: AggregatedEffectsDigests { digests: vec![] },
+        };
+
+        let missing_input = aborted(vec![
+            (name(0), 5000, unreachable.clone()),
+            (
+                name(1),
+                5000,
+                TransactionRequestError::RejectedAtValidator(IotaError::from(
+                    UserInputError::ObjectNotFound {
+                        object_id: ObjectId::random(),
+                        version: None,
+                    },
+                )),
+            ),
+        ]);
+        assert!(!missing_input.has_overloaded_validators());
+
+        let refused = aborted(vec![
+            (name(0), 5000, unreachable),
+            (
+                name(1),
+                5000,
+                TransactionRequestError::RejectedAtValidator(
+                    IotaError::ValidatorOverloadedRetryAfter {
+                        retry_after_secs: 10,
+                    },
+                ),
+            ),
+        ]);
+        assert!(refused.has_overloaded_validators());
+        assert!(!refused.is_overload_dominated());
     }
 }

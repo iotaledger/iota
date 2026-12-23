@@ -2,7 +2,7 @@
 // Modifications Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use iota_protocol_config::{OverrideGuard, ProtocolConfig};
 use iota_sdk_move_types::iota_framework::coin::{DenyCapV1, RegulatedCoinMetadata};
@@ -14,7 +14,7 @@ use iota_test_transaction_builder::TestTransactionBuilder;
 use iota_transaction_checks::VerifierLimitsSource;
 use iota_types::{
     base_types::dbg_addr,
-    crypto::{AccountPrivateKey, get_account_private_key},
+    crypto::{AccountPrivateKey, get_account_private_key, get_authority_key_pair},
     deny_list_v1::{
         check_address_denied_by_config, check_global_pause, get_per_type_coin_deny_list_v1,
     },
@@ -25,6 +25,7 @@ use iota_types::{
         CallArg, TEST_ONLY_GAS_UNIT_FOR_PUBLISH, TransactionEnvelope, TransactionKey,
         VerifiedTransaction,
     },
+    transaction_executor::{SimulateTransactionResult, VmChecks},
 };
 
 use crate::{
@@ -32,7 +33,6 @@ use crate::{
         AuthorityState, authority_per_epoch_store::handler_object_state::CommitIndex,
         authority_test_utils::send_and_confirm_transaction_with_execution_error,
         authority_tests::send_and_confirm_transaction_,
-        move_integration_tests::build_and_try_publish_test_package,
         test_authority_builder::TestAuthorityBuilder,
     },
     post_consensus_input_reader::{ValidationAtCommit, reader::CommitIndexedReader},
@@ -43,7 +43,7 @@ use crate::{
 // list config for the coin and all types can be loaded in Rust.
 #[tokio::test]
 async fn test_regulated_coin_v1_types() {
-    let env = new_authority_and_publish("coin_deny_list_v1").await;
+    let env = new_authority_and_publish("coin_deny_list_v1", false).await;
 
     // Step 1: Publish the regulated coin and check basic types.
     let mut deny_cap_object = None;
@@ -268,6 +268,54 @@ async fn test_admission_applies_deny_list_changes_at_once_without_the_pcool_flow
         ),
         "a global pause must apply at once, got {err:?}"
     );
+}
+
+// A dry run checks the sender against the latest deny list, as admission does.
+// A dev inspect leaves that check out and runs the transfer, since execution
+// does not check the sender against the coins among the inputs. The P-COOL flow
+// is off, so that the setup can execute outside consensus commits; the check
+// does not depend on the flow.
+#[tokio::test]
+async fn dry_run_refuses_sender_denied_this_epoch() {
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_enable_pcool_flow_for_testing(false);
+        config
+    });
+    let env = RegulatedCoinEnv::new_with_fullnode().await;
+    let transfer_tx = env.build_transfer().await;
+
+    env.deny_sender().await;
+    env.assert_dry_run_refused(
+        &transfer_tx,
+        UserInputError::AddressDeniedForCoin {
+            address: env.env.sender,
+            coin_type: env.coin_type(),
+        },
+    );
+    env.assert_dev_inspect_succeeds(&transfer_tx);
+}
+
+// A dry run checks the global pause in the latest deny list, as admission does.
+// A dev inspect leaves that check out and runs the transfer, since execution
+// reads the pause as the epoch started. The P-COOL flow is off, as in
+// `dry_run_refuses_sender_denied_this_epoch`.
+#[tokio::test]
+async fn dry_run_refuses_tx_spending_coin_paused_this_epoch() {
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_enable_pcool_flow_for_testing(false);
+        config
+    });
+    let env = RegulatedCoinEnv::new_with_fullnode().await;
+    let transfer_tx = env.build_transfer().await;
+
+    env.pause().await;
+    env.assert_dry_run_refused(
+        &transfer_tx,
+        UserInputError::CoinTypeGlobalPause {
+            coin_type: env.coin_type(),
+        },
+    );
+    env.assert_dev_inspect_succeeds(&transfer_tx);
 }
 
 // Post-consensus validation at commit C reads state as of commit C - K,
@@ -748,7 +796,17 @@ struct RegulatedCoinEnv {
 
 impl RegulatedCoinEnv {
     async fn new() -> Self {
-        let env = new_authority_and_publish("coin_deny_list_v1_mintable").await;
+        Self::set_up(false).await
+    }
+
+    /// [`Self::new()`] with a full node, for the tests that simulate a
+    /// transaction.
+    async fn new_with_fullnode() -> Self {
+        Self::set_up(true).await
+    }
+
+    async fn set_up(with_fullnode: bool) -> Self {
+        let env = new_authority_and_publish("coin_deny_list_v1_mintable", with_fullnode).await;
         let mut package_id = None;
         let mut deny_cap_id = None;
         let mut coin_id = None;
@@ -847,7 +905,7 @@ impl RegulatedCoinEnv {
         // `reconfigure_for_testing` has none.
         let (_, effects, _) = send_and_confirm_transaction_with_execution_error(
             &self.env.authority,
-            None,
+            self.env.fullnode.as_deref(),
             tx,
             true,
             false,
@@ -964,6 +1022,10 @@ impl RegulatedCoinEnv {
     fn fresh_gas_ref(&self) -> ObjectReference {
         let gas_object = Object::with_owner_for_testing(self.env.sender);
         self.env.authority.insert_genesis_object(gas_object.clone());
+        if let Some(fullnode) = &self.env.fullnode {
+            fullnode.insert_genesis_object(gas_object.clone());
+        }
+
         gas_object.object_ref()
     }
 
@@ -983,6 +1045,40 @@ impl RegulatedCoinEnv {
                 &self.env.authority.config.transaction_deny_config,
             )
             .await
+    }
+
+    /// Simulates the transaction on the full node with `checks`.
+    fn simulate(
+        &self,
+        transaction: &TransactionEnvelope,
+        checks: VmChecks,
+    ) -> IotaResult<SimulateTransactionResult> {
+        self.env
+            .fullnode
+            .as_ref()
+            .expect("only a full node simulates, see `Self::new_with_fullnode`")
+            .simulate_transaction(transaction.data().transaction().clone(), checks)
+    }
+
+    /// Asserts that a dry run of the transaction on the full node fails with
+    /// `error`.
+    fn assert_dry_run_refused(&self, transaction: &TransactionEnvelope, error: UserInputError) {
+        let Err(err) = self.simulate(transaction, VmChecks::Enabled) else {
+            panic!("a dry run must refuse the transaction with {error:?}");
+        };
+        assert!(
+            matches!(&err, IotaError::UserInput { error: got } if *got == error),
+            "a dry run must refuse the transaction with {error:?}, got {err:?}"
+        );
+    }
+
+    /// Asserts that a dev inspect of the transaction on the full node runs it
+    /// successfully.
+    fn assert_dev_inspect_succeeds(&self, transaction: &TransactionEnvelope) {
+        let result = self
+            .simulate(transaction, VmChecks::Disabled)
+            .expect("a dev inspect must not refuse the transaction");
+        assert_eq!(result.effects.status(), &ExecutionStatus::Success);
     }
 
     /// The regulated coin type as the deny list and the statuses name it.
@@ -1047,7 +1143,7 @@ impl RegulatedCoinEnv {
     async fn execute(&self, transaction: TransactionEnvelope) -> TransactionEffects {
         let (_, effects, _) = send_and_confirm_transaction_with_execution_error(
             &self.env.authority,
-            None,
+            self.env.fullnode.as_deref(),
             transaction,
             false,
             false,
@@ -1122,6 +1218,10 @@ impl RegulatedCoinEnv {
 
 struct TestEnv {
     authority: Arc<AuthorityState>,
+    /// A full node for the tests that simulate a transaction, since only a full
+    /// node simulates. The publish and the helpers of [`RegulatedCoinEnv`]
+    /// execute their transactions and insert their gas objects on it as well.
+    fullnode: Option<Arc<AuthorityState>>,
     sender: Address,
     private_key: AccountPrivateKey,
     gas_object_id: ObjectId,
@@ -1134,28 +1234,46 @@ impl TestEnv {
     }
 }
 
-async fn new_authority_and_publish(path: &str) -> TestEnv {
+/// Creates a validator, and a full node if `with_fullnode` is set, and
+/// publishes the package in `src/unit_tests/data/<path>` on each of them.
+async fn new_authority_and_publish(path: &str, with_fullnode: bool) -> TestEnv {
     let (sender, sender_key) = get_account_private_key();
     let gas_object = Object::with_owner_for_testing(sender);
     let gas_object_id = gas_object.id();
+    let gas_object_ref = gas_object.object_ref();
+    let starting_objects = [gas_object];
     let authority = TestAuthorityBuilder::new()
-        .with_starting_objects(&[gas_object])
+        .with_starting_objects(&starting_objects)
         .build()
         .await;
+    let fullnode = if with_fullnode {
+        let fullnode_key_pair = get_authority_key_pair().1;
+
+        Some(
+            TestAuthorityBuilder::new()
+                .with_keypair(&fullnode_key_pair)
+                .with_starting_objects(&starting_objects)
+                .build()
+                .await,
+        )
+    } else {
+        None
+    };
     let rgp = authority.reference_gas_price_for_testing().unwrap();
-    let (_, effects) = build_and_try_publish_test_package(
-        &authority,
-        &sender,
-        &sender_key,
-        &gas_object_id,
-        path,
-        TEST_ONLY_GAS_UNIT_FOR_PUBLISH * rgp,
-        rgp,
-        false,
-    )
-    .await;
+    let mut package_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    package_path.extend(["src", "unit_tests", "data", path]);
+    let publish_tx = TestTransactionBuilder::new(sender, gas_object_ref, rgp)
+        .publish(package_path)
+        .with_gas_budget(TEST_ONLY_GAS_UNIT_FOR_PUBLISH * rgp)
+        .build_and_sign(&sender_key);
+    let (_, effects) =
+        send_and_confirm_transaction_(&authority, fullnode.as_deref(), publish_tx, false)
+            .await
+            .unwrap();
+
     TestEnv {
         authority,
+        fullnode,
         sender,
         private_key: sender_key,
         gas_object_id,

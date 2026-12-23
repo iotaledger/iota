@@ -61,6 +61,10 @@ AttestationVerdict:
           - units: U64
     3:
       Undecided: UNIT
+    4:
+      ValidAfterRerun:
+        STRUCT:
+          - units: U64
 AuthorityPublicKeyBytes:
   NEWTYPESTRUCT: BYTES
 AuthorityQuorumSignInfo:
@@ -575,6 +579,8 @@ ExecutionError:
         STRUCT:
           - dependency:
               TYPENAME: TransactionDigest
+    46:
+      ExecutionCanceledDueToPendingTransactionDependency: UNIT
 ExecutionStatus:
   ENUM:
     0:

@@ -1758,8 +1758,9 @@ mod tests {
     use crate::{
         BlockHeaderAPI,
         block_header::{
-            BlockHeader, BlockHeaderDigest, BlockHeaderV2, BlockRef, SignedBlockHeader, StrongVote,
-            TestBlockHeader, genesis_block_headers, max_signed_block_header_bytes,
+            BlockHeader, BlockHeaderDigest, BlockHeaderV1, BlockHeaderV2, BlockRef,
+            SignedBlockHeader, StrongVote, TestBlockHeader, genesis_block_headers,
+            max_signed_block_header_bytes,
         },
         commit::{CommitDigest, CommitRef},
         context::Context,
@@ -1836,104 +1837,50 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_compress_references() {
-        use crate::block_header::BlockRef;
-        let rng = &mut rand::rng();
-
-        let ref_a = BlockRef::new(1, 0.into(), BlockHeaderDigest::random(&mut *rng));
-        let ref_b = BlockRef::new(1, 1.into(), BlockHeaderDigest::random(&mut *rng));
-        let ref_c = BlockRef::new(1, 2.into(), BlockHeaderDigest::random(&mut *rng));
-        let ref_d = BlockRef::new(1, 3.into(), BlockHeaderDigest::random(&mut *rng));
-        let ref_e = BlockRef::new(1, 4.into(), BlockHeaderDigest::random(&mut *rng));
-
-        // Test case 1: No overlap
-        let ancestors = vec![ref_a, ref_b];
-        let acknowledgments = vec![ref_c, ref_d];
-        let (references, overlap_start_index, overlap_end_index) =
-            crate::block_header::BlockHeader::compress_references(ancestors, acknowledgments);
-        let expected = [ref_a, ref_b, ref_c, ref_d];
-        assert_eq!(references.len(), expected.len());
-        for r in references.iter() {
-            assert!(expected.contains(r));
-        }
-        assert_eq!(overlap_start_index, 2);
-        assert_eq!(overlap_end_index, 2);
-        assert_eq!(*references.first().unwrap(), ref_a);
-
-        // Test case 2: Some overlap
-        let ancestors = vec![ref_a, ref_b, ref_c];
-        let acknowledgments = vec![ref_c, ref_d];
-        let (references, overlap_start_index, overlap_end_index) =
-            crate::block_header::BlockHeader::compress_references(ancestors, acknowledgments);
-        let expected = [ref_a, ref_b, ref_c, ref_d];
-        assert_eq!(references.len(), expected.len());
-        for r in references.iter() {
-            assert!(expected.contains(r));
-        }
-        assert_eq!(overlap_start_index, 2);
-        assert_eq!(overlap_end_index, 3);
-        assert_eq!(*references.first().unwrap(), ref_a);
-
-        // Some Overlap with ref0 in ack
-        let ancestors = vec![ref_a, ref_b, ref_c, ref_d];
-        let acknowledgments = vec![ref_a, ref_c, ref_d, ref_e];
-
-        let (references, overlap_start_index, overlap_end_index) =
-            crate::block_header::BlockHeader::compress_references(ancestors, acknowledgments);
-
-        let expected = [ref_a, ref_b, ref_c, ref_d, ref_e, ref_a];
-        assert_eq!(references.len(), expected.len());
-        for r in references.iter() {
-            assert!(expected.contains(r));
-        }
-
-        assert_eq!(overlap_start_index, 2);
-        assert_eq!(overlap_end_index, 4);
-        assert_eq!(*references.first().unwrap(), ref_a);
-        assert_eq!(*references.last().unwrap(), ref_a);
-
-        // Test case 3: Full overlap
-        let ancestors = vec![ref_a, ref_b, ref_c];
-        let acknowledgments = vec![ref_a, ref_b, ref_c];
-        let (references, overlap_start_index, overlap_end_index) =
-            crate::block_header::BlockHeader::compress_references(
-                ancestors.clone(),
-                acknowledgments.clone(),
+    #[test]
+    fn test_compress_references() {
+        let refs: Vec<BlockRef> = (0u8..5)
+            .map(|author| BlockRef::new(1, author.into(), BlockHeaderDigest::MIN))
+            .collect();
+        let sorted = |slice: &[BlockRef]| {
+            let mut sorted = slice.to_vec();
+            sorted.sort();
+            sorted
+        };
+        // Compresses the refs at the given indices of `refs` into
+        // `expected_len` references, from which both lists decode back, and
+        // returns them. The first ancestor stays first.
+        let check = |ancestors: &[usize], acknowledgments: &[usize], expected_len: usize| {
+            let ancestors: Vec<_> = ancestors.iter().map(|&i| refs[i]).collect();
+            let acknowledgments: Vec<_> = acknowledgments.iter().map(|&i| refs[i]).collect();
+            let (references, start, end) =
+                BlockHeader::compress_references(ancestors.clone(), acknowledgments.clone());
+            assert_eq!(references.len(), expected_len);
+            assert_eq!(references[0], ancestors[0]);
+            assert_eq!(sorted(&references[..end as usize]), sorted(&ancestors));
+            assert_eq!(
+                sorted(&references[start as usize..]),
+                sorted(&acknowledgments)
             );
+            references
+        };
 
-        let expected = [ref_a, ref_b, ref_c, ref_a];
-        assert_eq!(references.len(), expected.len());
-        for r in references.iter() {
-            assert!(expected.contains(r));
-        }
-        assert_eq!(overlap_start_index, 1);
-        assert_eq!(overlap_end_index, 3);
-        assert_eq!(*references.first().unwrap(), ref_a);
-        assert_eq!(*references.last().unwrap(), ref_a);
-
-        // Verify that decompressing references gives back the original ancestors and
-        // acknowledgments
-        let compressed_ancestors = &references[..overlap_end_index as usize];
-        let compressed_acknowledgments = &references[overlap_start_index as usize..];
-        assert_eq!(compressed_ancestors, ancestors.as_slice());
-        assert_eq!(compressed_acknowledgments.len(), acknowledgments.len());
-        // ordering of acknowledgments may not be preserved
-        for ack in acknowledgments.iter() {
-            assert!(compressed_acknowledgments.contains(ack));
-        }
+        // No overlap.
+        check(&[0, 1], &[2, 3], 4);
+        // Some overlap.
+        check(&[0, 1, 2], &[2, 3], 4);
+        // An acknowledged first ancestor is repeated at the end.
+        let compressed = check(&[0, 1, 2, 3], &[0, 2, 3, 4], 6);
+        assert_eq!(compressed.last(), Some(&refs[0]));
+        // Full overlap.
+        check(&[0, 1, 2], &[0, 1, 2], 4);
     }
 
     #[rstest]
     #[test]
     fn test_verify_references_indices(#[values(false, true)] use_v2: bool) {
-        use crate::block_header::{BlockHeader, BlockHeaderV1, BlockHeaderV2, BlockRef};
-        let rng = &mut rand::rng();
-        let refs = vec![
-            BlockRef::new(1, 0.into(), BlockHeaderDigest::random(&mut *rng)),
-            BlockRef::new(1, 1.into(), BlockHeaderDigest::random(&mut *rng)),
-            BlockRef::new(1, 2.into(), BlockHeaderDigest::random(&mut *rng)),
-        ];
+        // Only the number of references is checked.
+        let refs = vec![BlockRef::MIN; 3];
         let build = |overlap_start: u8, overlap_end: u8| -> BlockHeader {
             if use_v2 {
                 BlockHeader::V2(BlockHeaderV2 {

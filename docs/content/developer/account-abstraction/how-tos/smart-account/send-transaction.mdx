@@ -1,0 +1,89 @@
+---
+description: 'How to sign and send a transaction from a SmartAccount with the built-in authenticator, for each key scheme and as a sponsored transaction, with the Rust SDK.'
+tags:
+  - how-to
+  - account-abstraction
+  - rust-sdk
+  - transaction
+---
+
+# Send a Transaction from a SmartAccount
+
+import SmartAccountAvailability from '../../../../_snippets/developer/move/smart-account.mdx';
+import SmartAccountExamples from '../../../../_snippets/developer/move/smart-account-examples.mdx';
+
+<SmartAccountAvailability />
+
+This how-to demonstrates how to sign and send a transaction whose sender is a [`SmartAccount`](../../explanations/smart-account/overview.mdx) with the built-in authenticator. The account's key signs the transaction exactly as it would sign for the address derived from it; the signature then goes into a `MoveAuthenticator` instead of being the transaction's signature.
+
+<SmartAccountExamples />
+
+## Example Code
+
+1. Build the transaction with the account's address as sender. The account pays the gas with a coin it owns, as any address does.
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/send.rs#L81-L93
+```
+
+2. Sign the transaction with the account's key and put the signature, in the flag-prefixed format of its scheme, as the only argument of a `MoveAuthenticator` for the account. `MoveAuthenticatorBuilder` reads the account object to fill in its initial shared version; a client that already knows it can build the `MoveAuthenticatorV1` directly.
+
+```rust file=<rootDir>/docs/examples/rust/src/smart_account.rs#L93-L122
+```
+
+3. Send the transaction with the `MoveAuthenticator` as its signature.
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/send.rs#L95-L98
+```
+
+The same code works for Ed25519, Secp256k1 and Secp256r1 keys: the example runs it once for each.
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/send.rs#L26-L33
+```
+
+## MultiSig Keys
+
+For an account with a MultiSig key, the members sign the transaction as they would for the committee's address, and their combined MultiSig signature is the authenticator's argument. A `SmartAccount` gets a MultiSig key only by [claiming](./claim-address.mdx) the committee's address, so the full example is in the claim how-to:
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/claim.rs#L171-L186
+```
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/claim.rs#L157-L163
+```
+
+## Passkey Keys
+
+For an account with a passkey key, the argument is the passkey signature in the flag-prefixed format (`0x06`) that a passkey produces for the address derived from it: the WebAuthn credential signs a challenge equal to the hash of the transaction's intent message. The [reference](../../references/smart-account.mdx#built-in-authenticator-argument) gives the format; the examples do not cover passkeys, which need a WebAuthn authenticator.
+
+## Sponsored Transactions
+
+A `SmartAccount` can send a transaction whose gas another address pays. The transaction names the sponsor as gas owner and uses the sponsor's coin; the account signs with its `MoveAuthenticator` and the sponsor with its own signature.
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/send.rs#L47-L67
+```
+
+A `SmartAccount` can also be the sponsor of another sender's transaction, with its `MoveAuthenticator` as the sponsor's signature.
+
+## Expected Behavior
+
+- The transaction executes with the account as sender; its effects list the account as a shared input, read but not changed.
+- A signature by any other key, or over other transaction data, is refused before the transaction runs, with a Move authentication failure in `builtin_authenticator_functions::builtin_authenticator_v1`.
+- A plain signature for the account's address is never valid: the address of a `SmartAccount` created with `builder_v1` is not derived from any key, and a claimed address refuses plain signatures.
+
+## Full Example Code
+
+The example's name is `smart-account-send`.
+
+<Tabs groupId="file" queryString>
+<TabItem value="example" label="send.rs">
+
+```rust file=<rootDir>/docs/examples/rust/smart_account/send.rs
+```
+
+</TabItem>
+<TabItem value="shared" label="smart_account.rs (shared steps)">
+
+```rust file=<rootDir>/docs/examples/rust/src/smart_account.rs
+```
+
+</TabItem>
+</Tabs>

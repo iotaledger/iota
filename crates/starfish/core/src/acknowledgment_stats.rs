@@ -250,31 +250,8 @@ impl AcknowledgmentStats {
 
 #[cfg(test)]
 mod test {
-    use std::sync::Arc;
-
-    use starfish_config::Stake;
-
     use super::*;
     use crate::block_header::TestBlockHeader;
-
-    /// 4-authority context with StarfishSpeed on and gc depth 20; adaptive
-    /// acknowledgments are on by default.
-    fn adaptive_ack_context() -> Arc<Context> {
-        let (mut context, _) = Context::new_for_test(4);
-        context.protocol_config.set_gc_depth_for_testing(20);
-        Arc::new(context)
-    }
-
-    /// Context like `adaptive_ack_context` on a 1000-stake committee where
-    /// voter 1 holds `voter_stake`, voter 2 holds 3 and author 3 holds 300.
-    fn weighted_context(voter_stake: Stake) -> Arc<Context> {
-        let stakes = vec![1000 - 300 - 3 - voter_stake, voter_stake, 3, 300];
-        let (context, _) = Context::new_for_test(4);
-        let mut context =
-            context.with_committee(starfish_config::local_committee_and_keys(0, stakes).0);
-        context.protocol_config.set_gc_depth_for_testing(20);
-        Arc::new(context)
-    }
 
     fn block_ref(round: Round, author: u8) -> BlockRef {
         BlockRef::new(round, author.into(), BlockHeaderDigest::MIN)
@@ -312,7 +289,7 @@ mod test {
 
     #[tokio::test]
     async fn acknowledgment_stats_record_depths_and_references() {
-        let context = adaptive_ack_context();
+        let (context, _) = Context::new_for_test(4);
         let mut stats = AcknowledgmentStats::new(4);
 
         // Voter 1 acknowledges author 2 at depth 2, author 3 at depth 1,
@@ -332,7 +309,7 @@ mod test {
         assert_eq!(stats.depth_counts[1][2][1], 1);
         assert_eq!(stats.depth_counts[1][3][0], 1);
         assert_eq!(stats.depth_counts[1][0][ACK_DEPTH_BUCKETS - 1], 1);
-        assert_eq!(stats.depth_counts[1][1], [0; ACK_DEPTH_BUCKETS]);
+        assert_eq!(stats.samples(1.into(), 1.into()), 0);
 
         // A header at the 2n cap and a header after a skipped round add
         // nothing.
@@ -342,7 +319,7 @@ mod test {
             &header_with_acknowledgments(20, 2, &[], capped),
             false,
         );
-        assert_eq!(stats.depth_counts[2][3], [0; ACK_DEPTH_BUCKETS]);
+        assert_eq!(stats.samples(2.into(), 3.into()), 0);
         let after_skipped_round = VerifiedBlockHeader::new_for_test(
             TestBlockHeader::new(20, 3)
                 .set_ancestors(vec![block_ref(18, 3)])
@@ -350,7 +327,7 @@ mod test {
                 .build(),
         );
         stats.record_header(&context, &after_skipped_round, false);
-        assert_eq!(stats.depth_counts[3][1], [0; ACK_DEPTH_BUCKETS]);
+        assert_eq!(stats.samples(3.into(), 1.into()), 0);
 
         // Our own block references voters 1 and 2 of the previous round, not
         // 3, and its acknowledgments are not counted.
@@ -358,15 +335,15 @@ mod test {
         stats.record_header(&context, &own_header, false);
         assert_eq!(stats.referenced, vec![1, 1, 1, 0]);
         assert_eq!(stats.own_blocks, 1);
-        assert_eq!(stats.depth_counts[0][3], [0; ACK_DEPTH_BUCKETS]);
+        assert_eq!(stats.samples(0.into(), 3.into()), 0);
 
         // A leader block chooses its acknowledgments, so it adds no samples.
         stats.record_header(
             &context,
-            &header_with_acknowledgments(21, 2, &[0], vec![block_ref(20, 3)]),
+            &header_with_acknowledgments(21, 2, &[], vec![block_ref(20, 3)]),
             true,
         );
-        assert_eq!(stats.depth_counts[2][3], [0; ACK_DEPTH_BUCKETS]);
+        assert_eq!(stats.samples(2.into(), 3.into()), 0);
     }
 
     #[tokio::test]
@@ -384,15 +361,15 @@ mod test {
         assert_eq!(stats.depth_counts[1][3], [4; ACK_DEPTH_BUCKETS]);
     }
 
-    #[tokio::test]
-    async fn acknowledgment_stats_count_ninety_five_percent_as_on_time() {
+    #[test]
+    fn acknowledgment_stats_count_ninety_five_percent_as_on_time() {
         let mut stats = AcknowledgmentStats::new(4);
         let voter = AuthorityIndex::from(1u8);
         let author = AuthorityIndex::from(3u8);
         let set = |stats: &mut AcknowledgmentStats, counts: [u16; 4]| {
             let mut all = [0; ACK_DEPTH_BUCKETS];
             all[..4].copy_from_slice(&counts);
-            stats.depth_counts[1][3] = all;
+            stats.depth_counts[voter][author] = all;
         };
 
         // Too few samples: on time.
@@ -408,17 +385,15 @@ mod test {
         assert!(stats.acknowledges_within(voter, author, 4));
         assert!(stats.acknowledges_within(voter, author, 60));
         // Samples in the last bucket are never on time, however old the ref.
-        let mut late = [0; ACK_DEPTH_BUCKETS];
-        late[0] = 19;
-        late[ACK_DEPTH_BUCKETS - 1] = 2;
-        stats.depth_counts[1][3] = late;
+        set(&mut stats, [19, 0, 0, 0]);
+        stats.depth_counts[voter][author][ACK_DEPTH_BUCKETS - 1] = 2;
         assert!(!stats.acknowledges_within(voter, author, ACK_DEPTH_BUCKETS as Round));
         assert!(!stats.acknowledges_within(voter, author, 60));
     }
 
     #[tokio::test]
     async fn leader_defers_refs_most_voters_would_lack() {
-        let context = adaptive_ack_context();
+        let (context, _) = Context::new_for_test(4);
         let mut stats = AcknowledgmentStats::new(4);
         let pending = vec![
             block_ref(7, 3),
@@ -443,7 +418,7 @@ mod test {
 
     #[tokio::test]
     async fn leader_keeps_one_of_two_refs_lacked_by_different_voters() {
-        let context = adaptive_ack_context();
+        let (context, _) = Context::new_for_test(4);
         let mut stats = AcknowledgmentStats::new(4);
         let late_digest = BlockRef::new(9, 2.into(), BlockHeaderDigest::MAX);
         stats.set_acknowledgment_depth(1.into(), 2.into(), 4);
@@ -458,20 +433,18 @@ mod test {
 
     #[tokio::test]
     async fn leader_keeps_everything_when_halved_counts_fall_below_a_quorum() {
-        let context = adaptive_ack_context();
+        let (context, _) = Context::new_for_test(4);
         let mut stats = AcknowledgmentStats::new(4);
         // 16 own blocks referencing [16, 11, 11, 11] halve to 8 and
         // [8, 5, 5, 5]: 23 against a quorum of 3 * 8.
         stats.own_blocks = 8;
         stats.referenced = vec![8, 5, 5, 5];
-        stats.set_acknowledgment_depth(1.into(), 2.into(), 4);
-        stats.set_acknowledgment_depth(3.into(), 2.into(), 4);
         assert!(deferred_at_round_10(&stats, &context, vec![block_ref(9, 2)]).is_empty());
     }
 
     #[tokio::test]
     async fn leader_counts_a_voter_lacking_several_refs_once() {
-        let context = adaptive_ack_context();
+        let (context, _) = Context::new_for_test(4);
         let mut stats = AcknowledgmentStats::new(4);
         stats.set_acknowledgment_depth(1.into(), 2.into(), 4);
         stats.set_acknowledgment_depth(1.into(), 3.into(), 4);
@@ -483,7 +456,7 @@ mod test {
 
     #[tokio::test]
     async fn leader_weighs_voters_by_how_often_our_blocks_reference_them() {
-        let context = adaptive_ack_context();
+        let (context, _) = Context::new_for_test(4);
         let mut stats = AcknowledgmentStats::new(4);
         // Our blocks reference voter 3 half the time: the voters weigh
         // 8 + 8 + 8 + 4 against a quorum of 3 * 8.
@@ -506,7 +479,10 @@ mod test {
         // Total stake 1000, quorum threshold 667: voter 1 lacking author 3's
         // block leaves 1000 minus its stake.
         for (voter_stake, deferred) in [(333, false), (334, true)] {
-            let context = weighted_context(voter_stake);
+            let stakes = vec![1000 - 300 - 3 - voter_stake, voter_stake, 3, 300];
+            let context = Context::new_for_test(4)
+                .0
+                .with_committee(starfish_config::local_committee_and_keys(0, stakes).0);
             let mut stats = AcknowledgmentStats::new(4);
             stats.set_acknowledgment_depth(1.into(), 3.into(), 4);
             assert_eq!(

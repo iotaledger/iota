@@ -33,14 +33,21 @@ it to a commit of iota-rust-sdk or to a local path, there may be no client
 release to name yet, so the check passes; it applies again once a release is
 pinned.
 
-Usage: ./scripts/check_min_iota_sdk_client_version.py
+With `--fix`, a constant that has to be raised is set to the oldest client
+release that covers the BCS schema of the node, and so is the value of its
+response header in the test snapshots that record it. Nothing else is fixed: a
+constant is never lowered.
+
+Usage: ./scripts/check_min_iota_sdk_client_version.py [--fix]
 """
 
+import argparse
 import difflib
 import functools
 import io
 import json
 import re
+import subprocess
 import sys
 import tarfile
 import time
@@ -63,6 +70,8 @@ class Minimum:
     # Relative to the repository root.
     file: str
     client_crate: str
+    # The response header the service sends the value in.
+    header: str
 
 
 MINIMUMS = [
@@ -70,11 +79,13 @@ MINIMUMS = [
         "IOTA_SDK_GRPC_CLIENT_VERSION_MIN",
         "crates/iota-grpc-server/src/constants.rs",
         "iota-sdk-grpc-client",
+        "x-iota-sdk-grpc-client-version-min",
     ),
     Minimum(
         "IOTA_SDK_GRAPHQL_CLIENT_VERSION_MIN",
         "crates/iota-graphql-rpc/src/server/version.rs",
         "iota-sdk-graphql-client",
+        "x-iota-sdk-graphql-client-version-min",
     ),
 ]
 
@@ -117,8 +128,9 @@ def fetch(url: str, missing: tuple[int, ...] = (404,)) -> bytes | None:
 
 
 @functools.cache
-def published_versions(crate: str) -> set[str]:
-    """The versions of `crate` listed in the crates.io index."""
+def published_versions(crate: str) -> dict[str, bool]:
+    """The versions of `crate` listed in the crates.io index, and whether each
+    one is yanked."""
     name = crate.lower()
     if len(name) <= 2:
         directory = str(len(name))
@@ -128,8 +140,9 @@ def published_versions(crate: str) -> set[str]:
         directory = f"{name[:2]}/{name[2:4]}"
     index = fetch(f"{CRATES_IO_INDEX}/{directory}/{name}")
     if index is None:
-        return set()
-    return {json.loads(line)["vers"] for line in index.decode().splitlines() if line}
+        return {}
+    releases = [json.loads(line) for line in index.decode().splitlines() if line]
+    return {release["vers"]: release["yanked"] for release in releases}
 
 
 @functools.cache
@@ -251,20 +264,49 @@ def covering_locked_client(
     return locked
 
 
-def advice_to_raise(lockfile: Path, minimum: Minimum, node_schema: str) -> str:
+def oldest_covering_client(
+    lockfile: Path, client_crate: str, current: str, node_schema: str
+) -> str | None:
+    """The oldest release of the client newer than `current` that covers
+    `node_schema`, as does every release from it up to the one in Cargo.lock.
+    `None` when the one in Cargo.lock does not cover it."""
+    locked = locked_client_version(lockfile, client_crate)
+    if locked is None:
+        return None
+    candidates = sorted(
+        (
+            version
+            for version, yanked in published_versions(client_crate).items()
+            if not yanked
+            and version_key(current) < version_key(version) <= version_key(locked)
+        ),
+        key=version_key,
+        reverse=True,
+    )
+    oldest = None
+    for version in candidates:
+        types_version = oldest_types_version(client_crate, version)
+        if types_version is None or released_schema(types_version) != node_schema:
+            break
+        oldest = version
+    return oldest
+
+
+def advice_to_raise(
+    lockfile: Path, minimum: Minimum, current: str, node_schema: str
+) -> str:
     """What to raise the constant to so that `node_schema` is covered."""
     client_crate = minimum.client_crate
-    locked = covering_locked_client(lockfile, client_crate, node_schema)
-    if locked is None:
+    oldest = oldest_covering_client(lockfile, client_crate, current, node_schema)
+    if oldest is None:
         return (
             f"No {client_crate} release found that covers it. Release the "
             f"client from iota-rust-sdk first, then set {minimum.constant} to "
             "that release."
         )
     return (
-        f"{client_crate} {locked} from Cargo.lock covers it. Set "
-        f"{minimum.constant} to {locked}, or to an older release that this "
-        "check also accepts."
+        f"{client_crate} {oldest} is the oldest release that covers it. Run "
+        f"this script with --fix to set {minimum.constant} to it."
     )
 
 
@@ -292,15 +334,41 @@ def schema_diff(old: str, new: str, old_name: str, new_name: str) -> str:
     return "\n".join(lines)
 
 
-def check(minimum: Minimum, node: list[tuple[str, str]]) -> list[str]:
+def update_snapshots(minimum: Minimum, old: str, new: str):
+    """Replaces the value of the header of `minimum` in the test snapshots
+    that record it."""
+    old_entry, new_entry = (
+        f'"{minimum.header}": "{version}"' for version in (old, new)
+    )
+    grep = subprocess.run(
+        ["git", "grep", "-lzF", old_entry, "--", "*.snap"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    # git grep exits with 1 when no file matches.
+    if grep.returncode not in (0, 1):
+        fail(f"could not search the test snapshots: {grep.stderr.strip()}")
+    for path in filter(None, grep.stdout.split("\0")):
+        snapshot = ROOT / path
+        snapshot.write_text(snapshot.read_text().replace(old_entry, new_entry))
+        print(f"{minimum.constant}: raised from {old} to {new} in {path}")
+
+
+def check(
+    minimum: Minimum, node: list[tuple[str, str]], fix: bool = False
+) -> list[str]:
     """The reasons the constant of `minimum` has to change, given the BCS
-    schemas of the node."""
+    schemas of the node. With `fix`, a constant that has to be raised is
+    raised first, and the reasons are those that remain."""
     constant, client_crate = minimum.constant, minimum.client_crate
-    pattern = rf'const {re.escape(constant)}: &str = "([^"]+)";'
-    match = re.search(pattern, (ROOT / minimum.file).read_text())
+    file = ROOT / minimum.file
+    # The value of the constant alone, so that a substitution replaces it.
+    pattern = rf'(?<=const {re.escape(constant)}: &str = ")[^"]+(?=";)'
+    match = re.search(pattern, file.read_text())
     if match is None:
         fail(f"{constant} not found in {minimum.file}")
-    version = match.group(1)
+    version = match.group()
 
     types_version = oldest_types_version(client_crate, version)
     if types_version is None:
@@ -333,22 +401,42 @@ def check(minimum: Minimum, node: list[tuple[str, str]]) -> list[str]:
                 + advice_to_lower(LOCKFILE, minimum, node_schema, types_version)
             )
             continue
+        oldest = fix and oldest_covering_client(
+            LOCKFILE, client_crate, version, node_schema
+        )
+        if oldest:
+            file.write_text(re.sub(pattern, oldest, file.read_text(), count=1))
+            print(f"{constant}: raised from {version} to {oldest} in {minimum.file}")
+            update_snapshots(minimum, version, oldest)
+            return check(minimum, node)
         errors.append(
             f"{constant} has to be raised in {minimum.file}.\n"
             f"It is {version}, and {client_crate} {version} accepts "
             f"{types_name}, whose BCS schema differs from the node's "
             f"{node_name}:\n{diff}\n"
             "Such a client cannot decode everything this node sends.\n"
-            + advice_to_raise(LOCKFILE, minimum, node_schema)
+            + advice_to_raise(LOCKFILE, minimum, version, node_schema)
         )
     return errors
 
 
 def main():
+    parser = argparse.ArgumentParser(
+        description="Fails when a minimum SDK client version of the node has "
+        "to be raised."
+    )
+    parser.add_argument(
+        "--fix",
+        action="store_true",
+        help="raise each constant that has to be to the oldest client release "
+        "that covers the BCS schema of the node",
+    )
+    fix = parser.parse_args().fix
+
     node = node_schemas(LOCKFILE)
     if not node:
         return
-    errors = [error for minimum in MINIMUMS for error in check(minimum, node)]
+    errors = [error for minimum in MINIMUMS for error in check(minimum, node, fix)]
     if errors:
         fail("\n\nerror: ".join(errors))
 

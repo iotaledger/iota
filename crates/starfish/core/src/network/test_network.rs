@@ -107,11 +107,6 @@ impl TestService {
             block_bundle_outcome: BlockBundleOutcome::ForwardedToCore,
         }
     }
-
-    #[cfg_attr(msim, allow(dead_code))]
-    pub(crate) fn add_own_blocks(&mut self, blocks: Vec<SerializedBlockBundle>) {
-        self.own_block_bundles.extend(blocks);
-    }
 }
 
 #[async_trait]

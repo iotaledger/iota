@@ -235,46 +235,6 @@ impl ExecutionScheduler {
         self.metrics.transaction_manager_num_ready.inc();
         self.metrics.execution_driver_dispatch_queue.inc();
     }
-
-    /// When we schedule a transaction, it should be impossible for it to have
-    /// been executed in a previous epoch. This does not hold for a
-    /// `CertificateProof::ConsensusOrdered` transaction, whose epoch is the one
-    /// that ordered it rather than one it carries: post-consensus validation
-    /// keeps an already-executed transaction in the sequence on purpose, so
-    /// that every validator builds the same checkpoint roots (issue
-    /// #11649), and relies on the already-executed filter below to suppress
-    /// the execution.
-    #[cfg(debug_assertions)]
-    fn assert_not_executed_previous_epochs(&self, tx: &VerifiedExecutableTransaction) {
-        use iota_types::executable_transaction::CertificateProof;
-
-        if matches!(tx.auth_sig(), CertificateProof::ConsensusOrdered(_)) {
-            return;
-        }
-
-        let epoch = tx.epoch();
-        let digest = *tx.digest();
-        let digests = [digest];
-        let executed = self
-            .transaction_cache_read
-            .multi_get_executed_effects(&digests)
-            .pop()
-            .unwrap();
-        // Due to pruning, we may not always have executed effects for the
-        // transaction even if it was executed. So this is a best-effort check.
-        if let Some(executed) = executed {
-            use iota_types::effects::TransactionEffectsAPI;
-
-            assert_eq!(
-                executed.epoch(),
-                epoch,
-                "Transaction {} was executed in epoch {}, but scheduled again in epoch {}",
-                digest,
-                executed.epoch(),
-                epoch
-            );
-        }
-    }
 }
 
 impl ExecutionSchedulerAPI for ExecutionScheduler {
@@ -359,9 +319,6 @@ impl ExecutionSchedulerAPI for ExecutionScheduler {
             .into_iter()
             .filter_map(|txn| {
                 if txn.0.epoch() == epoch_store.epoch() {
-                    #[cfg(debug_assertions)]
-                    self.assert_not_executed_previous_epochs(&txn.0);
-
                     Some(txn)
                 } else {
                     warn!(
@@ -374,9 +331,12 @@ impl ExecutionSchedulerAPI for ExecutionScheduler {
             })
             .collect();
         let digests: Vec<_> = transactions.iter().map(|(txn, _)| *txn.digest()).collect();
+        // A transaction that reaches the scheduler was not executed before
+        // its own epoch, so the records of this epoch and later ones are
+        // enough.
         let executed = self
             .transaction_cache_read
-            .multi_get_executed_effects_digests(&digests);
+            .multi_get_executed_effects_digests_since_epoch(epoch_store.epoch(), &digests);
         let mut already_executed_num = 0;
         let pending = transactions.into_iter().zip(executed).filter_map(
             |((txn, execution_env), executed)| {

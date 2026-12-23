@@ -120,7 +120,8 @@ pub struct SimulateTransactionResult {
 pub enum VmChecks {
     /// Run the transaction as it would run on chain: the input checks a
     /// validator applies ([`InputCheckRules::STRICT`]), and metering against
-    /// the transaction's own budget.
+    /// the transaction's own budget. On a node, also check the sender against
+    /// the coin deny list, as admission does.
     #[default]
     Enabled,
     /// Relax the rules around entry functions and argument values, so that any

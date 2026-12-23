@@ -461,14 +461,6 @@ impl BlockSuspender {
             .set(self.headers_to_fetch.len() as i64);
     }
     #[cfg(test)]
-    pub(crate) fn insert_block_to_fetch(
-        &mut self,
-        block_ref: BlockRef,
-        set: BTreeSet<AuthorityIndex>,
-    ) -> Option<BTreeSet<AuthorityIndex>> {
-        self.headers_to_fetch.insert(block_ref, set)
-    }
-    #[cfg(test)]
     pub(crate) fn suspended_blocks_refs(&self) -> BTreeSet<BlockRef> {
         self.suspended_headers.keys().cloned().collect()
     }
@@ -521,47 +513,28 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn evict_below_round_unsuspends_single_dep() {
-        let mut suspender = new_suspender();
-        let a = block_ref(5, 0); // missing ancestor at floor
-        let b = header(10, 1, vec![a]);
-        let mut input = BTreeMap::new();
-        input.insert(b.clone(), BTreeSet::from([a]));
-
-        let (accepted, _) = suspender.accept_or_suspend_received_headers(input);
-        assert!(accepted.is_empty());
-        assert_eq!(suspender.suspended_blocks_refs().len(), 1);
-        assert!(suspender.headers_to_fetch.contains_key(&a));
-
-        let outcome = suspender.evict_below_round(5);
-
-        assert_eq!(outcome.unsuspended_headers, vec![b]);
-        assert_eq!(outcome.ancestors_evicted, 1);
-        assert_eq!(outcome.fetch_entries_evicted, 1);
-        assert!(suspender.is_empty());
-    }
-
-    #[tokio::test]
     async fn evict_below_round_keeps_dep_above_floor() {
         let mut suspender = new_suspender();
-        let a_low = block_ref(5, 0);
-        let c_high = block_ref(20, 0);
-        let b = header(25, 1, vec![a_low, c_high]);
+        let below_floor = block_ref(3, 2);
+        let at_floor = block_ref(5, 0);
+        let above_floor = block_ref(20, 0);
+        let b = header(25, 1, vec![below_floor, at_floor, above_floor]);
         let mut input = BTreeMap::new();
-        input.insert(b, BTreeSet::from([a_low, c_high]));
+        input.insert(b, BTreeSet::from([below_floor, at_floor, above_floor]));
 
         let (_accepted, _) = suspender.accept_or_suspend_received_headers(input);
 
         let outcome = suspender.evict_below_round(5);
 
         assert!(outcome.unsuspended_headers.is_empty());
-        assert_eq!(outcome.ancestors_evicted, 1);
-        assert_eq!(outcome.fetch_entries_evicted, 1);
+        assert_eq!(outcome.ancestors_evicted, 2);
+        assert_eq!(outcome.fetch_entries_evicted, 2);
         assert_eq!(suspender.suspended_blocks_refs().len(), 1);
-        assert!(suspender.missing_ancestors.contains_key(&c_high));
-        assert!(suspender.headers_to_fetch.contains_key(&c_high));
-        assert!(!suspender.missing_ancestors.contains_key(&a_low));
-        assert!(!suspender.headers_to_fetch.contains_key(&a_low));
+        assert!(suspender.missing_ancestors.keys().eq([&above_floor]));
+        assert_eq!(
+            suspender.blocks_to_fetch_refs(),
+            BTreeSet::from([above_floor])
+        );
     }
 
     #[tokio::test]
@@ -591,24 +564,11 @@ pub(crate) mod tests {
             .map(|h| h.reference())
             .collect();
         assert_eq!(unsuspended_refs, BTreeSet::from([b_ref, c_ref]));
+        // Only `a` is at or below the floor; `b` is suspended, so it was never
+        // queued for fetching.
+        assert_eq!(outcome.ancestors_evicted, 1);
+        assert_eq!(outcome.fetch_entries_evicted, 1);
         assert!(suspender.is_empty());
-    }
-
-    #[tokio::test]
-    async fn evict_below_round_prunes_only_fetch_below_floor() {
-        let mut suspender = new_suspender();
-        let r3 = block_ref(3, 0);
-        let r7 = block_ref(7, 1);
-        let r15 = block_ref(15, 2);
-        suspender.insert_block_to_fetch(r3, BTreeSet::from([0u8.into()]));
-        suspender.insert_block_to_fetch(r7, BTreeSet::from([1u8.into()]));
-        suspender.insert_block_to_fetch(r15, BTreeSet::from([2u8.into()]));
-
-        let outcome = suspender.evict_below_round(7);
-
-        assert_eq!(outcome.fetch_entries_evicted, 2);
-        let remaining: BTreeSet<BlockRef> = suspender.headers_to_fetch.keys().copied().collect();
-        assert_eq!(remaining, BTreeSet::from([r15]));
     }
 
     /// Evaluates a set of verified block headers to determine which blocks

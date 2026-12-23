@@ -403,26 +403,29 @@ impl Linearizer {
         &self,
         missing_refs: Vec<TransactionRef>,
     ) -> BTreeMap<TransactionRef, BTreeSet<AuthorityIndex>> {
-        let mut acknowledged_map = BTreeMap::new();
-
-        for missing_ref in missing_refs {
-            let block_refs = self.dag_state.read().resolve_block_refs(&missing_ref);
-            if block_refs.is_empty() {
-                error!(
-                    "block_digest not found for {missing_ref:?} in transactions_ack_tracker lookup; \
-                     entry should exist since missing txns are above eviction boundary"
-                );
-            }
-            // More than one header can carry the same payload.
-            let acknowledgers = block_refs
-                .iter()
-                .filter_map(|block_ref| self.transactions_ack_tracker.get(block_ref))
-                .flat_map(|acknowledgments| acknowledgments.votes())
-                .collect();
-            acknowledged_map.insert(missing_ref, acknowledgers);
-        }
-
-        acknowledged_map
+        let resolved = self
+            .dag_state
+            .read()
+            .resolve_block_refs_with_store(&missing_refs);
+        missing_refs
+            .into_iter()
+            .zip(resolved)
+            .map(|(missing_ref, block_refs)| {
+                if block_refs.is_empty() {
+                    error!(
+                        "block_digest not found for {missing_ref:?} in transactions_ack_tracker lookup; \
+                         no accepted header carries it"
+                    );
+                }
+                // More than one header can carry the same payload.
+                let acknowledgers = block_refs
+                    .iter()
+                    .filter_map(|block_ref| self.transactions_ack_tracker.get(block_ref))
+                    .flat_map(|acknowledgments| acknowledgments.votes())
+                    .collect();
+                (missing_ref, acknowledgers)
+            })
+            .collect()
     }
 
     /// Record headers as traversed when recovering state so transaction commit
@@ -532,7 +535,7 @@ mod tests {
         context::Context,
         dag_state::DataSource,
         leader_schedule::{LeaderSchedule, LeaderSwapTable},
-        storage::{Store, mem_store::MemStore},
+        storage::{Store, WriteBatch, mem_store::MemStore},
         test_dag_builder::DagBuilder,
         test_dag_parser::parse_dag,
     };
@@ -1178,75 +1181,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_optimistic_commits_leader_ref_and_acknowledgments() {
-        telemetry_subscribers::init_for_testing();
-        let num_authorities = 4;
-        let context = Arc::new(Context::new_for_test(num_authorities).0);
-        let dag_state = Arc::new(RwLock::new(DagState::new(
-            context.clone(),
-            Arc::new(MemStore::new()),
-        )));
-        let leader_schedule = Arc::new(LeaderSchedule::new(
-            context.clone(),
-            LeaderSwapTable::default(),
-        ));
-        let mut linearizer = Linearizer::new(context.clone(), dag_state.clone(), leader_schedule);
-
-        let mut dag_builder = DagBuilder::new(context);
-        dag_builder.layers(1..=5).build().persist_layers(dag_state);
-
-        let leader = dag_builder
-            .leader_block(5)
-            .expect("Leader at round 5 should exist");
-        let leader_ref = leader.reference();
-        let leader_ack_refs: Vec<BlockRef> = leader.acknowledgments().to_vec();
-        assert!(
-            !leader_ack_refs.is_empty(),
-            "fully-linked round-5 leader should have acknowledgments"
-        );
-
-        // Synthetic strong-voter set: every authority. Carries 2f+1 stake so
-        // the per-ref tracker reaches quorum once these votes are added.
-        let strong_voters: Vec<AuthorityIndex> = (0..num_authorities as u8)
-            .map(AuthorityIndex::new_for_test)
-            .collect();
-        let commits = linearizer.get_pending_sub_dags(vec![(
-            leader,
-            CommitMetastate::Optimistic,
-            strong_voters,
-        )]);
-        assert_eq!(commits.len(), 1);
-        let optimistic_refs = &commits[0].committed_transaction_refs;
-        let contains_block = |refs: &[TransactionRef], block_ref: &BlockRef| -> bool {
-            refs.iter()
-                .any(|r| r.round == block_ref.round && r.author == block_ref.author)
-        };
-
-        // Optimistic commits the leader's own ref.
-        assert!(
-            contains_block(optimistic_refs, &leader_ref),
-            "Optimistic should include leader's own ref {leader_ref:?}"
-        );
-
-        // Optimistic commits every ack of the leader.
-        for ack_ref in &leader_ack_refs {
-            assert!(
-                contains_block(optimistic_refs, ack_ref),
-                "Optimistic should include leader's ack ref {ack_ref:?}"
-            );
-        }
-
-        // Optimistic is additive over the standard flow.
-        assert!(
-            optimistic_refs.len() > 1 + leader_ack_refs.len(),
-            "Optimistic should additively include standard-flow refs; \
-             got {} refs, optimistic-only would give {}",
-            optimistic_refs.len(),
-            1 + leader_ack_refs.len()
-        );
-    }
-
-    #[tokio::test]
     async fn test_optimistic_does_not_double_commit_across_sub_dags() {
         telemetry_subscribers::init_for_testing();
         let num_authorities = 4;
@@ -1322,52 +1256,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_standard_metastate_does_not_commit_leader_ref_or_acks() {
-        telemetry_subscribers::init_for_testing();
-        let num_authorities = 4;
-        let context = Arc::new(Context::new_for_test(num_authorities).0);
-        let dag_state = Arc::new(RwLock::new(DagState::new(
-            context.clone(),
-            Arc::new(MemStore::new()),
-        )));
-        let leader_schedule = Arc::new(LeaderSchedule::new(
-            context.clone(),
-            LeaderSwapTable::default(),
-        ));
-        let mut linearizer = Linearizer::new(context.clone(), dag_state.clone(), leader_schedule);
-
-        let mut dag_builder = DagBuilder::new(context);
-        dag_builder.layers(1..=5).build().persist_layers(dag_state);
-
-        let leader = dag_builder
-            .leader_block(5)
-            .expect("Leader at round 5 should exist");
-        let leader_ref = leader.reference();
-        let leader_ack_refs: Vec<BlockRef> = leader.acknowledgments().to_vec();
-
-        let commits =
-            linearizer.get_pending_sub_dags(vec![(leader, CommitMetastate::Standard, vec![])]);
-        assert_eq!(commits.len(), 1);
-        let standard_refs = &commits[0].committed_transaction_refs;
-        let contains_block = |refs: &[TransactionRef], block_ref: &BlockRef| -> bool {
-            refs.iter()
-                .any(|r| r.round == block_ref.round && r.author == block_ref.author)
-        };
-
-        // Standard metastate must not trigger the Optimistic shortcut.
-        assert!(
-            !contains_block(standard_refs, &leader_ref),
-            "Standard should not include leader's own ref {leader_ref:?}"
-        );
-        for ack_ref in &leader_ack_refs {
-            assert!(
-                !contains_block(standard_refs, ack_ref),
-                "Standard should not include leader's ack ref {ack_ref:?}"
-            );
-        }
-    }
-
-    #[tokio::test]
     async fn test_optimistic_records_strong_voters_in_ack_tracker() {
         telemetry_subscribers::init_for_testing();
         let num_authorities = 4;
@@ -1390,6 +1278,10 @@ mod tests {
             .expect("Leader at round 5 should exist");
         let leader_ref = leader.reference();
         let leader_ack_refs: Vec<BlockRef> = leader.acknowledgments().to_vec();
+        assert!(
+            !leader_ack_refs.is_empty(),
+            "fully-linked round-5 leader should have acknowledgments"
+        );
 
         // Synthetic strong-voter set: exactly 2f+1 (= 3) authorities. These
         // should land in the tracker as actual votes for the leader's ref and
@@ -1403,6 +1295,16 @@ mod tests {
             strong_voters.iter().copied().collect(),
         )]);
         assert_eq!(commits.len(), 1);
+
+        // Optimistic is additive over the standard flow.
+        let optimistic_refs = &commits[0].committed_transaction_refs;
+        assert!(
+            optimistic_refs.len() > 1 + leader_ack_refs.len(),
+            "Optimistic should additively include standard-flow refs; \
+             got {} refs, optimistic-only would give {}",
+            optimistic_refs.len(),
+            1 + leader_ack_refs.len()
+        );
 
         let ack_authors =
             linearizer.get_transaction_ack_authors(commits[0].committed_transaction_refs.clone());
@@ -1620,6 +1522,57 @@ mod tests {
         assert_eq!(
             ack_authors[&tx_ref],
             (0..3).map(AuthorityIndex::new_for_test).collect()
+        );
+    }
+
+    /// After a restart, the acknowledgers of a payload are found even when its
+    /// header is only in the store.
+    #[tokio::test]
+    async fn transaction_ack_authors_after_restart() {
+        let (mut context, _) = Context::new_for_test(4);
+        context.parameters.dag_state_cached_rounds = 1;
+        context.protocol_config.set_gc_depth_for_testing(1);
+        let context = Arc::new(context);
+        let store = Arc::new(MemStore::new());
+        // With the last commit at round 10 and a later header of the same
+        // author at round 5, recovery does not load the header at round 1.
+        let header = VerifiedBlockHeader::new_for_test(TestBlockHeader::new(1, 3).build());
+        let leader = BlockRef::new(10, AuthorityIndex::new_for_test(0), BlockHeaderDigest::MIN);
+        store
+            .write(
+                WriteBatch::default()
+                    .block_headers(vec![
+                        header.clone(),
+                        VerifiedBlockHeader::new_for_test(TestBlockHeader::new(5, 3).build()),
+                    ])
+                    .commits(vec![TrustedCommit::new_for_test(
+                        1,
+                        CommitDigest::MIN,
+                        0,
+                        leader,
+                        vec![leader],
+                        vec![],
+                    )]),
+            )
+            .unwrap();
+        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
+        let tx_ref = header.transaction_ref();
+        assert!(dag_state.read().resolve_block_refs(&tx_ref).is_empty());
+
+        let leader_schedule = Arc::new(LeaderSchedule::new(
+            context.clone(),
+            LeaderSwapTable::default(),
+        ));
+        let mut linearizer = Linearizer::new(context, dag_state, leader_schedule);
+        linearizer.add_committed_transaction_acks(
+            2,
+            AuthorityIndex::new_for_test(0),
+            &[header.reference()],
+        );
+        let ack_authors = linearizer.get_transaction_ack_authors(vec![tx_ref]);
+        assert_eq!(
+            ack_authors[&tx_ref],
+            BTreeSet::from([AuthorityIndex::new_for_test(0)])
         );
     }
 

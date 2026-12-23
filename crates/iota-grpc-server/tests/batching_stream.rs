@@ -7,18 +7,72 @@ mod common;
 
 use std::{collections::HashMap, sync::Arc};
 
-use common::{MockGrpcStateReader, create_large_object, create_test_transaction};
+use common::{
+    CLIENT_MAX_MESSAGE_SIZE_BYTES_UP_TO_128_MIB, CLIENT_REQUESTED_MAX_MESSAGE_SIZE_BYTES,
+    MockGrpcStateReader, OPERATOR_MAX_MESSAGE_SIZE_BYTES,
+    OPERATOR_MAX_MESSAGE_SIZE_BYTES_BELOW_FLOOR, connect_ledger_client_without_decoding_limit,
+    create_large_object, create_test_transaction, make_large_gas_coin,
+};
 use iota_grpc_types::{
     field::FieldMaskUtil,
     v1::{
         ledger_service::{
-            GetObjectsRequest, GetTransactionsRequest, ObjectRequest, ObjectRequests,
-            TransactionRequest, TransactionRequests, ledger_service_client::LedgerServiceClient,
+            GetObjectsRequest, GetObjectsResponse, GetTransactionsRequest, ObjectRequest,
+            ObjectRequests, TransactionRequest, TransactionRequests,
+            ledger_service_client::LedgerServiceClient,
         },
         types::ObjectReference,
     },
 };
+use iota_sdk_types::{
+    Address, ObjectDigest, ObjectId, TransactionDigest, TransactionEffects, Version,
+};
+use iota_test_transaction_builder::TestTransactionBuilder;
+use iota_types::{
+    crypto::{AccountPrivateKey, RandomKeyPair},
+    effects::TestEffectsBuilder,
+    transaction::{CallArg, VerifiedTransaction},
+};
 use prost::Message;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// A transaction and its effects, as `create_test_transaction`, but a Move
+/// call with an input of `padding` bytes, so that it is larger by that much.
+/// The transaction pays with gas object `[gas_id_byte; 32]`, so that each
+/// `gas_id_byte` gives another digest.
+fn create_padded_transaction(
+    gas_id_byte: u8,
+    padding: usize,
+) -> (
+    TransactionDigest,
+    Arc<VerifiedTransaction>,
+    TransactionEffects,
+) {
+    let (sender, key) = AccountPrivateKey::generate_with_address([1; 32]);
+    let gas = iota_sdk_types::ObjectReference::new(
+        ObjectId::new([gas_id_byte; 32]),
+        Version::default(),
+        ObjectDigest::new([0; 32]),
+    );
+    let tx = TestTransactionBuilder::new(sender, gas, 1000)
+        .move_call(
+            ObjectId::ZERO,
+            "test",
+            "pad",
+            vec![CallArg::Pure(vec![0u8; padding])],
+        )
+        .build_and_sign(&key);
+    let effects = TestEffectsBuilder::new(tx.data()).build();
+    let digest = *tx.digest();
+    (
+        digest,
+        Arc::new(VerifiedTransaction::new_unchecked(tx)),
+        effects,
+    )
+}
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -76,7 +130,7 @@ async fn test_get_objects_batching_within_limit() {
     );
     let read_mask = prost_types::FieldMask::from_str("reference,bcs");
 
-    // --- Pass 1: unlimited (128 MB) → measure single-batch encoded size ---
+    // --- Pass 1: one message; measure its encoded size ---
     let req = GetObjectsRequest::default()
         .with_requests(requests.clone())
         .with_read_mask(read_mask.clone())
@@ -95,7 +149,7 @@ async fn test_get_objects_batching_within_limit() {
     assert_eq!(
         all_responses.len(),
         1,
-        "With 128 MB limit everything should fit in a single response"
+        "With a large limit everything should fit in a single response"
     );
     assert!(
         !all_responses[0].has_next,
@@ -179,6 +233,114 @@ async fn test_get_objects_batching_within_limit() {
     server_handle.shutdown().await.expect("shutdown");
 }
 
+/// Gets 60 objects of about 200 KB each (about 12 MB in total), asking for
+/// `client_max_message_size_bytes`, from a server whose `max-message-size-bytes`
+/// is `operator_max_message_size_bytes`. Returns the messages of the stream,
+/// which hold all the objects.
+async fn get_large_objects(
+    operator_max_message_size_bytes: u32,
+    client_max_message_size_bytes: u32,
+) -> Vec<GetObjectsResponse> {
+    const NUM_OBJECTS: u8 = 60;
+    const PADDING: usize = 200_000;
+
+    let owner = Address::new([0xAA; 32]);
+    let object_ids = common::fixed_object_ids(NUM_OBJECTS);
+    let objects = object_ids
+        .iter()
+        .map(|id| (*id, make_large_gas_coin(owner, *id, 100, PADDING)))
+        .collect();
+
+    let state_reader = Arc::new(MockGrpcStateReader {
+        objects,
+        ..Default::default()
+    });
+
+    let (server_handle, _) = common::start_test_server(state_reader, |config| {
+        config.max_get_objects_batch_size = NUM_OBJECTS.into();
+        config.max_message_size_bytes = operator_max_message_size_bytes;
+    })
+    .await;
+    let mut client = connect_ledger_client_without_decoding_limit(&server_handle).await;
+
+    let requests = ObjectRequests::default().with_requests(
+        object_ids
+            .iter()
+            .map(|id| {
+                ObjectRequest::default().with_object_ref(
+                    ObjectReference::default().with_object_id(
+                        iota_grpc_types::v1::types::ObjectId::default()
+                            .with_object_id(id.into_bytes().to_vec()),
+                    ),
+                )
+            })
+            .collect(),
+    );
+    let read_mask = prost_types::FieldMask::from_str("reference,bcs");
+
+    let req = GetObjectsRequest::default()
+        .with_requests(requests)
+        .with_read_mask(read_mask)
+        .with_max_message_size_bytes(client_max_message_size_bytes);
+    let mut stream = client
+        .get_objects(req)
+        .await
+        .expect(
+            "the server must accept the client's request and clamp the response to the \
+             operator config instead of erroring",
+        )
+        .into_inner();
+
+    let mut responses = Vec::new();
+    while let Some(resp) = stream.message().await.expect("stream should not error") {
+        responses.push(resp);
+    }
+    let total_items: usize = responses.iter().map(|r| r.objects.len()).sum();
+    assert_eq!(
+        total_items,
+        usize::from(NUM_OBJECTS),
+        "all objects must still be returned"
+    );
+
+    server_handle.shutdown().await.expect("shutdown");
+    responses
+}
+
+/// The operator config must bound the response size even when the client
+/// asks for far more.
+#[tokio::test]
+async fn get_objects_message_size_clamped_by_operator_config() {
+    let responses = get_large_objects(
+        OPERATOR_MAX_MESSAGE_SIZE_BYTES,
+        CLIENT_REQUESTED_MAX_MESSAGE_SIZE_BYTES,
+    )
+    .await;
+
+    assert!(
+        responses.len() > 1,
+        "the operator cap ({OPERATOR_MAX_MESSAGE_SIZE_BYTES} bytes) must force more than one \
+         response even though the client asked for {CLIENT_REQUESTED_MAX_MESSAGE_SIZE_BYTES}"
+    );
+    common::assert_messages_sized_by_operator_value(&responses, OPERATOR_MAX_MESSAGE_SIZE_BYTES);
+}
+
+/// An operator value below the floor gives a client that asks for more
+/// messages sized by the floor.
+#[tokio::test]
+async fn get_objects_message_size_clamped_by_operator_value_floor() {
+    let responses = get_large_objects(
+        OPERATOR_MAX_MESSAGE_SIZE_BYTES_BELOW_FLOOR,
+        CLIENT_MAX_MESSAGE_SIZE_BYTES_UP_TO_128_MIB,
+    )
+    .await;
+
+    common::assert_messages_sized_by(
+        &responses,
+        common::operator_value_floor(),
+        usize::try_from(OPERATOR_MAX_MESSAGE_SIZE_BYTES_BELOW_FLOOR).unwrap(),
+    );
+}
+
 #[tokio::test]
 async fn test_get_transactions_batching_within_limit() {
     // Each transaction proto (with bcs + signatures + effects) is ~1 KB.
@@ -232,7 +394,7 @@ async fn test_get_transactions_batching_within_limit() {
     );
     let read_mask = prost_types::FieldMask::from_str("transaction,signatures,effects");
 
-    // --- Pass 1: unlimited (128 MB) → measure single-batch encoded size ---
+    // --- Pass 1: one message; measure its encoded size ---
     let req = GetTransactionsRequest::default()
         .with_requests(requests.clone())
         .with_read_mask(read_mask.clone())
@@ -251,7 +413,7 @@ async fn test_get_transactions_batching_within_limit() {
     assert_eq!(
         all_responses.len(),
         1,
-        "With 128 MB limit everything should fit in a single response"
+        "With a large limit everything should fit in a single response"
     );
     assert!(
         !all_responses[0].has_next,
@@ -337,6 +499,83 @@ async fn test_get_transactions_batching_within_limit() {
 
     // Every response should fit within the message size limit
     common::assert_messages_within_limit(&split_responses, tight_limit);
+
+    server_handle.shutdown().await.expect("shutdown");
+}
+
+/// The operator config must bound the response size even when the client
+/// asks for far more.
+#[tokio::test]
+async fn get_transactions_message_size_clamped_by_operator_config() {
+    // 200 transactions of about 64 KiB each (about 13 MB) exceed the 8 MiB
+    // operator cap.
+    const NUM_TXS: usize = 200;
+
+    let mut transactions = HashMap::new();
+    let mut effects_map = HashMap::new();
+    let mut digests = Vec::with_capacity(NUM_TXS);
+    for i in 1..=NUM_TXS {
+        let (digest, tx, effects) = create_padded_transaction(u8::try_from(i).unwrap(), 64 * 1024);
+        digests.push(digest);
+        transactions.insert(digest, tx);
+        effects_map.insert(digest, effects);
+    }
+
+    let state_reader = Arc::new(MockGrpcStateReader {
+        transactions,
+        effects: effects_map,
+        ..Default::default()
+    });
+
+    let (server_handle, _) = common::start_test_server(state_reader, |config| {
+        config.max_get_transactions_batch_size = NUM_TXS as u32;
+        config.max_message_size_bytes = OPERATOR_MAX_MESSAGE_SIZE_BYTES;
+    })
+    .await;
+    let mut client = connect_ledger_client_without_decoding_limit(&server_handle).await;
+
+    let requests = TransactionRequests::default().with_requests(
+        digests
+            .iter()
+            .map(|d| {
+                TransactionRequest::default().with_digest(
+                    iota_grpc_types::v1::types::Digest::default()
+                        .with_digest(d.into_bytes().to_vec()),
+                )
+            })
+            .collect(),
+    );
+    let read_mask = prost_types::FieldMask::from_str("transaction,signatures,effects");
+
+    let req = GetTransactionsRequest::default()
+        .with_requests(requests)
+        .with_read_mask(read_mask)
+        .with_max_message_size_bytes(CLIENT_REQUESTED_MAX_MESSAGE_SIZE_BYTES);
+    let mut stream = client
+        .get_transactions(req)
+        .await
+        .expect(
+            "the server must accept the client's request and clamp the response to the \
+             operator config instead of erroring",
+        )
+        .into_inner();
+
+    let mut responses = Vec::new();
+    while let Some(resp) = stream.message().await.expect("stream should not error") {
+        responses.push(resp);
+    }
+
+    assert!(
+        responses.len() > 1,
+        "the operator cap ({OPERATOR_MAX_MESSAGE_SIZE_BYTES} bytes) must force more than one \
+         response even though the client asked for {CLIENT_REQUESTED_MAX_MESSAGE_SIZE_BYTES}"
+    );
+    let total_items: usize = responses.iter().map(|r| r.transaction_results.len()).sum();
+    assert_eq!(
+        total_items, NUM_TXS,
+        "all transactions must still be returned"
+    );
+    common::assert_messages_sized_by_operator_value(&responses, OPERATOR_MAX_MESSAGE_SIZE_BYTES);
 
     server_handle.shutdown().await.expect("shutdown");
 }

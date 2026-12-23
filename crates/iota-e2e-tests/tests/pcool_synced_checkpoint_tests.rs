@@ -27,19 +27,20 @@ use iota_common::register_debug_fatal_handler;
 use iota_core::{authority::AuthorityState, consensus_manager::ConsensusReplayTargetReport};
 use iota_macros::{
     clear_fail_point, register_fail_point, register_fail_point_arg, register_fail_point_async,
-    sim_test,
+    register_fail_point_if, sim_test,
 };
 use iota_protocol_config::{ProtocolConfig, ProtocolVersion};
-use iota_sdk_types::{Address, TransactionKind};
+use iota_sdk_types::{Address, ExecutionError, ExecutionStatus, TransactionKind};
 use iota_test_transaction_builder::TestTransactionBuilder;
 use iota_types::{
     base_types::{AuthorityName, ConciseableName, EpochId, dbg_addr},
+    effects::TransactionEffectsAPI,
     messages_checkpoint::CheckpointSequenceNumber,
     supported_protocol_versions::SupportedProtocolVersions,
     transaction::TransactionAPI,
 };
 use rand::distr::{Distribution, Uniform};
-use test_cluster::{TestCluster, TestClusterBuilder};
+use test_cluster::{ProtocolEnvOverride, TestCluster, TestClusterBuilder};
 use tokio::{
     task::JoinHandle,
     time::{Instant, sleep, timeout},
@@ -1361,7 +1362,10 @@ async fn test_crash_of_every_validator_between_certifying_and_verifying_the_last
 /// `fail_point`, at the first hit after a pause, and restarts on its own each
 /// time. The cluster must then reach the same checkpoints on every validator
 /// and a later epoch.
-async fn run_crashes_at_fail_point_under_traffic(fail_point: &'static str, kills: usize) {
+async fn run_crashes_at_fail_point_under_traffic(
+    fail_point: &'static str,
+    kills: usize,
+) -> Arc<TestCluster> {
     telemetry_subscribers::init_for_testing();
     let test_cluster = build_cluster(60_000).await;
     let names = test_cluster.get_validator_pubkeys();
@@ -1415,6 +1419,80 @@ async fn run_crashes_at_fail_point_under_traffic(fail_point: &'static str, kills
     stop_traffic(traffic, &stop).await;
     assert_validators_reach_the_same_checkpoints(&test_cluster).await;
     clear_fail_point(fail_point);
+    test_cluster
+}
+
+/// Limits every node of a cluster built while the returned guard is alive to
+/// one execution worker and one transaction per commit, so that most of the
+/// traffic of these tests is deferred and then cancelled at sequencing by the
+/// congestion tracker.
+fn congest_execution_workers() -> ProtocolEnvOverride {
+    ProtocolEnvOverride::new(&[
+        ("IOTA_PROTOCOL_CONFIG_OVERRIDE_ENABLE", "1"),
+        (
+            "IOTA_PROTOCOL_CONFIG_OVERRIDE_MAX_CONCURRENT_EXECUTION_WORKERS",
+            "1",
+        ),
+        (
+            "IOTA_PROTOCOL_CONFIG_OVERRIDE_MAX_ACCUMULATED_TXN_COST_PER_OBJECT_IN_MYSTICETI_COMMIT",
+            "1",
+        ),
+        (
+            "IOTA_PROTOCOL_CONFIG_OVERRIDE_MAX_CONGESTION_LIMIT_OVERSHOOT_PER_COMMIT",
+            "0",
+        ),
+    ])
+}
+
+/// Asserts that every validator executed transactions cancelled for
+/// execution-worker congestion, so a test cannot pass without the congestion
+/// it is about. Read from the executed checkpoints, because a validator's
+/// metrics start again from 0 whenever it restarts.
+fn assert_execution_workers_were_congested(test_cluster: &TestCluster) {
+    for handle in test_cluster.all_validator_handles() {
+        handle.with(|node| {
+            let state = node.state();
+            let store = state.get_checkpoint_store();
+            let executed = store
+                .get_highest_executed_checkpoint_seq_number()
+                .unwrap()
+                .unwrap_or_default();
+            let digests: Vec<_> = (0..=executed)
+                .flat_map(|sequence_number| {
+                    let checkpoint = store
+                        .get_checkpoint_by_sequence_number(sequence_number)
+                        .unwrap()
+                        .expect("an executed checkpoint is stored");
+                    store
+                        .get_checkpoint_contents(&checkpoint.contents_digest)
+                        .unwrap()
+                        .expect("the contents of an executed checkpoint are stored")
+                        .transactions()
+                        .iter()
+                        .map(|digests| digests.transaction)
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            let cancelled = state
+                .get_transaction_cache_reader()
+                .multi_get_executed_effects(&digests)
+                .into_iter()
+                .flatten()
+                .any(|effects| {
+                    matches!(
+                        effects.status(),
+                        ExecutionStatus::Failure {
+                            error: ExecutionError::ExecutionCanceledDueToExecutionWorkerCongestion { .. },
+                            ..
+                        }
+                    )
+                });
+            assert!(
+                cancelled,
+                "a validator executed no transaction cancelled for execution-worker congestion"
+            );
+        });
+    }
 }
 
 /// A validator killed repeatedly right after a checkpoint's bookkeeping batch
@@ -1429,6 +1507,44 @@ async fn test_crashes_after_checkpoint_bookkeeping_write_do_not_fork() {
 #[sim_test]
 async fn test_crashes_after_post_consensus_decisions_do_not_fork() {
     run_crashes_at_fail_point_under_traffic("crash-after-post-consensus-decisions", 3).await;
+}
+
+/// The same crashes while the congestion tracker defers and cancels most of
+/// the traffic for execution-worker congestion: the restarted validator
+/// rebuilds the deferrals and the execution-worker debt it had recorded.
+#[sim_test]
+async fn test_crashes_after_post_consensus_decisions_with_congested_execution_workers_do_not_fork()
+{
+    let _guard = congest_execution_workers();
+    let test_cluster =
+        run_crashes_at_fail_point_under_traffic("crash-after-post-consensus-decisions", 3).await;
+    assert_execution_workers_were_congested(&test_cluster);
+}
+
+/// Every validator is killed at the same consensus commits, each commit with
+/// a probability of 1%, while the congestion tracker defers and cancels most
+/// of the traffic for execution-worker congestion. The validators restart on
+/// their own and must reach the same checkpoints and a later epoch.
+#[sim_test]
+async fn test_correlated_crashes_with_congested_execution_workers_do_not_fork() {
+    telemetry_subscribers::init_for_testing();
+    let _guard = congest_execution_workers();
+    let test_cluster = build_cluster(60_000).await;
+    let names = test_cluster.get_validator_pubkeys();
+    register_fail_point_if("correlated-crash-after-consensus-commit-boundary", || true);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let traffic = spawn_transfer_traffic_with_double_spends(
+        test_cluster.clone(),
+        test_cluster.get_addresses(),
+        stop.clone(),
+    );
+    wait_for_validators_to_reach_epoch(&test_cluster, &names, 2, Duration::from_secs(300)).await;
+    stop_traffic(traffic, &stop).await;
+    clear_fail_point("correlated-crash-after-consensus-commit-boundary");
+
+    assert_validators_reach_the_same_checkpoints(&test_cluster).await;
+    assert_execution_workers_were_congested(&test_cluster);
 }
 
 /// One validator executes every transaction up to 300 ms late under

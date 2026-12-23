@@ -2257,7 +2257,10 @@ fn claim_of(
 /// signatures racing claims, which post-consensus validation must decide the
 /// same way on every validator. `current_seed` holds the seed of the address
 /// being claimed. Returns the addresses claimed, and how many claims a
-/// validator reported as dropped at a commit with `AccountAlreadyExplicit`.
+/// validator reported as dropped at a commit behind the other claim of their
+/// address: for good with `AccountAlreadyExplicit`, or, where a failed claim
+/// frees its address, as not final with `AccountClaimPending` while the other
+/// claim has no outcome at the horizon.
 fn spawn_claim_traffic(
     test_cluster: Arc<TestCluster>,
     stop: Arc<AtomicBool>,
@@ -2303,6 +2306,27 @@ fn spawn_claim_traffic(
                 submit_to(&test_cluster, &second_to, claims[1].clone()),
                 submit_to(&test_cluster, &transfer_to, signed(&transfer, &keypair)),
             );
+            // Asked right after the submission: a validator records a drop
+            // for good, but tells a drop that is not final only to those
+            // waiting for the transaction's status when it happens.
+            let submitted =
+                |answer: &Option<TxStatusUpdate>| matches!(answer, Some(TxStatusUpdate::Submitted));
+            let statuses = tokio::join!(
+                async {
+                    if submitted(&first_answer) {
+                        status_of(&test_cluster, &first_to, *claims[0].digest()).await
+                    } else {
+                        None
+                    }
+                },
+                async {
+                    if submitted(&second_answer) {
+                        status_of(&test_cluster, &second_to, *claims[1].digest()).await
+                    } else {
+                        None
+                    }
+                },
+            );
             let account_created = timeout(Duration::from_secs(30), async {
                 while test_cluster
                     .get_object_from_fullnode_store(&ObjectId::from(address))
@@ -2324,17 +2348,18 @@ fn spawn_claim_traffic(
             });
             let already_explicit: IotaError =
                 UserInputError::AccountAlreadyExplicit { address }.into();
-            for (validator, claim, answer) in [
-                (first_to, &claims[0], first_answer),
-                (second_to, &claims[1], second_answer),
-            ] {
-                if !matches!(answer, Some(TxStatusUpdate::Submitted)) {
+            for status in [statuses.0, statuses.1] {
+                let Some(TxStatusUpdate::Rejected { error }) = status else {
                     continue;
-                }
-                if matches!(
-                    status_of(&test_cluster, &validator, *claim.digest()).await,
-                    Some(TxStatusUpdate::Rejected { error }) if error == already_explicit
-                ) {
+                };
+                if error == already_explicit
+                    || matches!(
+                        &error,
+                        IotaError::UserInput {
+                            error: UserInputError::AccountClaimPending { address: claimed, .. },
+                        } if *claimed == address
+                    )
+                {
                     dropped_claims += 1;
                 }
             }

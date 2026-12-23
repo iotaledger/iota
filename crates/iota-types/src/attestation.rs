@@ -164,6 +164,18 @@ pub fn computation_units(gas_cost_summary: &GasCostSummary, gas_price: u64) -> u
         .unwrap_or(0)
 }
 
+/// Whether the gas owner pays for a failed Move authentication of an attested
+/// transaction, as the judge or the certified record answers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GasOwnerPays {
+    /// The gas owner does not pay, and nobody does.
+    No,
+    /// The gas owner pays, as for any failed transaction, and
+    /// `rerun_computation_units` for the judge's re-run on top, zero without
+    /// one.
+    Yes { rerun_computation_units: u64 },
+}
+
 /// The verdict on an attested, executed transaction. The variant order is
 /// protocol-significant: append, never reorder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -187,6 +199,16 @@ pub enum AttestationVerdict {
     /// not penalized; certified, so that a node executing from a checkpoint
     /// charges nobody as well.
     Undecided,
+    /// Authentication failed, and the judge's re-run at the recorded versions
+    /// passed, so the account is accountable and the attestor is not. `units`
+    /// is the computation the re-run consumed, rounded down to whole gas units
+    /// but not to the rounding step: the gas owner pays it on top of
+    /// execution's own run, and the sum is rounded to the step once;
+    /// certified, so that a node executing from a checkpoint charges it as
+    /// well. Recorded under
+    /// `charge_gas_owner_for_judge_rerun`; without it such a verdict is
+    /// `Valid`.
+    ValidAfterRerun { units: u64 },
 }
 
 impl AttestationVerdict {
@@ -218,6 +240,8 @@ impl AttestationVerdict {
         }
     }
 
+    /// True only for `Valid`, the one verdict the checkpoint summary does not
+    /// certify.
     pub fn is_valid(&self) -> bool {
         matches!(self, Self::Valid)
     }
@@ -620,6 +644,7 @@ mod tests {
             None,
             record(0, AttestationVerdict::Refuted { units: 3 }),
             record(1, AttestationVerdict::Undecided),
+            record(2, AttestationVerdict::ValidAfterRerun { units: 4 }),
         ]);
 
         assert_eq!(
@@ -628,6 +653,7 @@ mod tests {
                 entry(1, 2, AttestationVerdict::Inaccurate),
                 entry(3, 0, AttestationVerdict::Refuted { units: 3 }),
                 entry(4, 1, AttestationVerdict::Undecided),
+                entry(5, 2, AttestationVerdict::ValidAfterRerun { units: 4 }),
             ]
         );
     }
@@ -641,6 +667,7 @@ mod tests {
             record(1, AttestationVerdict::Valid),
             record(1, AttestationVerdict::Inaccurate),
             record(0, AttestationVerdict::Undecided),
+            record(0, AttestationVerdict::ValidAfterRerun { units: 4 }),
             None,
             record(2, refuted(25)),
         ]);

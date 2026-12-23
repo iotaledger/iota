@@ -97,7 +97,9 @@ where
     fn save<P: AsRef<Path>>(&self, path: P) -> Result<(), anyhow::Error> {
         let path = path.as_ref();
         trace!("Writing config to {}", path.display());
-        let mut write = BufWriter::new(fs::File::create(path)?);
+        let file = fs::File::create(path)
+            .with_context(|| format!("unable to save config to {}", path.display()))?;
+        let mut write = BufWriter::new(file);
         serde_yaml::to_writer(&mut write, &self)
             .with_context(|| format!("unable to save config to {}", path.display()))?;
         Ok(())

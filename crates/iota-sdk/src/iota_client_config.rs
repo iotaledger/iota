@@ -252,11 +252,9 @@ impl IotaEnv {
     pub fn create_grpc_client(&self) -> Result<iota_grpc_client::GrpcClient, anyhow::Error> {
         let grpc_url = self.grpc.as_deref().ok_or_else(|| {
             anyhow!(
-                "gRPC is not configured for environment [{alias}]. Set the `grpc` URL of this \
-                 environment in the client config file, or replace the environment with \
-                 `iota client new-env --alias {alias} --rpc {rpc} --grpc <GRPC_URL>`",
-                alias = self.alias,
-                rpc = self.rpc,
+                "gRPC is not configured for environment [{}]; set its `grpc` URL in the client \
+                 config file",
+                self.alias,
             )
         })?;
         Ok(iota_grpc_client::GrpcClient::new(grpc_url)?)

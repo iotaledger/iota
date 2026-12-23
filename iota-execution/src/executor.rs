@@ -6,18 +6,17 @@ use std::{cell::RefCell, collections::HashSet, rc::Rc, sync::Arc};
 
 use iota_protocol_config::ProtocolConfig;
 use iota_sdk_types::{
-    Address, GasPayment, MoveAuthenticator, ProgrammableTransaction, TransactionDigest,
-    TransactionEffects, TransactionKind,
+    Address, GasPayment, ProgrammableTransaction, TransactionDigest, TransactionEffects,
+    TransactionKind,
 };
 use iota_types::{
-    account_abstraction::authenticator_function::{
-        AuthenticatorFunctionRef, MoveAuthenticatorsForExecution,
-    },
+    account_abstraction::authenticator_function::MoveAuthenticatorsForExecution,
+    attestation::GasOwnerPays,
     auth_context::AuthContextData,
     base_types::TxContext,
     committee::EpochId,
     digests::ChainIdentifier,
-    error::{ExecutionError, ExecutionErrorKind},
+    error::ExecutionError,
     execution::{AuthenticateThenExecuteOutput, ExecutionResult, ExecutionTiming, TypeLayoutStore},
     gas::IotaGasStatus,
     inner_temporary_store::InnerTemporaryStore,
@@ -27,6 +26,35 @@ use iota_types::{
     transaction::CheckedInputObjects,
 };
 use move_trace_format::format::MoveTraceBuilder;
+
+/// A transaction whose Move authenticators have run, through
+/// [`Executor::authenticate_transaction`], and whose body has not.
+pub trait AuthenticatedTransaction {
+    /// The result of the authenticators: the error of the first that failed,
+    /// of the failure to resolve them, or of the transaction's cancellation.
+    fn authentication_result(&self) -> Result<(), &ExecutionError>;
+
+    /// Ends the transaction without its body, returning the gas status the
+    /// authenticators were metered on and their result. No gas coin is
+    /// charged.
+    fn into_authentication_result(self: Box<Self>) -> (IotaGasStatus, Result<(), ExecutionError>);
+
+    /// Runs the transaction body as
+    /// [`Executor::authenticate_then_execute_transaction_to_effects`] does
+    /// after the authenticators, with the same meaning for
+    /// `certificate_deny_set` and `gas_owner_pays`, and produces the effects.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a receiving reference of the transaction is at a version
+    /// that is not valid. The input checks of a transaction refuse it.
+    fn execute_to_effects(
+        self: Box<Self>,
+        certificate_deny_set: &HashSet<TransactionDigest>,
+        gas_owner_pays: Option<GasOwnerPays>,
+        trace_builder_opt: &mut Option<MoveTraceBuilder>,
+    ) -> AuthenticateThenExecuteOutput<()>;
+}
 
 /// Abstracts over access to the VM across versions of the execution layer.
 pub trait Executor {
@@ -113,15 +141,17 @@ pub trait Executor {
         // failed.
         authenticators: MoveAuthenticatorsForExecution,
         authenticator_and_transaction_input_objects: CheckedInputObjects,
-        // Decides whether the gas owner pays for a failed Move authentication,
-        // under `enable_validator_attestation`; for a gas owner that authorized
-        // the transaction, only under `refuted_attestation_charges_nobody`. Not
-        // called for a cancellation at the consensus commit or an invariant
-        // violation; a denied certificate is judged, since the deny list applies
-        // after authentication. It gets the authentication error's kind, with a
-        // wrapping `MoveAuthentication` status removed. When not called, or
-        // `None`, a gas owner pays only if it authorized the transaction.
-        gas_owner_pays: Option<&dyn Fn(&ExecutionErrorKind) -> bool>,
+        // Whether the gas owner pays for a failed Move authentication, as the
+        // judge or the certified record answers it. The answer decides under
+        // `enable_validator_attestation`; for a gas owner that authorized the
+        // transaction, only under `refuted_attestation_charges_nobody`. It
+        // does not for a cancellation at the consensus commit or an invariant
+        // violation; it does for a denied certificate, since the deny list
+        // applies after authentication. The judge's re-run units are charged
+        // only under `charge_gas_owner_for_judge_rerun`. When the answer does
+        // not decide, or is `None`, a gas owner pays only if it authorized the
+        // transaction.
+        gas_owner_pays: Option<GasOwnerPays>,
         // Transaction
         transaction_kind: TransactionKind,
         transaction_signer: Address,
@@ -132,12 +162,16 @@ pub trait Executor {
         trace_builder_opt: &mut Option<MoveTraceBuilder>,
     ) -> AuthenticateThenExecuteOutput<()>;
 
-    fn authenticate_transaction(
-        &self,
-        store: &dyn BackingStore,
+    /// Runs the Move authenticators as
+    /// [`Self::authenticate_then_execute_transaction_to_effects`] does before
+    /// the transaction body, and returns the transaction ready for its body.
+    fn authenticate_transaction<'a>(
+        &'a self,
+        store: &'a dyn BackingStore,
         // Configuration
-        protocol_config: &ProtocolConfig,
+        protocol_config: &'a ProtocolConfig,
         metrics: Arc<LimitsMetrics>,
+        enable_expensive_checks: bool,
         // Chain
         chain_identifier: ChainIdentifier,
         // Epoch
@@ -147,25 +181,20 @@ pub trait Executor {
         gas_data: GasPayment,
         gas_status: IotaGasStatus,
         // Authentication
-        authenticators: Vec<(
-            MoveAuthenticator,
-            AuthenticatorFunctionRef,
-            CheckedInputObjects,
-        )>,
-        aggregated_authenticator_input_objects: CheckedInputObjects,
+        // Fails the transaction before any authenticator runs when resolution
+        // failed.
+        authenticators: MoveAuthenticatorsForExecution,
+        // The transaction's inputs are needed only when its body is to run.
+        authenticator_and_transaction_input_objects: CheckedInputObjects,
         // Transaction
-        authenticated_transaction_kind: TransactionKind,
-        authenticated_transaction_signer: Address,
-        authenticated_transaction_digest: TransactionDigest,
+        transaction_kind: TransactionKind,
+        transaction_signer: Address,
+        transaction_digest: TransactionDigest,
         // BCS-serialized `Transaction` bytes for the auth context.
         auth_context_data: AuthContextData,
         // Tracing
         trace_builder_opt: &mut Option<MoveTraceBuilder>,
-    ) -> (
-        // The gas status the authentication was metered on.
-        IotaGasStatus,
-        Result<(), ExecutionError>,
-    );
+    ) -> Box<dyn AuthenticatedTransaction + 'a>;
 
     fn update_genesis_state(
         &self,

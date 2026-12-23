@@ -10,7 +10,9 @@
 # Without an argument, every SDK crate the repository depends on is pinned to
 # its own most recently published crates.io release, pre-releases included, so
 # crates whose latest release lags behind the others keep working. The release
-# dates come from the crates.io API; yanked releases are skipped.
+# dates come from the crates.io API; yanked releases are skipped. The minimum
+# SDK client versions of the node are then raised to what these releases
+# require (see check_min_iota_sdk_client_version.py).
 #
 # With a hex commit hash (7 to 40 characters) as argument, every SDK crate is
 # pinned to that commit instead. Every other attribute of a dependency line
@@ -210,5 +212,13 @@ done | sort -u | while read -r root_manifest; do
     echo "  $(dirname "$root_manifest")/Cargo.lock"
     cargo fetch --manifest-path "$root_manifest"
 done
+
+if [ "$SOURCE_KIND" = latest ]; then
+    echo "Updating the minimum SDK client versions..."
+    # One that cannot be raised leaves the pins in place: the same check then
+    # fails in CI, on a pull request where it can be set by hand.
+    ./scripts/check_min_iota_sdk_client_version.py --fix \
+        || echo "A minimum SDK client version has to be set by hand, see above." >&2
+fi
 
 echo "All updates complete."

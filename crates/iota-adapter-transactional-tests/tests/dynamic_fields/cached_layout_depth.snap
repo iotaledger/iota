@@ -1,0 +1,49 @@
+---
+source: external-crates/move/crates/move-transactional-test-runner/src/framework.rs
+---
+processed 7 tasks
+
+init:
+A: object(0,0)
+
+task 1, lines 10-159:
+//# publish
+created: object(1,0)
+mutated: object(0,1)
+gas summary:
+├── Computation Cost: 1000000
+├── Computation Cost Burned: 1000000
+├── Storage Cost: 55670000
+├── Storage Rebate: 0
+└── Non-Refundable Storage Fee: 0
+
+task 2, lines 161-163:
+//# run test::m::create --sender A
+created: object(2,0)
+mutated: object(0,0)
+gas summary:
+├── Computation Cost: 1000000
+├── Computation Cost Burned: 1000000
+├── Storage Cost: 2211600
+├── Storage Rebate: 0
+└── Non-Refundable Storage Fee: 0
+
+task 3, lines 164-166:
+//# run test::m::borrow_too_deep --sender A --args object(2,0)
+Error: Transaction Effects Status: Move Runtime Abort. Location: iota::dynamic_field::borrow_child_object (function index 11) at offset 0, Abort Code: 3
+Debug of error: MoveAbort { location: MoveLocation { package: ObjectId("iota"), module: Identifier("dynamic_field"), function: 11, instruction: 0, function_name: Some(Identifier("borrow_child_object")) }, code: 3 } at command Some(0)
+
+task 4, lines 167-169:
+//# run test::m::borrow_too_deep --sender A --args object(2,0)
+Error: Transaction Effects Status: Move Runtime Abort. Location: iota::dynamic_field::borrow_child_object (function index 11) at offset 0, Abort Code: 3
+Debug of error: MoveAbort { location: MoveLocation { package: ObjectId("iota"), module: Identifier("dynamic_field"), function: 11, instruction: 0, function_name: Some(Identifier("borrow_child_object")) }, code: 3 } at command Some(0)
+
+task 5, lines 170-172:
+//# run test::m::borrow_deepest --sender A --args object(2,0)
+Error: Transaction Effects Status: Move Runtime Abort. Location: iota::dynamic_field::borrow_child_object (function index 11) at offset 0, Abort Code: 1
+Debug of error: MoveAbort { location: MoveLocation { package: ObjectId("iota"), module: Identifier("dynamic_field"), function: 11, instruction: 0, function_name: Some(Identifier("borrow_child_object")) }, code: 1 } at command Some(0)
+
+task 6, line 173:
+//# run test::m::borrow_too_deep --sender A --args object(2,0)
+Error: Transaction Effects Status: Move Runtime Abort. Location: iota::dynamic_field::borrow_child_object (function index 11) at offset 0, Abort Code: 3
+Debug of error: MoveAbort { location: MoveLocation { package: ObjectId("iota"), module: Identifier("dynamic_field"), function: 11, instruction: 0, function_name: Some(Identifier("borrow_child_object")) }, code: 3 } at command Some(0)

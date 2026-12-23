@@ -119,7 +119,10 @@ pub async fn execution_process(
             // `num_pending_transactions` counts executing transactions too, and
             // overload admission reads that count.
             let _executing_guard = executing_guard;
-            if let Ok(true) = authority.try_is_tx_already_executed(&digest) {
+            if let Ok(true) = authority
+                .get_transaction_cache_reader()
+                .try_is_tx_already_executed_since_epoch(transaction.epoch(), &digest)
+            {
                 return;
             }
 
