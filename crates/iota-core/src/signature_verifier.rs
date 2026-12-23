@@ -5,7 +5,7 @@
 use std::{collections::BTreeSet, sync::Arc};
 
 use either::Either;
-use fastcrypto::traits::{AggregateAuthenticator, ToFromBytes};
+use fastcrypto::traits::ToFromBytes;
 use futures::pin_mut;
 use iota_metrics::monitored_scope;
 use iota_sdk_types::{
@@ -14,10 +14,7 @@ use iota_sdk_types::{
 use iota_types::{
     base_types::AuthorityName,
     committee::Committee,
-    crypto::{
-        AggregateAuthorityPublicKey, AuthoritySignInfoTrait, VerificationObligation,
-        to_fastcrypto_signature,
-    },
+    crypto::{AggregateAuthorityPublicKey, AuthoritySignInfoTrait, VerificationObligation},
     error::{IotaError, IotaResult},
     message_envelope::Message,
     messages_checkpoint::{CheckpointSummaryExt, SignedCheckpointSummary},
@@ -363,22 +360,11 @@ impl SignatureVerifier {
                 .map_err(|_| IotaError::IncorrectSigner {
                     error: "Invalid authority public key bytes".to_string(),
                 })?;
-                obligation
-                    .public_keys
-                    .get_mut(idx)
-                    .ok_or(IotaError::InvalidAuthenticator)?
-                    .push(&authority_key);
-
-                obligation
-                    .signatures
-                    .get_mut(idx)
-                    .ok_or(IotaError::InvalidAuthenticator)?
-                    .add_signature(to_fastcrypto_signature(
-                        signed_authority_capabilities.auth_sig(),
-                    )?)
-                    .map_err(|_| IotaError::InvalidSignature {
-                        error: "Failed to add authority signature to obligation".to_string(),
-                    })?;
+                obligation.add_signature_and_public_key(
+                    signed_authority_capabilities.auth_sig(),
+                    &authority_key,
+                    idx,
+                )?;
 
                 obligation.verify_all()
             },
