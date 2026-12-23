@@ -21,7 +21,6 @@ use crate::{
 #[tokio::test]
 async fn test_become_validator() -> Result<(), anyhow::Error> {
     cleanup_fs();
-    let json = false;
     let config_dir = TempDir::new().unwrap();
 
     let mut test_cluster = TestClusterBuilder::new()
@@ -39,7 +38,7 @@ async fn test_become_validator() -> Result<(), anyhow::Error> {
         project_url: "https://www.iota.org".to_string(),
         host_name: "127.0.0.1".to_string(),
     }
-    .execute(&mut test_cluster.wallet, json)
+    .execute(&mut test_cluster.wallet)
     .await?;
     let IotaValidatorCommandResponse::MakeValidatorInfo = response else {
         panic!("Expected MakeValidatorInfo");
@@ -49,7 +48,7 @@ async fn test_become_validator() -> Result<(), anyhow::Error> {
         file: "validator.info".into(),
         gas_budget: None,
     }
-    .execute(&mut test_cluster.wallet, json)
+    .execute(&mut test_cluster.wallet)
     .await?;
     let IotaValidatorCommandResponse::BecomeCandidate(_become_candidate_tx) = response else {
         panic!("Expected BecomeCandidate");
@@ -91,12 +90,12 @@ async fn test_become_validator() -> Result<(), anyhow::Error> {
         },
         gas_budget: None,
     }
-    .execute(&mut test_cluster.wallet, json)
+    .execute(&mut test_cluster.wallet)
     .await
     .expect_err("Can't update metadata network address before joining validators");
 
     let response = IotaValidatorCommand::JoinValidators { gas_budget: None }
-        .execute(&mut test_cluster.wallet, json)
+        .execute(&mut test_cluster.wallet)
         .await?;
     let IotaValidatorCommandResponse::JoinValidators(_tx) = response else {
         panic!("Expected JoinValidators");
@@ -106,7 +105,7 @@ async fn test_become_validator() -> Result<(), anyhow::Error> {
     let response = IotaValidatorCommand::DisplayMetadata {
         validator_address: None,
     }
-    .execute(&mut test_cluster.wallet, json)
+    .execute(&mut test_cluster.wallet)
     .await?;
     let IotaValidatorCommandResponse::DisplayMetadata(_) = response else {
         panic!("Expected DisplayMetadata");
@@ -121,7 +120,7 @@ async fn test_become_validator() -> Result<(), anyhow::Error> {
         },
         gas_budget: None,
     }
-    .execute(&mut test_cluster.wallet, json)
+    .execute(&mut test_cluster.wallet)
     .await?;
     if let IotaValidatorCommandResponse::UpdateMetadata(tx) = response {
         assert!(
@@ -138,7 +137,7 @@ async fn test_become_validator() -> Result<(), anyhow::Error> {
         },
         gas_budget: None,
     }
-    .execute(&mut test_cluster.wallet, json)
+    .execute(&mut test_cluster.wallet)
     .await?;
     if let IotaValidatorCommandResponse::UpdateMetadata(tx) = response {
         assert!(
@@ -150,7 +149,7 @@ async fn test_become_validator() -> Result<(), anyhow::Error> {
     };
 
     let response = IotaValidatorCommand::LeaveValidators { gas_budget: None }
-        .execute(&mut test_cluster.wallet, json)
+        .execute(&mut test_cluster.wallet)
         .await?;
     if let IotaValidatorCommandResponse::LeaveValidators(tx) = response {
         assert!(
@@ -172,4 +171,22 @@ async fn test_become_validator() -> Result<(), anyhow::Error> {
         std::fs::remove_file("network.key").ok();
     }
     Ok(())
+}
+
+#[test]
+fn responses_without_a_transaction_print_valid_json() {
+    let json = format!("{:?}", IotaValidatorCommandResponse::MakeValidatorInfo);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+        serde_json::Value::Null
+    );
+
+    let json = format!(
+        "{:?}",
+        IotaValidatorCommandResponse::SerializedPayload("AAEC".to_owned())
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+        serde_json::json!("AAEC")
+    );
 }

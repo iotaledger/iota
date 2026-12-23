@@ -107,6 +107,7 @@ use crate::{
     clever_error_rendering::render_clever_error_opt,
     client_ptb::ptb::{PTB, PTBCommandResult},
     displays::{DevInspectOutput, DryRunOutput, Pretty},
+    global_options::{global_options, print_message},
     key_identity::{KeyIdentity, get_identity_address, get_identity_address_from_keystore},
     keytool::{Key, lowercase_key_scheme},
     local_simulation::{
@@ -1240,11 +1241,11 @@ impl IotaClientCommands {
                     &bytecode_verifier_metrics,
                 );
 
-                println!(
+                print_message(format!(
                     "Running bytecode verifier for {} module{}",
                     modules.len(),
                     if modules.len() != 1 { "s" } else { "" },
-                );
+                ));
 
                 let mut meter = AccumulatingMeter::new();
                 verifier.meter_compiled_modules(&protocol_config, &modules, &mut meter)?;
@@ -3028,8 +3029,8 @@ pub async fn request_tokens_from_faucet(
             if let Some(err) = faucet_resp.error {
                 bail!("Faucet request was unsuccessful: {err}")
             } else {
-                println!(
-                    "Request successful. It can take up to 1 minute to get the coin. Run iota client gas to check your gas coins."
+                print_message(
+                    "Request successful. It can take up to 1 minute to get the coin. Run iota client gas to check your gas coins.",
                 );
             }
         }
@@ -3345,9 +3346,9 @@ impl GasPayment {
 /// [`WalletContext::get_grpc_client`].
 ///
 /// Config files created before gRPC support have no gRPC URLs. If the active
-/// env has none but uses the RPC URL of a known network, and stdin is a
-/// terminal, the user is asked whether to save the default gRPC URL of every
-/// such env to the config file.
+/// env has none but uses the RPC URL of a known network, the default gRPC URL
+/// of every such env is saved to the config file: without asking with `--yes`,
+/// otherwise if the user accepts when asked on a terminal.
 pub(crate) async fn grpc_client(context: &WalletContext) -> Result<GrpcClient, anyhow::Error> {
     let env = context.active_env()?;
     if env.grpc().is_some() {
@@ -3366,7 +3367,8 @@ pub(crate) async fn grpc_client(context: &WalletContext) -> Result<GrpcClient, a
 /// offers to save the default gRPC URLs and returns the one for `env` if the
 /// user accepts.
 ///
-/// The answer is read from `input`. Without it the user is not asked.
+/// With `--yes` they are saved without asking. Otherwise the answer is read
+/// from `input`, and without it the user is not asked.
 fn prompt_for_missing_grpc_urls(
     config_path: &Path,
     env: &IotaEnv,
@@ -3381,9 +3383,6 @@ fn prompt_for_missing_grpc_urls(
     if let Some(grpc) = config.get_env(env.alias()).and_then(|e| e.grpc().clone()) {
         return Ok(Some(grpc));
     }
-    let Some(mut input) = input else {
-        return Ok(None);
-    };
     let urls = config
         .fill_missing_grpc_urls()
         .iter()
@@ -3394,19 +3393,29 @@ fn prompt_for_missing_grpc_urls(
         .collect::<Vec<_>>()
         .join("\n");
 
-    // Prompt on stderr so that it doesn't mix with `--json` output.
-    eprint!(
-        "Environment [{}] has no gRPC URL, which this command needs. Default gRPC URLs:\n\
-         {urls}\nSave them to [{}]? [Y/n]: ",
-        env.alias(),
-        config_path.display()
-    );
-    let mut answer = String::new();
-    // End of input counts as "no", only an empty line takes the default.
-    if input.read_line(&mut answer)? == 0
-        || !matches!(answer.trim().to_lowercase().as_str(), "" | "y" | "yes")
-    {
-        return Ok(None);
+    if global_options().accept_defaults {
+        eprintln!(
+            "Saving default gRPC URLs to [{}]:\n{urls}",
+            config_path.display()
+        );
+    } else {
+        let Some(mut input) = input else {
+            return Ok(None);
+        };
+        // Prompt on stderr so that it doesn't mix with `--json` output.
+        eprint!(
+            "Environment [{}] has no gRPC URL, which this command needs. Default gRPC URLs:\n\
+             {urls}\nSave them to [{}]? [Y/n]: ",
+            env.alias(),
+            config_path.display()
+        );
+        let mut answer = String::new();
+        // End of input counts as "no", only an empty line takes the default.
+        if input.read_line(&mut answer)? == 0
+            || !matches!(answer.trim().to_lowercase().as_str(), "" | "y" | "yes")
+        {
+            return Ok(None);
+        }
     }
     config.save(config_path)?;
     Ok(Some(default_grpc.to_owned()))
@@ -4330,6 +4339,7 @@ mod tests_missing_grpc_urls {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::global_options::GlobalOptions;
 
     const CUSTOM_GRPC_URL: &str = "https://grpc.example.com";
 
@@ -4375,6 +4385,14 @@ mod tests_missing_grpc_urls {
 
     fn custom_env() -> IotaEnv {
         IotaEnv::new("custom", "https://example.com")
+    }
+
+    /// The options of a command run with `--yes`.
+    fn accept_defaults() -> GlobalOptions {
+        GlobalOptions {
+            accept_defaults: true,
+            json: false,
+        }
     }
 
     #[test]
@@ -4430,6 +4448,49 @@ mod tests_missing_grpc_urls {
         let file = ConfigFile::new(None);
 
         assert_eq!(file.prompt(&custom_env(), Some("y\n")), None);
+        file.assert_unchanged();
+    }
+
+    #[tokio::test]
+    async fn yes_saves_the_default_urls_without_asking() {
+        // Without input, and with input that declines.
+        for input in [None, Some("n\n")] {
+            let file = ConfigFile::new(None);
+
+            let grpc = accept_defaults()
+                .scope(async { file.prompt(&devnet_without_grpc(), input) })
+                .await;
+
+            assert_eq!(grpc.as_deref(), Some(IOTA_DEVNET_GRPC_URL), "{input:?}");
+            let saved = IotaClientConfig::load(file.path()).unwrap();
+            let saved_grpc = |alias| saved.get_env(alias).unwrap().grpc().as_deref();
+            assert_eq!(saved_grpc("devnet"), Some(IOTA_DEVNET_GRPC_URL));
+            assert_eq!(saved_grpc("testnet"), Some(IOTA_TESTNET_GRPC_URL));
+            assert_eq!(saved_grpc("custom"), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn yes_keeps_a_url_already_in_the_file() {
+        let file = ConfigFile::new(Some(CUSTOM_GRPC_URL));
+
+        let grpc = accept_defaults()
+            .scope(async { file.prompt(&devnet_without_grpc(), None) })
+            .await;
+
+        assert_eq!(grpc.as_deref(), Some(CUSTOM_GRPC_URL));
+        file.assert_unchanged();
+    }
+
+    #[tokio::test]
+    async fn yes_saves_nothing_for_an_unknown_network() {
+        let file = ConfigFile::new(None);
+
+        let grpc = accept_defaults()
+            .scope(async { file.prompt(&custom_env(), None) })
+            .await;
+
+        assert_eq!(grpc, None);
         file.assert_unchanged();
     }
 }
