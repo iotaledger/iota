@@ -19,7 +19,7 @@ mod checked {
         self, LoadedRuntimeObject, ObjectRuntime, RuntimeResults, get_all_uids, max_event_error,
     };
     use iota_protocol_config::ProtocolConfig;
-    use iota_sdk_move_types::iota_framework::{balance::Balance, coin::Coin};
+    use iota_sdk_move_types::iota_framework::{balance::Balance, coin::Coin, iota::IOTA};
     use iota_sdk_types::{
         Address, Argument, CommandArgumentError, Event, MovePackage, MoveStruct, ObjectData,
         ObjectId, Owner, SharedObjectReference, StructTag, TypeTag,
@@ -1801,7 +1801,7 @@ mod checked {
         let Some(AdditionalWrite { bytes, .. }) = additional_writes.get_mut(&gas_id) else {
             invariant_violation!("Gas object cannot be wrapped or destroyed")
         };
-        let Ok(mut coin) = Coin::<()>::from_bcs(bytes) else {
+        let Ok(mut coin) = Coin::<IOTA>::from_bcs(bytes) else {
             invariant_violation!("Gas object must be a coin")
         };
         let Some(new_balance) = coin.balance.value().checked_add(gas_charger.gas_budget()) else {
