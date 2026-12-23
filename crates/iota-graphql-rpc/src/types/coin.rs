@@ -7,8 +7,8 @@ use async_graphql::{
     *,
 };
 use iota_indexer::types::OwnerType;
+use iota_sdk_move_types::iota_framework::coin::Coin as NativeCoin;
 use iota_sdk_types::TypeTag;
-use iota_types::coin::Coin as NativeCoin;
 
 use crate::{
     backward_view::consistent,
@@ -50,7 +50,7 @@ pub(crate) struct Coin {
 
     /// The deserialized representation of the Move Object's contents, as a
     /// `0x2::coin::Coin`.
-    pub native: NativeCoin,
+    pub native: NativeCoin<()>,
 }
 
 pub(crate) enum CoinDowncastError {

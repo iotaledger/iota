@@ -8,9 +8,9 @@
 //! that any errors coming from these functions only manifest itself
 //! when tracing is enabled.
 
+use iota_sdk_move_types::iota_framework::coin::Coin;
 use iota_sdk_types::{Command, ObjectId};
 use iota_types::{
-    coin::Coin,
     error::{ExecutionError, ExecutionErrorKind},
     object::bounded_visitor::BoundedVisitor,
     ptb_trace::{
@@ -135,7 +135,7 @@ pub fn trace_split_coins(
     context: &mut ExecutionContext<'_, '_, '_>,
     trace_builder_opt: &mut Option<MoveTraceBuilder>,
     coin_type: &Type,
-    input_coin: &Coin,
+    input_coin: &Coin<()>,
     split_coin_values: &[Value],
 ) -> Result<(), ExecutionError> {
     if let Some(trace_builder) = trace_builder_opt {
@@ -162,7 +162,7 @@ pub fn trace_split_coins(
         let input = coin_obj_info(
             type_tag_with_refs.clone(),
             *input_coin.id.object_id(),
-            input_coin.value(),
+            input_coin.balance.value(),
         )?;
         trace_builder.push_event(TraceEvent::External(Box::new(serde_json::json!(
             PTBEvent::ExternalEvent(ExternalEvent {
@@ -192,9 +192,11 @@ fn obj_info_from_obj_value(
 ) -> Result<ExtMoveValueInfo, ExecutionError> {
     let type_tag_with_refs = trace_type_to_type_tag_with_refs(context, &obj_val.type_)?;
     match &obj_val.contents {
-        ObjectContents::Coin(coin) => {
-            coin_obj_info(type_tag_with_refs, *coin.id.object_id(), coin.value())
-        }
+        ObjectContents::Coin(coin) => coin_obj_info(
+            type_tag_with_refs,
+            *coin.id.object_id(),
+            coin.balance.value(),
+        ),
         ObjectContents::Raw(bytes) => {
             let layout = context
                 .vm

@@ -7,7 +7,12 @@ use std::{
     fmt::{Display, Formatter},
 };
 
-use iota_sdk_move_types::iota_framework::balance::Supply;
+use iota_sdk_move_types::iota_framework::{
+    balance::{Balance, Supply},
+    coin::Coin,
+    iota::IOTA,
+    object::UID,
+};
 use iota_sdk_types::{
     Address, MoveStruct, ObjectData, ObjectId, Owner, TransactionDigest, Version,
 };
@@ -15,8 +20,9 @@ use move_core_types::annotated_value::MoveStructLayout;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    coin::{Coin, TreasuryCap},
+    coin::TreasuryCap,
     error::{ExecutionError, ExecutionErrorKind},
+    move_layout::MoveLayout,
     object::{MoveStructExt, OBJECT_START_VERSION, Object},
 };
 
@@ -56,25 +62,23 @@ pub use checked::*;
 
 #[iota_macros::with_checked_arithmetic]
 mod checked {
-    use iota_sdk_types::{StructTag, TypeTag};
-
     use super::*;
 
     /// Rust version of the Move iota::coin::Coin<Iota::iota::IOTA> type
     #[derive(Clone, Debug, Serialize, Deserialize)]
-    pub struct GasCoin(pub Coin);
+    pub struct GasCoin(pub Coin<IOTA>);
 
     impl GasCoin {
         pub fn new(id: ObjectId, value: u64) -> Self {
-            Self(Coin::new(id, value))
+            Self(Coin::new(UID::new(id), Balance::new(value)))
         }
 
         pub fn value(&self) -> u64 {
-            self.0.value()
+            self.0.balance.value()
         }
 
         pub fn id(&self) -> &ObjectId {
-            self.0.id()
+            self.0.id.object_id()
         }
 
         pub fn to_bcs_bytes(&self) -> Vec<u8> {
@@ -86,7 +90,7 @@ mod checked {
         }
 
         pub fn layout() -> MoveStructLayout {
-            Coin::layout(TypeTag::Struct(Box::new(StructTag::new_gas())))
+            Coin::<IOTA>::layout()
         }
 
         pub fn new_for_testing(value: u64) -> Self {
