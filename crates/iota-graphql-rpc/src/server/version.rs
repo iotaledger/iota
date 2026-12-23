@@ -146,8 +146,6 @@ fn parse_version(version: &str) -> Option<(&str, &str)> {
 
 #[cfg(test)]
 mod tests {
-    use std::net::SocketAddr;
-
     use axum::{
         Router,
         body::Body,
@@ -157,7 +155,6 @@ mod tests {
     };
     use expect_test::expect;
     use http_body_util::BodyExt;
-    use iota_metrics;
     use tokio_util::sync::CancellationToken;
     use tower::ServiceExt;
 
@@ -169,9 +166,7 @@ mod tests {
     };
 
     fn metrics() -> Metrics {
-        let binding_address: SocketAddr = "0.0.0.0:9185".parse().unwrap();
-        let registry = iota_metrics::start_prometheus_server(binding_address).default_registry();
-        Metrics::new(&registry)
+        Metrics::new(&prometheus_filtered::Registry::new())
     }
     fn service() -> Router {
         let version = Version::for_testing();
