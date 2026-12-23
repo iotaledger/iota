@@ -8322,6 +8322,7 @@ dependencies = [
  "iota-sdk",
  "iota-sdk-crypto",
  "iota-sdk-grpc-client",
+ "iota-sdk-move-types",
  "iota-sdk-types",
  "iota-snapshot",
  "iota-storage",

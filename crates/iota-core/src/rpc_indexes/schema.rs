@@ -585,11 +585,9 @@ pub(super) fn is_smart_account(object: &Object) -> bool {
 /// The coin metadata row `object` contributes, when it is a `CoinMetadata<T>`,
 /// a `TreasuryCap<T>` or a `CoinManager<T>`.
 pub(super) fn try_create_coin_index_info(object: &Object) -> Option<(CoinIndexKey, CoinIndexInfo)> {
-    use iota_types::coin::{CoinMetadata, TreasuryCap};
-
     let object_type = object.data.opt_object_type()?;
 
-    if let Some(coin_type) = CoinMetadata::is_coin_metadata_with_coin_type(object_type).cloned() {
+    if let Some(coin_type) = coin_metadata_coin_type(object_type) {
         return Some((
             CoinIndexKey { coin_type },
             CoinIndexInfo {
@@ -599,7 +597,7 @@ pub(super) fn try_create_coin_index_info(object: &Object) -> Option<(CoinIndexKe
         ));
     }
 
-    if let Some(coin_type) = TreasuryCap::is_treasury_with_coin_type(object_type).cloned() {
+    if let Some(coin_type) = treasury_cap_coin_type(object_type) {
         return Some((
             CoinIndexKey { coin_type },
             CoinIndexInfo {
@@ -620,6 +618,28 @@ pub(super) fn try_create_coin_index_info(object: &Object) -> Option<(CoinIndexKe
     }
 
     None
+}
+
+/// `T` of a `CoinMetadata<T>` type, `None` for any other type.
+pub(super) fn coin_metadata_coin_type(object_type: &StructTag) -> Option<StructTag> {
+    if !object_type.is_coin_metadata() {
+        return None;
+    }
+    match object_type.type_params().first()? {
+        TypeTag::Struct(coin_type) => Some(*coin_type.clone()),
+        _ => None,
+    }
+}
+
+/// `T` of a `TreasuryCap<T>` type, `None` for any other type.
+pub(super) fn treasury_cap_coin_type(object_type: &StructTag) -> Option<StructTag> {
+    if !object_type.is_treasury_cap() {
+        return None;
+    }
+    match object_type.type_params().first()? {
+        TypeTag::Struct(coin_type) => Some(*coin_type.clone()),
+        _ => None,
+    }
 }
 
 /// `T` of a `CoinManager<T>` type, `None` for any other type.
