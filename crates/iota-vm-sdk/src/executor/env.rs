@@ -115,13 +115,13 @@ impl ExecutionEnv {
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for ExecutionEnv {
     fn drop(&mut self) {
-        if let Some(capture) = self.profile_capture.take() {
-            if let Err(e) = std::fs::remove_dir_all(&capture.dir) {
-                eprintln!(
-                    "iota-vm-sdk: failed to remove gas-profile temp dir {}: {e}",
-                    capture.dir.display()
-                );
-            }
+        if let Some(capture) = self.profile_capture.take()
+            && let Err(e) = std::fs::remove_dir_all(&capture.dir)
+        {
+            eprintln!(
+                "iota-vm-sdk: failed to remove gas-profile temp dir {}: {e}",
+                capture.dir.display()
+            );
         }
     }
 }
@@ -226,10 +226,10 @@ fn merge_profile_dir(dir: &std::path::Path) -> Option<Vec<u8>> {
         if path.extension().and_then(|s| s.to_str()) != Some("json") {
             continue;
         }
-        if let Ok(bytes) = std::fs::read(&path) {
-            if let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                files.push((path.file_name().unwrap_or_default().to_os_string(), doc));
-            }
+        if let Ok(bytes) = std::fs::read(&path)
+            && let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        {
+            files.push((path.file_name().unwrap_or_default().to_os_string(), doc));
         }
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -269,10 +269,9 @@ fn merge_profile_dir(dir: &std::path::Path) -> Option<Vec<u8>> {
                             .get("frame")
                             .and_then(|v| v.as_u64())
                             .and_then(|i| usize::try_from(i).ok())
+                            && let Some(new) = index_map.get(frame)
                         {
-                            if let Some(new) = index_map.get(frame) {
-                                ev["frame"] = serde_json::json!(new);
-                            }
+                            ev["frame"] = serde_json::json!(new);
                         }
                     }
                 }
