@@ -33,6 +33,9 @@ use iota_sdk_crypto::{
     Signer, ed25519::Ed25519PrivateKey, secp256k1::Secp256k1PrivateKey,
     secp256r1::Secp256r1PrivateKey, simple::SimpleKeypair,
 };
+use iota_sdk_move_types::iota_framework::builtin_authenticator_functions::{
+    BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME, BUILTIN_AUTHENTICATOR_FUNCTIONS_MODULE_NAME,
+};
 use iota_sdk_types::{
     Address, Argument, ExecutionError, Identifier, MoveAuthenticatorV1, MoveLocation, ObjectId,
     ObjectReference, OwnedObjectReference, Owner, PersonalMessage, ProgrammableTransaction,
@@ -49,10 +52,7 @@ use iota_test_transaction_builder::{
 };
 use iota_types::{
     IOTA_FRAMEWORK_PACKAGE_ID,
-    account_abstraction::builtin_authenticator_functions::{
-        BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME, BUILTIN_AUTHENTICATOR_FUNCTIONS_MODULE_NAME,
-        INVALID_SIGNATURE_ERROR_CODE,
-    },
+    account_abstraction::builtin_authenticator_functions::INVALID_SIGNATURE_ERROR_CODE,
     base_types::AuthorityName,
     crypto::PublicKey,
     effects::{TransactionEffectsAPI, TransactionEffectsExt},
@@ -5146,7 +5146,7 @@ async fn test_builtin_authenticator_charges_an_undecodable_signature_only_per_by
     assert_move_authentication_abort(
         error,
         BUILTIN_AUTHENTICATOR_FUNCTIONS_MODULE_NAME.as_str(),
-        BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME,
+        BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME.as_str(),
         INVALID_SIGNATURE_ERROR_CODE,
     );
 
@@ -5473,7 +5473,7 @@ async fn test_builtin_ed25519_authenticator_wrong_key() -> Result<(), anyhow::Er
     assert_move_authentication_abort(
         error,
         BUILTIN_AUTHENTICATOR_FUNCTIONS_MODULE_NAME.as_str(),
-        BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME,
+        BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME.as_str(),
         INVALID_SIGNATURE_ERROR_CODE,
     );
     Ok(())
@@ -5526,7 +5526,7 @@ async fn test_builtin_secp256k1_authenticator_wrong_key() -> Result<(), anyhow::
     assert_move_authentication_abort(
         error,
         BUILTIN_AUTHENTICATOR_FUNCTIONS_MODULE_NAME.as_str(),
-        BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME,
+        BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME.as_str(),
         INVALID_SIGNATURE_ERROR_CODE,
     );
     Ok(())
@@ -5579,7 +5579,7 @@ async fn test_builtin_secp256r1_authenticator_wrong_key() -> Result<(), anyhow::
     assert_move_authentication_abort(
         error,
         BUILTIN_AUTHENTICATOR_FUNCTIONS_MODULE_NAME.as_str(),
-        BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME,
+        BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME.as_str(),
         INVALID_SIGNATURE_ERROR_CODE,
     );
     Ok(())
@@ -5651,7 +5651,7 @@ async fn test_builtin_multisig_authenticator_threshold_not_met() -> Result<(), a
     assert_move_authentication_abort(
         error,
         BUILTIN_AUTHENTICATOR_FUNCTIONS_MODULE_NAME.as_str(),
-        BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME,
+        BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME.as_str(),
         INVALID_SIGNATURE_ERROR_CODE,
     );
     Ok(())
@@ -5812,7 +5812,7 @@ async fn test_builtin_passkey_authenticator_wrong_key() -> Result<(), anyhow::Er
     assert_move_authentication_abort(
         error,
         BUILTIN_AUTHENTICATOR_FUNCTIONS_MODULE_NAME.as_str(),
-        BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME,
+        BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME.as_str(),
         INVALID_SIGNATURE_ERROR_CODE,
     );
     Ok(())
@@ -5874,7 +5874,7 @@ async fn test_builtin_ed25519_authenticator_signature_scheme_mismatch() -> Resul
     assert_move_authentication_abort(
         error,
         BUILTIN_AUTHENTICATOR_FUNCTIONS_MODULE_NAME.as_str(),
-        BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME,
+        BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME.as_str(),
         INVALID_SIGNATURE_ERROR_CODE,
     );
     Ok(())
@@ -7150,7 +7150,7 @@ fn assert_failed_authentication_after(rotation: Rotation, effects: &TransactionE
                 if module.as_str() == BUILTIN_AUTHENTICATOR_FUNCTIONS_MODULE_NAME.as_str()
                 && function_name
                     .as_ref()
-                    .is_some_and(|f| f.as_str() == BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME)
+                    .is_some_and(|f| f == &BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME)
                 && ErrorBitset::from_u64(*code)
                     .and_then(|bitset| bitset.error_code())
                     .map(u64::from)
@@ -8885,7 +8885,7 @@ async fn assert_refused_for_an_invalid_builtin_signature(
         assert_move_authentication_abort(
             error,
             BUILTIN_AUTHENTICATOR_FUNCTIONS_MODULE_NAME.as_str(),
-            BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME,
+            BUILTIN_AUTHENTICATOR_FUNCTION_V1_NAME.as_str(),
             INVALID_SIGNATURE_ERROR_CODE,
         );
     }

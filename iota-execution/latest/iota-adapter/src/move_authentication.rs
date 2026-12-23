@@ -16,19 +16,19 @@ mod checked {
     };
 
     use iota_protocol_config::ProtocolConfig;
+    use iota_sdk_move_types::{
+        iota_framework::builtin_authenticator_functions, move_stdlib::ascii,
+    };
     use iota_sdk_types::{
         Address, ExecutionStatus, GasCostSummary, GasPayment, Identifier, MoveAuthenticator,
         ObjectId, ProgrammableTransaction, TransactionDigest, TransactionEffects, TransactionKind,
         TypeTag, Version,
     };
     use iota_types::{
-        account_abstraction::{
-            authenticator_function::{
-                AuthenticatorFunctionRef, AuthenticatorFunctionRefForExecution,
-                AuthenticatorFunctionRefV1, MoveAuthenticatorForExecution,
-                MoveAuthenticatorsForExecution,
-            },
-            builtin_authenticator_functions,
+        account_abstraction::authenticator_function::{
+            AuthenticatorFunctionRef, AuthenticatorFunctionRefForExecution,
+            AuthenticatorFunctionRefV1, MoveAuthenticatorForExecution,
+            MoveAuthenticatorsForExecution,
         },
         attestation::GasOwnerPays,
         auth_context::{AuthContext, AuthContextData},
@@ -951,9 +951,7 @@ mod checked {
     ///
     /// # Panics
     ///
-    /// Panics if `transaction_kind` is not a programmable transaction, or if
-    /// the module or function name in `authenticator_function_ref` is not a
-    /// valid Move identifier.
+    /// Panics if `transaction_kind` is not a programmable transaction.
     #[instrument(name = "tx_validate", level = "debug", skip_all)]
     fn authenticate_transaction_inner(
         temporary_store: &mut TemporaryStore<'_>,
@@ -1217,11 +1215,6 @@ mod checked {
     /// `MoveAuthenticator::object_to_authenticate` is added as the first
     /// argument to the created PTB, followed by all arguments in
     /// `MoveAuthenticator::call_args`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the module or function name in `authenticator_function_ref`
-    /// is not a valid Move identifier.
     fn setup_authenticator_move_call(
         authenticator: MoveAuthenticator,
         authenticator_function_ref: AuthenticatorFunctionRefV1,
@@ -1232,13 +1225,9 @@ mod checked {
         args.extend(authenticator.call_args().to_owned());
 
         let res = builder.move_call(
-            authenticator_function_ref.package,
-            Identifier::new(authenticator_function_ref.module.clone()).expect(
-                "`AuthenticatorFunctionRefV1::module` is expected to be a valid `Identifier`",
-            ),
-            Identifier::new(authenticator_function_ref.function).expect(
-                "`AuthenticatorFunctionRefV1::function` is expected to be a valid `Identifier`",
-            ),
+            authenticator_function_ref.package.bytes,
+            identifier_from_ascii(&authenticator_function_ref.module_name)?,
+            identifier_from_ascii(&authenticator_function_ref.function_name)?,
             authenticator.type_args().to_vec(),
             args,
         );
@@ -1251,17 +1240,24 @@ mod checked {
         Ok(builder.finish())
     }
 
+    fn identifier_from_ascii(name: &ascii::String) -> Result<Identifier, ExecutionError> {
+        let Some(identifier) = std::str::from_utf8(&name.bytes)
+            .ok()
+            .and_then(|name| Identifier::new(name).ok())
+        else {
+            invariant_violation!(
+                "the authenticator module or function name should be a valid identifier"
+            )
+        };
+        Ok(identifier)
+    }
+
     /// Construct a PTB with a single call to the built-in authenticator
     /// function found in `AuthenticatorFunctionRef`, instantiated with the
     /// type of `MoveAuthenticator::object_to_authenticate` followed by
     /// `MoveAuthenticator::type_args`. As in `setup_authenticator_move_call`,
     /// `MoveAuthenticator::object_to_authenticate` is the first argument,
     /// followed by all arguments in `MoveAuthenticator::call_args`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the module or function name in `authenticator_function_ref`
-    /// is not a valid Move identifier.
     fn setup_builtin_authenticator_call(
         temporary_store: &TemporaryStore<'_>,
         authenticator: MoveAuthenticator,
@@ -1287,13 +1283,9 @@ mod checked {
         args.extend(authenticator.call_args().to_owned());
 
         let res = builder.move_call(
-            authenticator_function_ref.package,
-            Identifier::new(authenticator_function_ref.module).expect(
-                "`AuthenticatorFunctionRefV1::module` is expected to be a valid `Identifier`",
-            ),
-            Identifier::new(authenticator_function_ref.function).expect(
-                "`AuthenticatorFunctionRefV1::function` is expected to be a valid `Identifier`",
-            ),
+            authenticator_function_ref.package.bytes,
+            identifier_from_ascii(&authenticator_function_ref.module_name)?,
+            identifier_from_ascii(&authenticator_function_ref.function_name)?,
             type_args,
             args,
         );

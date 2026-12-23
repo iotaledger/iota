@@ -5,23 +5,18 @@ use iota_sdk_move_types::iota_framework::{
     account::AuthenticatorFunctionRefV1Key, dynamic_field::Field,
 };
 use iota_sdk_types::{
-    Address, Identifier, MoveAuthenticator, ObjectDigest, ObjectId, ObjectReference, Owner,
-    StructTag, TransactionDigest, TypeTag, Version,
+    Address, MoveAuthenticator, ObjectDigest, ObjectId, ObjectReference, Owner, StructTag,
+    TransactionDigest, Version,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
     dynamic_field,
-    error::{ExecutionError, IotaError, UserInputError, UserInputResult},
+    error::{ExecutionError, UserInputError, UserInputResult},
     execution::DynamicallyLoadedObjectMetadata,
     object::Object,
     transaction::CheckedInputObjects,
 };
-
-pub const AUTHENTICATOR_FUNCTION_MODULE_NAME: Identifier =
-    Identifier::from_static("authenticator_function");
-pub const AUTHENTICATOR_FUNCTION_REF_V1_STRUCT_NAME: Identifier =
-    Identifier::from_static("AuthenticatorFunctionRefV1");
 
 /// An enum representing different versions of AuthenticatorFunctionRef. This is
 /// used to represent the reference to an authenticator function in Move.
@@ -38,50 +33,8 @@ impl From<AuthenticatorFunctionRef> for Option<AuthenticatorFunctionRefV1> {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, Eq, PartialEq)]
-pub struct AuthenticatorFunctionRefV1 {
-    pub package: ObjectId,
-    pub module: String,
-    pub function: String,
-}
-
-impl AuthenticatorFunctionRefV1 {
-    pub fn type_(type_param: StructTag) -> StructTag {
-        StructTag::new(
-            Address::FRAMEWORK,
-            AUTHENTICATOR_FUNCTION_MODULE_NAME,
-            AUTHENTICATOR_FUNCTION_REF_V1_STRUCT_NAME,
-            vec![TypeTag::Struct(Box::new(type_param))],
-        )
-    }
-
-    pub fn from_bcs_bytes(content: &[u8]) -> Result<Self, IotaError> {
-        bcs::from_bytes(content).map_err(|err| IotaError::ObjectDeserialization {
-            error: format!("Unable to deserialize AuthenticatorFunctionRefV1 object: {err}"),
-        })
-    }
-
-    pub fn is_authenticator_function_ref_v1(tag: &StructTag) -> bool {
-        tag.address() == Address::FRAMEWORK
-            && tag.module() == &AUTHENTICATOR_FUNCTION_MODULE_NAME
-            && tag.name() == &AUTHENTICATOR_FUNCTION_REF_V1_STRUCT_NAME
-    }
-}
-
-impl TryFrom<Object> for AuthenticatorFunctionRefV1 {
-    type Error = IotaError;
-    fn try_from(object: Object) -> Result<Self, Self::Error> {
-        if let Some(o) = object.data.as_opt_struct() {
-            if AuthenticatorFunctionRefV1::is_authenticator_function_ref_v1(o.struct_tag()) {
-                return AuthenticatorFunctionRefV1::from_bcs_bytes(o.contents());
-            }
-        }
-
-        Err(IotaError::Type {
-            error: format!("Object type is not a AuthenticatorFunctionRefV1: {object:?}"),
-        })
-    }
-}
+pub type AuthenticatorFunctionRefV1 =
+    iota_sdk_move_types::iota_framework::authenticator_function::AuthenticatorFunctionRefV1<()>;
 
 /// A struct used to hold AuthenticatorFunctionRef and
 /// DynamicallyLoadedObjectMetadata together, in order to pass this information
