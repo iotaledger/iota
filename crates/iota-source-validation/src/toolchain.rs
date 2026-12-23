@@ -127,7 +127,7 @@ pub(crate) fn units_for_toolchain(
             }
             // This dependency needs a prior compiler. Mark it and compile.
             Some(toolchain_version) => {
-                println!(
+                eprintln!(
                     "{} {package} compiler @ {}",
                     "REQUIRE".bold().green(),
                     toolchain_version.compiler_version.yellow(),
@@ -211,7 +211,7 @@ fn download_and_compile(
             "https://github.com/iotaledger/iota/releases/download/mainnet-v{compiler_version}/iota-mainnet-v{compiler_version}-{platform}.tgz",
         );
 
-        println!(
+        eprintln!(
             "{} mainnet compiler @ {} (this may take a while)",
             "DOWNLOADING".bold().green(),
             compiler_version.yellow()
@@ -220,12 +220,12 @@ fn download_and_compile(
         let mut response = match ureq::get(&mainnet_url).call() {
             Ok(response) => response,
             Err(ureq::Error::Status(404, _)) => {
-                println!(
+                eprintln!(
                     "{} iota mainnet compiler {} not available, attempting to download testnet compiler release...",
                     "WARNING".bold().yellow(),
                     compiler_version.yellow()
                 );
-                println!(
+                eprintln!(
                     "{} testnet compiler @ {} (this may take a while)",
                     "DOWNLOADING".bold().green(),
                     compiler_version.yellow()
