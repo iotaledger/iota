@@ -4339,6 +4339,7 @@ mod tests_missing_grpc_urls {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::global_options::GlobalOptions;
 
     const CUSTOM_GRPC_URL: &str = "https://grpc.example.com";
 
@@ -4384,6 +4385,14 @@ mod tests_missing_grpc_urls {
 
     fn custom_env() -> IotaEnv {
         IotaEnv::new("custom", "https://example.com")
+    }
+
+    /// The options of a command run with `--yes`.
+    fn accept_defaults() -> GlobalOptions {
+        GlobalOptions {
+            accept_defaults: true,
+            json: false,
+        }
     }
 
     #[test]
@@ -4439,6 +4448,49 @@ mod tests_missing_grpc_urls {
         let file = ConfigFile::new(None);
 
         assert_eq!(file.prompt(&custom_env(), Some("y\n")), None);
+        file.assert_unchanged();
+    }
+
+    #[tokio::test]
+    async fn yes_saves_the_default_urls_without_asking() {
+        // Without input, and with input that declines.
+        for input in [None, Some("n\n")] {
+            let file = ConfigFile::new(None);
+
+            let grpc = accept_defaults()
+                .scope(async { file.prompt(&devnet_without_grpc(), input) })
+                .await;
+
+            assert_eq!(grpc.as_deref(), Some(IOTA_DEVNET_GRPC_URL), "{input:?}");
+            let saved = IotaClientConfig::load(file.path()).unwrap();
+            let saved_grpc = |alias| saved.get_env(alias).unwrap().grpc().as_deref();
+            assert_eq!(saved_grpc("devnet"), Some(IOTA_DEVNET_GRPC_URL));
+            assert_eq!(saved_grpc("testnet"), Some(IOTA_TESTNET_GRPC_URL));
+            assert_eq!(saved_grpc("custom"), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn yes_keeps_a_url_already_in_the_file() {
+        let file = ConfigFile::new(Some(CUSTOM_GRPC_URL));
+
+        let grpc = accept_defaults()
+            .scope(async { file.prompt(&devnet_without_grpc(), None) })
+            .await;
+
+        assert_eq!(grpc.as_deref(), Some(CUSTOM_GRPC_URL));
+        file.assert_unchanged();
+    }
+
+    #[tokio::test]
+    async fn yes_saves_nothing_for_an_unknown_network() {
+        let file = ConfigFile::new(None);
+
+        let grpc = accept_defaults()
+            .scope(async { file.prompt(&custom_env(), None) })
+            .await;
+
+        assert_eq!(grpc, None);
         file.assert_unchanged();
     }
 }
