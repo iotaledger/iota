@@ -167,12 +167,7 @@ impl IotaSystemStateTrait for IotaSystemStateV2 {
         &self,
         object_store: &S,
     ) -> Result<Vec<IotaValidatorSummary>, IotaError> {
-        let table_id = *self
-            .validators
-            .pending_active_validators
-            .contents
-            .id
-            .object_id();
+        let table_id = *self.validators.pending_active_validators.contents.id();
         let table_size = self.validators.pending_active_validators.contents.size;
         let validators: Vec<ValidatorV1> =
             get_validators_from_table_vec(&object_store, table_id, table_size)?;

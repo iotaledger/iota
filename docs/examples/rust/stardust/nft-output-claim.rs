@@ -88,7 +88,7 @@ async fn main() -> Result<(), anyhow::Error> {
         // Get the dynamic fieldss of the native tokens bag
         let dynamic_field_page = iota_client
             .read_api()
-            .get_dynamic_fields(*native_token_bag.id.object_id(), None, None)
+            .get_dynamic_fields(*native_token_bag.id(), None, None)
             .await?;
         // should have only one page
         assert!(!dynamic_field_page.has_next_page);

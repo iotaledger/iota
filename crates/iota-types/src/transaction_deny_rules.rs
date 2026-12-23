@@ -88,7 +88,7 @@ pub fn get_transaction_deny_rules(
         });
     }
     let inner: TransactionDenyRulesInnerV1 =
-        get_dynamic_field_from_store(object_store, rules.inner.id.id.bytes, &rules.inner.version)?;
+        get_dynamic_field_from_store(object_store, *rules.inner.id(), &rules.inner.version)?;
 
     Ok(Some(DenyRuleSet {
         denied_addresses: walk_linked_table(object_store, &inner.denied_addresses)?
@@ -120,7 +120,7 @@ fn walk_linked_table<K>(
 where
     K: MoveType + Serialize + DeserializeOwned + Clone + fmt::Debug,
 {
-    let table_id = table.id.id.bytes;
+    let table_id = *table.id();
     let mut keys = Vec::with_capacity(table.size as usize);
     let mut next = table.head.clone();
     while let Some(key) = next {

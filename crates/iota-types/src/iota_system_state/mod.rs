@@ -85,7 +85,7 @@ impl IotaSystemStateWrapperExt for IotaSystemStateWrapper {
         object_store: &dyn ObjectStore,
         protocol_config: &ProtocolConfig,
     ) -> (Object, Object) {
-        let id = self.id.id.bytes;
+        let id = *self.id();
         let old_field_object = get_dynamic_field_object_from_store(object_store, id, &self.version)
             .expect("Dynamic field object of wrapper should always be present in the object store");
         let mut new_field_object = old_field_object.clone();
@@ -334,7 +334,7 @@ pub fn get_iota_system_state_wrapper(
 
 pub fn get_iota_system_state(object_store: &dyn ObjectStore) -> Result<IotaSystemState, IotaError> {
     let wrapper = get_iota_system_state_wrapper(object_store)?;
-    let id = wrapper.id.id.bytes;
+    let id = *wrapper.id();
     match wrapper.version {
         1 => {
             let result: IotaSystemStateV1 =
@@ -418,7 +418,7 @@ pub fn get_iota_system_state_objects(
     // Same derivation as `get_iota_system_state`, so this can never select a
     // different inner object than the one that decodes the state.
     let inner_object =
-        get_dynamic_field_object_from_store(object_store, wrapper.id.id.bytes, &wrapper.version)?;
+        get_dynamic_field_object_from_store(object_store, *wrapper.id(), &wrapper.version)?;
     Ok([wrapper_object, inner_object])
 }
 
@@ -457,34 +457,37 @@ pub fn validator_summary_from_wrapper(
     match version {
         1 => {
             let validator: ValidatorV1 =
-                get_dynamic_field_from_store(object_store, versioned.id.id.bytes, &version)
-                    .map_err(|err| {
+                get_dynamic_field_from_store(object_store, *versioned.id(), &version).map_err(
+                    |err| {
                         IotaError::IotaSystemStateRead(format!(
                             "Failed to load inner validator from the wrapper: {err:?}"
                         ))
-                    })?;
+                    },
+                )?;
             Ok(validator.into_iota_validator_summary(protocol_version))
         }
         #[cfg(msim)]
         IOTA_SYSTEM_STATE_SIM_TEST_V1 => {
             let validator: SimTestValidatorV1 =
-                get_dynamic_field_from_store(object_store, versioned.id.id.bytes, &version)
-                    .map_err(|err| {
+                get_dynamic_field_from_store(object_store, *versioned.id(), &version).map_err(
+                    |err| {
                         IotaError::IotaSystemStateRead(format!(
                             "Failed to load inner validator from the wrapper: {err:?}"
                         ))
-                    })?;
+                    },
+                )?;
             Ok(validator.into_iota_validator_summary())
         }
         #[cfg(msim)]
         IOTA_SYSTEM_STATE_SIM_TEST_DEEP_V1 => {
             let validator: SimTestValidatorDeepV1 =
-                get_dynamic_field_from_store(object_store, versioned.id.id.bytes, &version)
-                    .map_err(|err| {
+                get_dynamic_field_from_store(object_store, *versioned.id(), &version).map_err(
+                    |err| {
                         IotaError::IotaSystemStateRead(format!(
                             "Failed to load inner validator from the wrapper: {err:?}"
                         ))
-                    })?;
+                    },
+                )?;
             Ok(validator.into_iota_validator_summary())
         }
         _ => Err(IotaError::IotaSystemStateRead(format!(
