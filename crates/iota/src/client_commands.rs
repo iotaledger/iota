@@ -7,6 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map::Entry},
     fmt::{Debug, Display, Formatter, Write},
     fs,
+    io::{self, BufRead, IsTerminal},
     path::{Path, PathBuf},
     str::FromStr,
     sync::Arc,
@@ -18,7 +19,7 @@ use clap::*;
 use colored::Colorize;
 use fastcrypto::encoding::{Base64, Encoding};
 use futures::{StreamExt, TryStreamExt};
-use iota_config::verifier_signing_config::VerifierSigningConfig;
+use iota_config::{Config, verifier_signing_config::VerifierSigningConfig};
 use iota_grpc_client::GrpcClient;
 use iota_json::IotaJsonValue;
 use iota_json_rpc_types::{
@@ -1020,7 +1021,7 @@ impl IotaClientCommands {
                     .await?;
                 }
 
-                let grpc_client = context.get_grpc_client().await?;
+                let grpc_client = grpc_client(context).await?;
                 let mut builder = grpc_client.transaction_builder(sender);
                 builder.upgrade_package(
                     package_id,
@@ -1143,7 +1144,7 @@ impl IotaClientCommands {
                     compiled_package.get_published_dependencies_ids(),
                 );
 
-                let grpc_client = context.get_grpc_client().await?;
+                let grpc_client = grpc_client(context).await?;
                 let mut builder = grpc_client.transaction_builder(sender);
                 let upgrade_cap = builder.publish_package(package_data).result();
                 builder.transfer_objects(sender, [upgrade_cap]);
@@ -1364,7 +1365,7 @@ impl IotaClientCommands {
             } => {
                 let signer = context.get_object_owner(&object_id).await?;
                 let to = get_identity_address(Some(to), context).await?;
-                let client = context.get_grpc_client().await?;
+                let client = grpc_client(context).await?;
                 let mut builder = client.transaction_builder(signer);
                 builder.transfer_objects(to, [object_id]);
                 let tx_kind = builder.finish_kind().await?;
@@ -1413,7 +1414,7 @@ impl IotaClientCommands {
                     .try_collect::<Vec<Address>>()
                     .await?;
                 let signer = context.get_object_owner(&input_coins[0]).await?;
-                let client = context.get_grpc_client().await?;
+                let client = grpc_client(context).await?;
                 let mut builder = client.transaction_builder(signer);
                 builder.pay(input_coins.clone(), recipients.into_iter().zip(amounts));
                 let tx_kind = builder.finish_kind().await?;
@@ -1458,7 +1459,7 @@ impl IotaClientCommands {
                     .await?;
                 let signer =
                     get_identity_address(processing.sender.map(Into::into), context).await?;
-                let client = context.get_grpc_client().await?;
+                let client = grpc_client(context).await?;
                 let mut builder = client.transaction_builder(signer);
                 builder.pay_iota(recipients.into_iter().zip(amounts.iter().copied()));
                 let tx_kind = builder.finish_kind().await?;
@@ -1515,7 +1516,7 @@ impl IotaClientCommands {
                 );
                 let recipient = get_identity_address(Some(recipient), context).await?;
                 let signer = context.get_object_owner(&input_coins[0]).await?;
-                let client = context.get_grpc_client().await?;
+                let client = grpc_client(context).await?;
                 let mut builder = client.transaction_builder(signer);
                 builder.transfer_objects(recipient, [unresolved::Argument::Gas]);
                 let tx_kind = builder.finish_kind().await?;
@@ -1668,7 +1669,7 @@ impl IotaClientCommands {
                 }
 
                 let signer = context.get_object_owner(&coin_id).await?;
-                let client = context.get_grpc_client().await?;
+                let client = grpc_client(context).await?;
                 // Two coins are enough to tell a lone coin from several
                 let iota_coins = client
                     .coins(signer)
@@ -1737,7 +1738,7 @@ impl IotaClientCommands {
                 processing,
             } => {
                 let signer = context.get_object_owner(&primary_coin).await?;
-                let client = context.get_grpc_client().await?;
+                let client = grpc_client(context).await?;
 
                 let mut builder = client.transaction_builder(signer);
                 builder.merge_coins(primary_coin, [coin_to_merge]);
@@ -3328,8 +3329,7 @@ impl GasPayment {
             Self::Refs(refs) => Ok(refs),
             // The gRPC client rejects a request without any object IDs
             Self::Ids(ids) if ids.is_empty() => Ok(Vec::new()),
-            Self::Ids(ids) => context
-                .get_grpc_client()
+            Self::Ids(ids) => grpc_client(context)
                 .await?
                 .object_references(ids)
                 .await?
@@ -3339,6 +3339,77 @@ impl GasPayment {
                 .map_err(Into::into),
         }
     }
+}
+
+/// Get the gRPC client of the active env, like
+/// [`WalletContext::get_grpc_client`].
+///
+/// Config files created before gRPC support have no gRPC URLs. If the active
+/// env has none but uses the RPC URL of a known network, and stdin is a
+/// terminal, the user is asked whether to save the default gRPC URL of every
+/// such env to the config file.
+pub(crate) async fn grpc_client(context: &WalletContext) -> Result<GrpcClient, anyhow::Error> {
+    let env = context.active_env()?;
+    if env.grpc().is_some() {
+        return context.get_grpc_client().await;
+    }
+    let stdin = io::stdin();
+    let input = stdin.is_terminal().then(|| stdin.lock());
+    match prompt_for_missing_grpc_urls(context.config().path(), env, input)? {
+        Some(grpc) => env.clone().with_grpc(grpc).create_grpc_client(),
+        // Fails with an error that says how to set the URL.
+        None => env.create_grpc_client(),
+    }
+}
+
+/// Returns the gRPC URL for `env` that is saved in the config file, or else
+/// offers to save the default gRPC URLs and returns the one for `env` if the
+/// user accepts.
+///
+/// The answer is read from `input`. Without it the user is not asked.
+fn prompt_for_missing_grpc_urls(
+    config_path: &Path,
+    env: &IotaEnv,
+    input: Option<impl BufRead>,
+) -> Result<Option<String>, anyhow::Error> {
+    let Some(default_grpc) = env.default_grpc_url() else {
+        return Ok(None);
+    };
+    let mut config = IotaClientConfig::load(config_path)?;
+    // The URLs may have been saved earlier in the same command, as the
+    // in-memory config of the `WalletContext` is not updated.
+    if let Some(grpc) = config.get_env(env.alias()).and_then(|e| e.grpc().clone()) {
+        return Ok(Some(grpc));
+    }
+    let Some(mut input) = input else {
+        return Ok(None);
+    };
+    let urls = config
+        .fill_missing_grpc_urls()
+        .iter()
+        .filter_map(|alias| {
+            let grpc = config.get_env(alias)?.grpc().as_deref()?;
+            Some(format!("  {alias}: {grpc}"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    // Prompt on stderr so that it doesn't mix with `--json` output.
+    eprint!(
+        "Environment [{}] has no gRPC URL, which this command needs. Default gRPC URLs:\n\
+         {urls}\nSave them to [{}]? [Y/n]: ",
+        env.alias(),
+        config_path.display()
+    );
+    let mut answer = String::new();
+    // End of input counts as "no", only an empty line takes the default.
+    if input.read_line(&mut answer)? == 0
+        || !matches!(answer.trim().to_lowercase().as_str(), "" | "y" | "yes")
+    {
+        return Ok(None);
+    }
+    config.save(config_path)?;
+    Ok(Some(default_grpc.to_owned()))
 }
 
 /// Fetch the coin with the given ID over gRPC, as a reference pinning the
@@ -4249,5 +4320,116 @@ mod tests_takes_from_gas_coin {
             address: Argument::Input(0),
         });
         assert!(!takes_from_gas_coin(&kind(transfer)));
+    }
+}
+
+#[cfg(test)]
+mod tests_missing_grpc_urls {
+    use iota_keys::keystore::InMemKeystore;
+    use iota_sdk::{IOTA_DEVNET_GRPC_URL, IOTA_TESTNET_GRPC_URL};
+    use tempfile::TempDir;
+
+    use super::*;
+
+    const CUSTOM_GRPC_URL: &str = "https://grpc.example.com";
+
+    /// A config file with a devnet, a testnet and a custom env, where only
+    /// devnet can have a gRPC URL.
+    struct ConfigFile {
+        dir: TempDir,
+        original: String,
+    }
+
+    impl ConfigFile {
+        fn new(devnet_grpc: Option<&str>) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("client.yaml");
+            IotaClientConfig::new(InMemKeystore::default())
+                .with_envs([
+                    IotaEnv::devnet().with_grpc(devnet_grpc.map(str::to_owned)),
+                    IotaEnv::testnet().with_grpc(None),
+                    custom_env(),
+                ])
+                .save(&path)
+                .unwrap();
+            let original = fs::read_to_string(path).unwrap();
+            Self { dir, original }
+        }
+
+        fn path(&self) -> PathBuf {
+            self.dir.path().join("client.yaml")
+        }
+
+        fn prompt(&self, env: &IotaEnv, input: Option<&str>) -> Option<String> {
+            prompt_for_missing_grpc_urls(&self.path(), env, input.map(str::as_bytes)).unwrap()
+        }
+
+        fn assert_unchanged(&self) {
+            assert_eq!(fs::read_to_string(self.path()).unwrap(), self.original);
+        }
+    }
+
+    fn devnet_without_grpc() -> IotaEnv {
+        IotaEnv::devnet().with_grpc(None)
+    }
+
+    fn custom_env() -> IotaEnv {
+        IotaEnv::new("custom", "https://example.com")
+    }
+
+    #[test]
+    fn accepting_saves_the_default_urls() {
+        for answer in ["\n", "y\n", "YES\n"] {
+            let file = ConfigFile::new(None);
+
+            let grpc = file.prompt(&devnet_without_grpc(), Some(answer));
+
+            assert_eq!(grpc.as_deref(), Some(IOTA_DEVNET_GRPC_URL), "{answer:?}");
+            let saved = IotaClientConfig::load(file.path()).unwrap();
+            let saved_grpc = |alias| saved.get_env(alias).unwrap().grpc().as_deref();
+            assert_eq!(saved_grpc("devnet"), Some(IOTA_DEVNET_GRPC_URL));
+            assert_eq!(saved_grpc("testnet"), Some(IOTA_TESTNET_GRPC_URL));
+            assert_eq!(saved_grpc("custom"), None);
+        }
+    }
+
+    #[test]
+    fn any_other_answer_leaves_the_file_unchanged() {
+        // The empty string is the end of input.
+        for answer in ["n\n", "no\n", "what\n", ""] {
+            let file = ConfigFile::new(None);
+
+            let grpc = file.prompt(&devnet_without_grpc(), Some(answer));
+
+            assert_eq!(grpc, None, "{answer:?}");
+            file.assert_unchanged();
+        }
+    }
+
+    #[test]
+    fn without_input_the_file_is_unchanged() {
+        let file = ConfigFile::new(None);
+
+        assert_eq!(file.prompt(&devnet_without_grpc(), None), None);
+        file.assert_unchanged();
+    }
+
+    #[test]
+    fn a_url_already_in_the_file_is_used_without_asking() {
+        let file = ConfigFile::new(Some(CUSTOM_GRPC_URL));
+
+        // Accepting would also fill in the testnet URL.
+        let grpc = file.prompt(&devnet_without_grpc(), Some("y\n"));
+
+        assert_eq!(grpc.as_deref(), Some(CUSTOM_GRPC_URL));
+        file.assert_unchanged();
+    }
+
+    #[test]
+    fn an_unknown_network_is_not_asked_about() {
+        let file = ConfigFile::new(None);
+
+        assert_eq!(file.prompt(&custom_env(), Some("y\n")), None);
+        file.assert_unchanged();
     }
 }

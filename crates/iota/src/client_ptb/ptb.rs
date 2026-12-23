@@ -20,7 +20,7 @@ use super::{ast::ProgramMetadata, lexer::Lexer, parser::ProgramParser};
 use crate::{
     client_commands::{
         DisplayOption, GasDataArgs, IotaClientCommandResult, TxProcessingArgs,
-        dry_run_or_execute_or_serialize, parse_display_option,
+        dry_run_or_execute_or_serialize, grpc_client, parse_display_option,
     },
     client_ptb::{
         ast::{ParsedProgram, Program},
@@ -228,7 +228,7 @@ impl PTB {
             }));
         }
 
-        let grpc_client = context.get_grpc_client().await?;
+        let grpc_client = grpc_client(context).await?;
         let env = context.active_env()?;
         grpc_client.service_info().await.map_err(|e| {
             anyhow!(
