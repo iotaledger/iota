@@ -46,6 +46,8 @@ prometheus-filtered.workspace = true
 
 [build-dependencies]
 anemo-build.workspace = true
+prost.workspace = true
+prost-types.workspace = true
 tonic-build.workspace = true
 tonic-prost-build = "0.14"
 

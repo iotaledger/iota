@@ -605,6 +605,10 @@ async fn deferred_dependency_chain_finishes_before_the_epoch_changes() {
         );
         // The debt clears before the dependency would be cancelled.
         config.set_max_deferral_rounds_for_congestion_control_for_testing(10 * DEBT_ROUNDS);
+        // The execution workers share this budget and its overshoot, and the
+        // default gas budget of the publish and of the counter's creation is
+        // above both, so the workers would never schedule them.
+        config.disable_max_concurrent_execution_workers_for_testing();
         config
     });
     let _pcool_guard = override_pcool_flow(true);

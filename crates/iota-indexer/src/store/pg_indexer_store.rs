@@ -42,7 +42,7 @@ use crate::{
     insert_or_ignore_into,
     metrics::IndexerMetrics,
     models::{
-        checkpoints::{StoredChainIdentifier, StoredCheckpoint, StoredCpTx},
+        checkpoints::{StoredChainIdentifier, StoredCheckpoint},
         display::StoredDisplay,
         epoch::{
             EndOfEpochUpdate, EpochLowerBounds, StartOfEpochUpdate, StoredEpochInfo,
@@ -71,9 +71,9 @@ use crate::{
         event_emit_package, event_senders, event_struct_instantiation, event_struct_module,
         event_struct_name, event_struct_package, events, feature_flags, objects,
         objects_backward_history, objects_version, optimistic_transactions, packages,
-        protocol_configs, pruner_cp_watermark, smart_account_keys, transactions, tx_calls_fun,
-        tx_calls_mod, tx_calls_pkg, tx_changed_objects, tx_global_order, tx_input_objects,
-        tx_kinds, tx_recipients, tx_senders, tx_wrapped_or_deleted_objects, watermarks,
+        protocol_configs, smart_account_keys, transactions, tx_calls_fun, tx_calls_mod,
+        tx_calls_pkg, tx_changed_objects, tx_global_order, tx_input_objects, tx_kinds,
+        tx_recipients, tx_senders, tx_wrapped_or_deleted_objects, watermarks,
     },
     store::{IndexerStore, diesel_macro},
     transactional_blocking_with_retry,
@@ -806,27 +806,6 @@ impl PgIndexerStore {
             .metrics
             .checkpoint_db_commit_latency_checkpoints
             .start_timer();
-
-        let stored_cp_txs = checkpoints.iter().map(StoredCpTx::from).collect::<Vec<_>>();
-        transactional_blocking_with_retry!(
-            &self.blocking_cp,
-            |conn| {
-                for stored_cp_tx_chunk in stored_cp_txs.chunks(PG_COMMIT_CHUNK_SIZE_INTRA_DB_TX) {
-                    insert_or_ignore_into!(pruner_cp_watermark::table, stored_cp_tx_chunk, conn);
-                }
-                Ok::<(), IndexerError>(())
-            },
-            PG_DB_COMMIT_SLEEP_DURATION
-        )
-        .tap_ok(|_| {
-            info!(
-                "Persisted {} pruner_cp_watermark rows.",
-                stored_cp_txs.len(),
-            );
-        })
-        .tap_err(|e| {
-            tracing::error!("failed to persist pruner_cp_watermark with error: {e}");
-        })?;
 
         let stored_checkpoints = checkpoints
             .iter()
@@ -1615,25 +1594,6 @@ impl PgIndexerStore {
         )
     }
 
-    fn prune_cp_tx_table_by_range(&self, min_cp: u64, max_cp: u64) -> Result<(), IndexerError> {
-        transactional_blocking_with_retry!(
-            &self.blocking_cp,
-            |conn| {
-                diesel::delete(
-                    pruner_cp_watermark::table.filter(
-                        pruner_cp_watermark::checkpoint_sequence_number
-                            .between(min_cp as i64, max_cp as i64),
-                    ),
-                )
-                .execute(conn)
-                .map_err(IndexerError::from)
-                .context("Failed to prune pruner_cp_watermark table by range")?;
-                Ok::<(), IndexerError>(())
-            },
-            PG_DB_COMMIT_SLEEP_DURATION
-        )
-    }
-
     fn prune_table_by_checkpoint_range(
         &self,
         table: &crate::pruning::pruner::PrunableTable,
@@ -1645,9 +1605,6 @@ impl PgIndexerStore {
         match table {
             PrunableTable::Checkpoints => {
                 self.prune_checkpoints_table_by_range(min_checkpoint, max_checkpoint)
-            }
-            PrunableTable::PrunerCpWatermark => {
-                self.prune_cp_tx_table_by_range(min_checkpoint, max_checkpoint)
             }
             _ => Err(IndexerError::InvalidArgument(format!(
                 "table {} is not pruned by checkpoint",

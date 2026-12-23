@@ -1587,6 +1587,9 @@ struct BuiltCheckpoint {
 pub enum CheckpointBuilderError {
     ChangeEpochTxAlreadyExecuted,
     SystemPackagesMissing,
+    /// The task that accumulates built checkpoints into the state hash has
+    /// stopped, so no further checkpoint can be built.
+    StateHasherStopped,
     Retry(anyhow::Error),
 }
 
@@ -1718,7 +1721,8 @@ impl CheckpointBuilder {
                 Ok(()) => {}
                 err @ Err(
                     CheckpointBuilderError::ChangeEpochTxAlreadyExecuted
-                    | CheckpointBuilderError::SystemPackagesMissing,
+                    | CheckpointBuilderError::SystemPackagesMissing
+                    | CheckpointBuilderError::StateHasherStopped,
                 ) => {
                     info!("CheckpointBuilder stopping: {:?}", err);
                     return;
@@ -2550,9 +2554,13 @@ impl CheckpointBuilder {
                     epoch_supply_change,
                 })
             } else {
+                // The checkpoint service's tasks are cancelled in no set
+                // order when the node stops or changes epoch, so the receiver
+                // can be gone while the builder still runs.
                 self.send_to_hasher
                     .send((sequence_number, effects.clone()))
-                    .await?;
+                    .await
+                    .map_err(|_| CheckpointBuilderError::StateHasherStopped)?;
                 None
             };
             let contents = CheckpointContents::new_with_digests_and_signatures(
@@ -4142,6 +4150,85 @@ mod tests {
                 .user_signatures_for_checkpoint(&[tx], &[digest])
                 .is_err(),
             "user signatures must be dropped once the checkpoint builder stops"
+        );
+    }
+
+    /// The checkpoint builder stops without an error once the task that
+    /// accumulates its checkpoints into the state hash has stopped.
+    #[tokio::test]
+    async fn checkpoint_builder_stops_when_state_hasher_stopped() {
+        let state = TestAuthorityBuilder::new().build().await;
+        let epoch_store = state.epoch_store_for_testing();
+
+        let transactions = [genesis_package_tx(0, 1), genesis_package_tx(1, 1)];
+        let digests = transactions.each_ref().map(|tx| *tx.digest());
+        let ledger_bucket = state
+            .database_for_testing()
+            .get_historic_ledger()
+            .ensure(0)
+            .unwrap();
+        let mut effects = HashMap::new();
+        for (tx, digest) in transactions.iter().zip(digests) {
+            ledger_bucket
+                .transactions
+                .insert(&digest, tx.serializable_ref())
+                .unwrap();
+            commit_cert_for_test(
+                &mut effects,
+                state.clone(),
+                digest,
+                vec![],
+                GasCostSummary::new(1, 1, 1, 1, 1),
+            );
+            let signature = iota_types::crypto::zero_ed25519_signature().into();
+            epoch_store.test_insert_user_signature(digest, vec![signature]);
+        }
+
+        let (output, mut built) = mpsc::channel::<(CheckpointContents, CheckpointSummary)>(10);
+        let (certified_output, _certified_result) = mpsc::channel::<CertifiedCheckpointSummary>(10);
+        let tmp_dir = iota_common::tempdir();
+        let global_state_hasher = Arc::new(GlobalStateHasher::new_for_tests(
+            state.get_global_state_hash_store().clone(),
+        ));
+        let checkpoint_service = CheckpointService::build(
+            state.clone(),
+            CheckpointStore::new(tmp_dir.path()),
+            epoch_store.clone(),
+            Arc::new(effects),
+            Arc::downgrade(&global_state_hasher),
+            Box::new(output),
+            Box::new(certified_output),
+            CheckpointMetrics::new_for_tests(),
+            3,
+            100_000,
+        );
+        let mut tasks = checkpoint_service.spawn(None).await;
+
+        // The state hasher task stops when it receives a checkpoint after the
+        // `GlobalStateHasher` was dropped.
+        drop(global_state_hasher);
+        checkpoint_service
+            .write_and_notify_checkpoint_for_testing(&epoch_store, p(0, vec![digests[0]], 0))
+            .unwrap();
+        let (_, summary) = built.recv().await.unwrap();
+        assert_eq!(summary.sequence_number, 0);
+        tokio::time::timeout(Duration::from_secs(5), tasks.join_next())
+            .await
+            .expect("the state hasher task should stop")
+            .unwrap()
+            .unwrap();
+
+        checkpoint_service
+            .write_and_notify_checkpoint_for_testing(&epoch_store, p(1, vec![digests[1]], 60_000))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), tasks.join_next())
+            .await
+            .expect("the checkpoint builder should stop")
+            .unwrap()
+            .expect("the checkpoint builder should stop without a panic");
+        assert!(
+            built.try_recv().is_err(),
+            "no checkpoint is built once the state hasher task has stopped"
         );
     }
 

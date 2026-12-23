@@ -50,7 +50,7 @@ use std::{
 };
 
 use diesel::{ExpressionMethods, QueryDsl};
-use iota_indexer::{ingestion::common::CommitterTables, schema::pruner_cp_watermark};
+use iota_indexer::{ingestion::common::CommitterTables, schema::checkpoints};
 use iota_json_rpc_types::IotaTransactionKind;
 
 use crate::{
@@ -118,7 +118,7 @@ impl TxBounds {
     /// than the upper bound, return None.
     ///
     /// `cp_bounds` must lie in the range the database has data for. A
-    /// checkpoint missing from `pruner_cp_watermark` fails with `NotFound`.
+    /// checkpoint missing from `checkpoints` fails with `NotFound`.
     pub(crate) fn query(
         conn: &mut Conn,
         cp_bounds: RangeInclusive<u64>,
@@ -126,19 +126,21 @@ impl TxBounds {
     ) -> Result<Option<Self>, diesel::result::Error> {
         let (cp_lo, cp_hi) = (*cp_bounds.start(), *cp_bounds.end());
 
-        use pruner_cp_watermark::dsl;
+        use checkpoints::dsl;
         let tx_ranges: HashMap<i64, (i64, i64)> = conn
             .results(move || {
-                dsl::pruner_cp_watermark
+                dsl::checkpoints
                     .select((
-                        dsl::checkpoint_sequence_number,
+                        dsl::sequence_number,
                         dsl::min_tx_sequence_number,
                         dsl::max_tx_sequence_number,
                     ))
-                    .filter(dsl::checkpoint_sequence_number.eq_any([cp_lo as i64, cp_hi as i64]))
+                    .filter(dsl::sequence_number.eq_any([cp_lo as i64, cp_hi as i64]))
             })?
             .into_iter()
-            .map(|(cp, min_tx, max_tx): (i64, i64, i64)| (cp, (min_tx, max_tx)))
+            .filter_map(|(cp, min_tx, max_tx): (i64, Option<i64>, Option<i64>)| {
+                Some((cp, (min_tx?, max_tx?)))
+            })
             .collect();
         // Both checkpoints should be in the range the database has data for.
         let tx_range = |cp: u64| {

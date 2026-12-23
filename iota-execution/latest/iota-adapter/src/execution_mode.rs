@@ -2,10 +2,9 @@
 // Modifications Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
+use iota_sdk_move_types::iota_framework::{object::ID, transfer::Receiving};
 use iota_sdk_types::{Argument, StructTag, TypeTag};
-use iota_types::{
-    error::ExecutionError, execution::ExecutionResult, invariant_violation, transfer::Receiving,
-};
+use iota_types::{error::ExecutionError, execution::ExecutionResult, invariant_violation};
 
 use crate::{
     execution_value::{RawValueType, Value},
@@ -569,7 +568,8 @@ fn value_to_bytes_and_tag(
             let value_type = resolver.get_type_tag(ty)?;
             (
                 StructTag::new_transfer_receiving(value_type).into(),
-                Receiving::new(*id, *seqno).to_bcs_bytes(),
+                bcs::to_bytes(&Receiving::<()>::new(ID::new(*id), seqno.as_u64()))
+                    .expect("a Receiving value always serializes to BCS"),
             )
         }
     };

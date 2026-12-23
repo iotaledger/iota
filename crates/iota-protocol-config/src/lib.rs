@@ -5,7 +5,10 @@
 use std::{
     cell::RefCell,
     cmp::min,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use clap::*;
@@ -341,6 +344,16 @@ pub const PROTOCOL_VERSION_IIP8: u64 = 20;
 //             in testnet.
 //             Accept `ClaimAccount` transactions, with the bounds on a claim's
 //             cost, in testnet.
+// Version 44: When the judge's re-run of a failed Move authentication passes,
+//             the gas owner also pays for the re-run, and the checkpoint
+//             certifies its units, in devnet and testnet.
+//             Allow random beacon DKG to complete after its timeout on
+//             mainnet.
+//             Enable execution-worker congestion control on devnet with 24
+//             execution workers. Randomness-using transactions there share
+//             the suggested gas price calculator of all other transactions.
+//             An address there is left unclaimed until the epoch ends once
+//             10 claims of it failed.
 #[derive(Copy, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion(u64);
 
@@ -967,6 +980,22 @@ struct FeatureFlags {
     // Rework type layout cache to version 2.
     #[serde(skip_serializing_if = "is_false")]
     type_layout_cache_v2: bool,
+
+    // If true, a transaction cancelled at sequencing because it waited too
+    // long for its transaction dependency is reported with a distinct
+    // `ExecutionCanceledDueToPendingTransactionDependency` execution error.
+    // Otherwise it is reported as congestion: of all its shared inputs, or of
+    // the execution workers when it has none.
+    #[serde(skip_serializing_if = "is_false")]
+    report_pending_transaction_dependency_error: bool,
+
+    // If true, when the Move authentication of an attested transaction fails
+    // at execution and the judge's re-run at the recorded versions passes, the
+    // gas owner pays for the re-run on top of execution's run, and the record
+    // certifies the re-run's units for a node executing from a checkpoint.
+    // Requires `refuted_attestation_charges_nobody`.
+    #[serde(skip_serializing_if = "is_false")]
+    charge_gas_owner_for_judge_rerun: bool,
 }
 
 fn is_true(b: &bool) -> bool {
@@ -1880,12 +1909,17 @@ pub struct ProtocolConfig {
     /// be scheduled to execute concurrently (the execution-worker pool size).
     /// `Some` activates execution-worker congestion control, under which
     /// owned-object-only transactions are also scheduled, deferred and shed
-    /// by the congestion tracker; `None` disables it. Must be positive when
-    /// set. Requires `enable_pcool_flow`. A version that sets it where
-    /// `ClaimAccount` is accepted must first make sure that a cancelled claim
-    /// cannot leave its address locked until the epoch ends: either the limit
-    /// never cancels a claim, or the address of a cancelled claim can be
-    /// claimed again in the same epoch.
+    /// by the congestion tracker; `None` disables it.
+    ///
+    /// Must be positive. Requires `enable_pcool_flow`,
+    /// `max_accumulated_txn_cost_per_object_in_mysticeti_commit`, a
+    /// `per_object_congestion_control_mode` other than `None` and
+    /// `congestion_control_gas_price_feedback_mechanism`, and excludes
+    /// `separate_gas_price_feedback_mechanism_for_randomness`.
+    ///
+    /// Where it is set and `ClaimAccount` is accepted, the address of a
+    /// cancelled claim can be claimed again in the same epoch, so such a
+    /// version must also set `claim_account_max_failed_claims_per_address`.
     max_concurrent_execution_workers: Option<u16>,
 
     /// How many consensus commits back post-consensus validation reads object
@@ -2046,6 +2080,12 @@ pub struct ProtocolConfig {
     // Cost param for the Move native function `bcs::to_bytes<T>(&T): vector<u8>`, per abstract
     // unit of the input.
     bcs_per_input_abstract_unit_cost: Option<u64>,
+
+    /// The most failed claims of an address in an epoch, where an address can
+    /// be claimed again after a failed claim. An address with that many is
+    /// not claimed, and no further claim of it is accepted until the epoch
+    /// ends.
+    claim_account_max_failed_claims_per_address: Option<u64>,
 }
 
 // feature flags
@@ -2094,14 +2134,6 @@ impl ProtocolConfig {
 
     pub fn per_object_congestion_control_mode(&self) -> PerObjectCongestionControlMode {
         self.feature_flags.per_object_congestion_control_mode
-    }
-
-    pub fn consensus_choice(&self) -> ConsensusChoice {
-        self.feature_flags.consensus_choice
-    }
-
-    pub fn consensus_network(&self) -> ConsensusNetwork {
-        self.feature_flags.consensus_network
     }
 
     pub fn enable_vdf(&self) -> bool {
@@ -2160,15 +2192,6 @@ impl ProtocolConfig {
         self.feature_flags.native_charging_v2
     }
 
-    pub fn consensus_round_prober(&self) -> bool {
-        self.feature_flags.consensus_round_prober
-    }
-
-    pub fn consensus_distributed_vote_scoring_strategy(&self) -> bool {
-        self.feature_flags
-            .consensus_distributed_vote_scoring_strategy
-    }
-
     pub fn gc_depth(&self) -> u32 {
         if cfg!(msim) {
             // exercise a very low gc_depth
@@ -2176,19 +2199,6 @@ impl ProtocolConfig {
         } else {
             self.consensus_gc_depth.unwrap_or(0)
         }
-    }
-
-    pub fn consensus_linearize_subdag_v2(&self) -> bool {
-        let res = self.feature_flags.consensus_linearize_subdag_v2;
-        assert!(
-            !res || self.gc_depth() > 0,
-            "The consensus linearize sub dag V2 requires GC to be enabled"
-        );
-        res
-    }
-
-    pub fn consensus_max_acknowledgments_per_block_or_default(&self) -> u32 {
-        self.consensus_max_acknowledgments_per_block.unwrap_or(400)
     }
 
     pub fn max_acknowledgments_per_block(&self, committee_size: usize) -> usize {
@@ -2203,19 +2213,6 @@ impl ProtocolConfig {
         self.feature_flags.variant_nodes
     }
 
-    pub fn consensus_smart_ancestor_selection(&self) -> bool {
-        self.feature_flags.consensus_smart_ancestor_selection
-    }
-
-    pub fn consensus_round_prober_probe_accepted_rounds(&self) -> bool {
-        self.feature_flags
-            .consensus_round_prober_probe_accepted_rounds
-    }
-
-    pub fn consensus_zstd_compression(&self) -> bool {
-        self.feature_flags.consensus_zstd_compression
-    }
-
     pub fn congestion_control_min_free_execution_slot(&self) -> bool {
         self.feature_flags
             .congestion_control_min_free_execution_slot
@@ -2223,10 +2220,6 @@ impl ProtocolConfig {
 
     pub fn accept_passkey_in_multisig(&self) -> bool {
         self.feature_flags.accept_passkey_in_multisig
-    }
-
-    pub fn consensus_batched_block_sync(&self) -> bool {
-        self.feature_flags.consensus_batched_block_sync
     }
 
     /// Check if the gas price feedback mechanism (which is used for
@@ -2288,22 +2281,6 @@ impl ProtocolConfig {
         res
     }
 
-    pub fn consensus_median_timestamp_with_checkpoint_enforcement(&self) -> bool {
-        let res = self
-            .feature_flags
-            .consensus_median_timestamp_with_checkpoint_enforcement;
-        assert!(
-            !res || self.gc_depth() > 0,
-            "The consensus median timestamp with checkpoint enforcement requires GC to be enabled"
-        );
-        res
-    }
-
-    pub fn consensus_commit_transactions_only_for_traversed_headers(&self) -> bool {
-        self.feature_flags
-            .consensus_commit_transactions_only_for_traversed_headers
-    }
-
     /// Whether a block whose transactions reached their acknowledgment quorum
     /// before its header was traversed is committed once its header is
     /// traversed.
@@ -2317,7 +2294,9 @@ impl ProtocolConfig {
             .feature_flags
             .consensus_commit_transactions_once_traversed;
         assert!(
-            !res || self.consensus_commit_transactions_only_for_traversed_headers(),
+            !res || self
+                .feature_flags
+                .consensus_commit_transactions_only_for_traversed_headers,
             "consensus_commit_transactions_once_traversed requires consensus_commit_transactions_only_for_traversed_headers to be enabled"
         );
         res
@@ -2397,18 +2376,6 @@ impl ProtocolConfig {
         );
         pass
     }
-    pub fn consensus_fast_commit_sync(&self) -> bool {
-        let res = self.feature_flags.consensus_fast_commit_sync;
-        assert!(
-            !res || self.consensus_commit_transactions_only_for_traversed_headers(),
-            "consensus_fast_commit_sync requires consensus_commit_transactions_only_for_traversed_headers to be enabled"
-        );
-        res
-    }
-
-    pub fn consensus_block_restrictions(&self) -> bool {
-        self.feature_flags.consensus_block_restrictions
-    }
 
     pub fn move_native_tx_context(&self) -> bool {
         self.feature_flags.move_native_tx_context
@@ -2429,15 +2396,6 @@ impl ProtocolConfig {
             );
         }
         pre_consensus_sponsor_only_move_authentication
-    }
-
-    pub fn consensus_starfish_speed(&self) -> bool {
-        let res = self.feature_flags.consensus_starfish_speed;
-        assert!(
-            !res || self.consensus_fast_commit_sync(),
-            "consensus_starfish_speed requires consensus_fast_commit_sync to be enabled"
-        );
-        res
     }
 
     pub fn always_advance_dkg_to_resolution(&self) -> bool {
@@ -2484,16 +2442,6 @@ impl ProtocolConfig {
         window_size
     }
 
-    pub fn consensus_enable_sliding_window_leader_schedule(&self) -> bool {
-        self.feature_flags
-            .consensus_enable_sliding_window_leader_schedule
-    }
-
-    pub fn consensus_enable_absolute_score_leader_schedule(&self) -> bool {
-        self.feature_flags
-            .consensus_enable_absolute_score_leader_schedule
-    }
-
     pub fn max_ptb_value_size_v2(&self) -> bool {
         self.feature_flags.max_ptb_value_size_v2
     }
@@ -2520,42 +2468,6 @@ impl ProtocolConfig {
             "report_move_authentication_error requires enable_move_authentication to be set"
         );
         report_move_authentication_error
-    }
-
-    /// Named to avoid colliding with the derive-generated
-    /// `max_concurrent_execution_workers[_as_option]()`, which bypass the
-    /// checks below — always read the parameter through this getter.
-    pub fn concurrent_execution_workers(&self) -> Option<u16> {
-        let res = self.max_concurrent_execution_workers;
-        assert!(
-            res.is_none() || self.enable_pcool_flow(),
-            "max_concurrent_execution_workers requires enable_pcool_flow to be enabled"
-        );
-        assert!(
-            res.is_none()
-                || self
-                    .max_accumulated_txn_cost_per_object_in_mysticeti_commit
-                    .is_some(),
-            "max_concurrent_execution_workers requires per-object congestion control \
-                (max_accumulated_txn_cost_per_object_in_mysticeti_commit) to be enabled"
-        );
-        assert!(
-            res.is_none() || self.congestion_control_gas_price_feedback_mechanism(),
-            "max_concurrent_execution_workers requires the gas price feedback mechanism \
-                (congestion_control_gas_price_feedback_mechanism), which carries the suggested \
-                gas price of an execution-worker congestion cancellation"
-        );
-        assert!(
-            res.is_none() || !self.separate_gas_price_feedback_mechanism_for_randomness(),
-            "max_concurrent_execution_workers implies a single congestion tracker and suggested \
-                gas price calculator for all transactions, which is incompatible with \
-                separate_gas_price_feedback_mechanism_for_randomness"
-        );
-        assert!(
-            res != Some(0),
-            "max_concurrent_execution_workers must be positive when set"
-        );
-        res
     }
 
     pub fn allow_unbounded_system_objects(&self) -> bool {
@@ -2651,6 +2563,12 @@ impl ProtocolConfig {
     /// Its prerequisites are checked once, in [`Self::get_for_version`].
     pub fn enable_transaction_dependencies(&self) -> bool {
         self.feature_flags.enable_transaction_dependencies
+    }
+
+    /// Has no effect without `enable_transaction_dependencies`.
+    pub fn report_pending_transaction_dependency_error(&self) -> bool {
+        self.feature_flags
+            .report_pending_transaction_dependency_error
     }
 
     pub fn enable_builtin_move_authenticators(&self) -> bool {
@@ -2758,6 +2676,14 @@ impl ProtocolConfig {
     pub fn type_layout_cache_v2(&self) -> bool {
         self.feature_flags.type_layout_cache_v2
     }
+
+    pub fn allow_claim_account_after_failed_claim(&self) -> bool {
+        self.enable_claim_account_transaction() && self.max_concurrent_execution_workers.is_some()
+    }
+
+    pub fn charge_gas_owner_for_judge_rerun(&self) -> bool {
+        self.feature_flags.charge_gas_owner_for_judge_rerun
+    }
 }
 
 #[cfg(not(msim))]
@@ -2790,42 +2716,13 @@ impl ProtocolConfig {
 
         let mut ret = Self::get_for_version_impl(version, chain);
         ret.version = version;
-
-        ret = CONFIG_OVERRIDE.with(|ovr| {
-            if let Some(override_fn) = &*ovr.borrow() {
-                warn!(
-                    "overriding ProtocolConfig settings with custom settings (you should not see this log outside of tests)"
-                );
-                override_fn(version, ret)
-            } else {
-                ret
-            }
-        });
+        ret = Self::apply_test_overrides(version, ret);
 
         if std::env::var("IOTA_PROTOCOL_CONFIG_OVERRIDE_ENABLE").is_ok() {
             warn!(
                 "overriding ProtocolConfig settings with custom settings; this may break non-local networks"
             );
-
-            // First, deserialize the top-level ProtocolConfig fields
-            let overrides: ProtocolConfigOptional =
-                serde_env::from_env_with_prefix("IOTA_PROTOCOL_CONFIG_OVERRIDE")
-                    .expect("failed to parse ProtocolConfig override env variables");
-            overrides.apply_to(&mut ret);
-
-            // Then, separately deserialize FeatureFlags fields
-            let feature_flag_overrides: FeatureFlagsOptional =
-                serde_env::from_env_with_prefix("IOTA_PROTOCOL_CONFIG_FEATURE_FLAGS_OVERRIDE")
-                    .expect("failed to parse ProtocolConfig feature flags override env variables");
-
-            feature_flag_overrides.apply_to(&mut ret.feature_flags);
-
-            // An environment override can switch attestation off but cannot
-            // unset a parameter, so the parameters that require it go with
-            // the flag.
-            if !ret.feature_flags.enable_validator_attestation {
-                ret.unset_attestation_parameters();
-            }
+            ret.apply_env_overrides(&std::env::vars().collect::<Vec<_>>());
         }
 
         // Devnet runs the P-COOL flow from version 32, before the settings it
@@ -2905,6 +2802,44 @@ impl ProtocolConfig {
             "scorer_version 3 and above require consensus_absent_rounds_min_gap"
         );
 
+        if let Some(execution_workers) = ret.max_concurrent_execution_workers {
+            assert!(
+                execution_workers > 0,
+                "max_concurrent_execution_workers must be positive"
+            );
+            assert!(
+                ret.enable_pcool_flow(),
+                "max_concurrent_execution_workers requires enable_pcool_flow"
+            );
+            assert!(
+                ret.max_accumulated_txn_cost_per_object_in_mysticeti_commit
+                    .is_some(),
+                "max_concurrent_execution_workers requires \
+                 max_accumulated_txn_cost_per_object_in_mysticeti_commit"
+            );
+            // Under `None` every estimated duration is 0, so the workers never
+            // fill.
+            assert!(
+                !ret.per_object_congestion_control_mode().is_none(),
+                "max_concurrent_execution_workers requires a per_object_congestion_control_mode \
+                 other than None"
+            );
+            // The gas price feedback mechanism carries the suggested gas price
+            // of a transaction cancelled for execution-worker congestion.
+            assert!(
+                ret.congestion_control_gas_price_feedback_mechanism(),
+                "max_concurrent_execution_workers requires \
+                 congestion_control_gas_price_feedback_mechanism"
+            );
+            // Randomness-using transactions are scheduled onto the same
+            // workers, so one suggested gas price calculator serves them all.
+            assert!(
+                !ret.separate_gas_price_feedback_mechanism_for_randomness(),
+                "max_concurrent_execution_workers excludes \
+                 separate_gas_price_feedback_mechanism_for_randomness"
+            );
+        }
+
         if ret.enable_validator_attestation() {
             assert!(
                 ret.enable_pcool_flow(),
@@ -2943,9 +2878,23 @@ impl ProtocolConfig {
                 "attestation_freshness_window_commits requires enable_validator_attestation"
             );
         }
-        // A transaction without shared inputs that waits too long for its
-        // dependency is cancelled through its gas object, which carries the
-        // suggested gas price.
+        // Only a gas owner whose payment the judge's answer decides can be
+        // charged for the re-run, and without `refuted_attestation_charges_nobody`
+        // the answer does not decide for one that authorized the transaction.
+        if ret.charge_gas_owner_for_judge_rerun() {
+            assert!(
+                ret.enable_validator_attestation(),
+                "charge_gas_owner_for_judge_rerun requires enable_validator_attestation"
+            );
+            assert!(
+                ret.refuted_attestation_charges_nobody(),
+                "charge_gas_owner_for_judge_rerun requires refuted_attestation_charges_nobody"
+            );
+        }
+        // Without `report_pending_transaction_dependency_error`, a transaction
+        // without shared inputs that waits too long for its dependency is
+        // cancelled through its gas object, which carries the suggested gas
+        // price.
         if ret.enable_transaction_dependencies() {
             assert!(
                 ret.congestion_control_gas_price_feedback_mechanism(),
@@ -2957,20 +2906,71 @@ impl ProtocolConfig {
         ret
     }
 
-    /// Unsets the parameters [`Self::get_for_version`] accepts only with
-    /// `enable_validator_attestation`.
+    /// Applies the overrides among `vars`, environment variables as name and
+    /// value, under the `IOTA_PROTOCOL_CONFIG_OVERRIDE` and
+    /// `IOTA_PROTOCOL_CONFIG_FEATURE_FLAGS_OVERRIDE` prefixes.
+    ///
+    /// # Panics
+    ///
+    /// If an override does not parse.
+    fn apply_env_overrides(&mut self, vars: &[(String, String)]) {
+        let vars = || {
+            vars.iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+        };
+
+        // First, deserialize the top-level ProtocolConfig fields
+        let overrides: ProtocolConfigOptional =
+            serde_env::from_iter_with_prefix(vars(), "IOTA_PROTOCOL_CONFIG_OVERRIDE")
+                .expect("failed to parse ProtocolConfig override env variables");
+        overrides.apply_to(self);
+
+        // Then, separately deserialize FeatureFlags fields
+        let feature_flag_overrides: FeatureFlagsOptional =
+            serde_env::from_iter_with_prefix(vars(), "IOTA_PROTOCOL_CONFIG_FEATURE_FLAGS_OVERRIDE")
+                .expect("failed to parse ProtocolConfig feature flags override env variables");
+
+        // An environment override cannot unset an optional setting, so
+        // turning the P-COOL flow off this way also turns off
+        // execution-worker congestion control, which cannot run without it.
+        if feature_flag_overrides.enable_pcool_flow == Some(false) {
+            self.max_concurrent_execution_workers = None;
+        }
+        feature_flag_overrides.apply_to(&mut self.feature_flags);
+
+        // An environment override can switch attestation off but cannot
+        // unset a parameter, so the parameters that require it go with
+        // the flag.
+        if !self.feature_flags.enable_validator_attestation {
+            self.unset_attestation_parameters();
+        }
+        // The re-run charge requires `refuted_attestation_charges_nobody`, so
+        // it goes with that flag as well.
+        if !self.feature_flags.refuted_attestation_charges_nobody {
+            self.feature_flags.charge_gas_owner_for_judge_rerun = false;
+        }
+    }
+
+    /// Unsets the parameters and flags [`Self::get_for_version`] accepts only
+    /// with `enable_validator_attestation`.
     fn unset_attestation_parameters(&mut self) {
         self.attestation_max_refuted_units_squared = None;
         self.attestation_freshness_window_commits = None;
+        self.feature_flags.charge_gas_owner_for_judge_rerun = false;
     }
 
     /// Get the value ProtocolConfig that are in effect during the given
     /// protocol version. Or none if the version is not supported.
+    ///
+    /// Overrides from [`Self::apply_base_overrides_for_testing`] and
+    /// [`Self::apply_overrides_for_testing`] apply. If an override returns
+    /// the same config for every version, this returns that config even when
+    /// it belongs to another protocol version.
     pub fn get_for_version_if_supported(version: ProtocolVersion, chain: Chain) -> Option<Self> {
         if version.0 >= ProtocolVersion::MIN.0 && version.0 <= ProtocolVersion::MAX_ALLOWED.0 {
             let mut ret = Self::get_for_version_impl(version, chain);
             ret.version = version;
-            Some(ret)
+            Some(Self::apply_test_overrides(version, ret))
         } else {
             None
         }
@@ -3552,6 +3552,8 @@ impl ProtocolConfig {
             max_generic_instantiation_type_nodes_per_module: None,
 
             bcs_per_input_abstract_unit_cost: None,
+
+            claim_account_max_failed_claims_per_address: None,
 
             // When adding a new constant, set it to None in the earliest version, like this:
             // new_constant: None,
@@ -4532,7 +4534,28 @@ impl ProtocolConfig {
                         cfg.feature_flags.enable_claim_account_transaction = true;
                     }
                 }
-                44 => {}
+                44 => {
+                    if chain != Chain::Mainnet {
+                        // When the judge's re-run passes, the gas owner pays
+                        // for it too.
+                        cfg.feature_flags.charge_gas_owner_for_judge_rerun = true;
+                    }
+
+                    // Keep random beacon DKG running after its timeout round, so
+                    // randomness is enabled again mid-epoch if DKG completes late.
+                    cfg.feature_flags.allow_dkg_completion_after_timeout = true;
+
+                    if chain != Chain::Testnet && chain != Chain::Mainnet {
+                        // One execution worker per CPU of a reference machine.
+                        cfg.max_concurrent_execution_workers = Some(24);
+                        // Excluded by execution-worker congestion control.
+                        cfg.feature_flags
+                            .separate_gas_price_feedback_mechanism_for_randomness = false;
+                        // The limit can cancel a claim, and the address of a
+                        // failed claim can be claimed again in the same epoch.
+                        cfg.claim_account_max_failed_claims_per_address = Some(10);
+                    }
+                }
                 // Use this template when making changes:
                 //
                 //     // modify an existing constant.
@@ -4712,6 +4735,47 @@ impl ProtocolConfig {
             OverrideGuard
         })
     }
+
+    /// Apply the overrides from [`Self::apply_base_overrides_for_testing`] and
+    /// then the one from [`Self::apply_overrides_for_testing`].
+    fn apply_test_overrides(version: ProtocolVersion, mut ret: Self) -> Self {
+        // Copy the list so that the lock is not held while the overrides run.
+        let base_overrides = BASE_CONFIG_OVERRIDES
+            .lock()
+            .expect("no thread panics while holding the base override list")
+            .clone();
+        for override_fn in base_overrides {
+            ret = override_fn(version, ret);
+        }
+
+        CONFIG_OVERRIDE.with(|ovr| {
+            if let Some(override_fn) = &*ovr.borrow() {
+                warn!(
+                    "overriding ProtocolConfig settings with custom settings (you should not see this log outside of tests)"
+                );
+                override_fn(version, ret)
+            } else {
+                ret
+            }
+        })
+    }
+
+    /// Install an override that applies before the one from
+    /// [`Self::apply_overrides_for_testing`], so that one can replace values
+    /// set here. Unlike that one, it applies on every thread of the process.
+    /// Base overrides stack and apply in the order they were installed. Each
+    /// is removed when its guard is dropped.
+    pub fn apply_base_overrides_for_testing(
+        override_fn: impl Fn(ProtocolVersion, Self) -> Self + Send + Sync + 'static,
+    ) -> BaseOverrideGuard {
+        info!("installing base ProtocolConfig override for testing");
+        let override_fn: Arc<OverrideFn> = Arc::new(override_fn);
+        BASE_CONFIG_OVERRIDES
+            .lock()
+            .expect("no thread panics while holding the base override list")
+            .push(override_fn.clone());
+        BaseOverrideGuard { override_fn }
+    }
 }
 
 // Setters for tests.
@@ -4724,14 +4788,6 @@ impl ProtocolConfig {
         val: PerObjectCongestionControlMode,
     ) {
         self.feature_flags.per_object_congestion_control_mode = val;
-    }
-
-    pub fn set_consensus_choice_for_testing(&mut self, val: ConsensusChoice) {
-        self.feature_flags.consensus_choice = val;
-    }
-
-    pub fn set_consensus_network_for_testing(&mut self, val: ConsensusNetwork) {
-        self.feature_flags.consensus_network = val;
     }
 
     pub fn set_passkey_auth_for_testing(&mut self, val: bool) {
@@ -4755,38 +4811,12 @@ impl ProtocolConfig {
         self.feature_flags.meter_instantiation_loops = val;
     }
 
-    pub fn set_consensus_round_prober_for_testing(&mut self, val: bool) {
-        self.feature_flags.consensus_round_prober = val;
-    }
-
-    pub fn set_consensus_distributed_vote_scoring_strategy_for_testing(&mut self, val: bool) {
-        self.feature_flags
-            .consensus_distributed_vote_scoring_strategy = val;
-    }
-
     pub fn set_gc_depth_for_testing(&mut self, val: u32) {
         self.consensus_gc_depth = Some(val);
     }
 
-    pub fn set_consensus_linearize_subdag_v2_for_testing(&mut self, val: bool) {
-        self.feature_flags.consensus_linearize_subdag_v2 = val;
-    }
-
-    pub fn set_consensus_round_prober_probe_accepted_rounds(&mut self, val: bool) {
-        self.feature_flags
-            .consensus_round_prober_probe_accepted_rounds = val;
-    }
-
     pub fn set_accept_passkey_in_multisig_for_testing(&mut self, val: bool) {
         self.feature_flags.accept_passkey_in_multisig = val;
-    }
-
-    pub fn set_consensus_smart_ancestor_selection_for_testing(&mut self, val: bool) {
-        self.feature_flags.consensus_smart_ancestor_selection = val;
-    }
-
-    pub fn set_consensus_batched_block_sync_for_testing(&mut self, val: bool) {
-        self.feature_flags.consensus_batched_block_sync = val;
     }
 
     pub fn set_congestion_control_min_free_execution_slot_for_testing(&mut self, val: bool) {
@@ -4810,22 +4840,6 @@ impl ProtocolConfig {
     pub fn set_select_committee_supporting_next_epoch_version(&mut self, val: bool) {
         self.feature_flags
             .select_committee_supporting_next_epoch_version = val;
-    }
-
-    pub fn set_consensus_median_timestamp_with_checkpoint_enforcement_for_testing(
-        &mut self,
-        val: bool,
-    ) {
-        self.feature_flags
-            .consensus_median_timestamp_with_checkpoint_enforcement = val;
-    }
-
-    pub fn set_consensus_commit_transactions_only_for_traversed_headers_for_testing(
-        &mut self,
-        val: bool,
-    ) {
-        self.feature_flags
-            .consensus_commit_transactions_only_for_traversed_headers = val;
     }
 
     pub fn set_consensus_commit_transactions_once_traversed_for_testing(&mut self, val: bool) {
@@ -4874,21 +4888,9 @@ impl ProtocolConfig {
         self.feature_flags.enable_move_authentication_for_sponsor = val;
     }
 
-    pub fn set_consensus_fast_commit_sync_for_testing(&mut self, val: bool) {
-        self.feature_flags.consensus_fast_commit_sync = val;
-    }
-
-    pub fn set_consensus_block_restrictions_for_testing(&mut self, val: bool) {
-        self.feature_flags.consensus_block_restrictions = val;
-    }
-
     pub fn set_pre_consensus_sponsor_only_move_authentication_for_testing(&mut self, val: bool) {
         self.feature_flags
             .pre_consensus_sponsor_only_move_authentication = val;
-    }
-
-    pub fn set_consensus_starfish_speed_for_testing(&mut self, val: bool) {
-        self.feature_flags.consensus_starfish_speed = val;
     }
 
     pub fn set_always_advance_dkg_to_resolution_for_testing(&mut self, val: bool) {
@@ -4899,11 +4901,17 @@ impl ProtocolConfig {
         self.feature_flags.enable_transaction_dependencies = val;
     }
 
+    pub fn set_report_pending_transaction_dependency_error_for_testing(&mut self, val: bool) {
+        self.feature_flags
+            .report_pending_transaction_dependency_error = val;
+    }
+
     /// Turning the flow on also turns on the flags it requires, turns off
     /// `pre_consensus_sponsor_only_move_authentication`, which it excludes, and
     /// fills in the settings it requires when unset, whatever the version.
-    /// Turning the flow off also turns validator attestation and `ClaimAccount`
-    /// off, since neither can run without the flow.
+    /// Turning the flow off also turns validator attestation, `ClaimAccount`
+    /// and execution-worker congestion control off, since none of them can
+    /// run without the flow.
     pub fn set_enable_pcool_flow_for_testing(&mut self, val: bool) {
         self.feature_flags.enable_pcool_flow = val;
         if val {
@@ -4920,6 +4928,7 @@ impl ProtocolConfig {
         } else {
             self.set_enable_validator_attestation_for_testing(false);
             self.set_enable_claim_account_transaction_for_testing(false);
+            self.max_concurrent_execution_workers = None;
         }
     }
 
@@ -4989,16 +4998,6 @@ impl ProtocolConfig {
         self.consensus_leader_schedule_window_size = Some(val);
     }
 
-    pub fn set_consensus_enable_sliding_window_leader_schedule_for_testing(&mut self, val: bool) {
-        self.feature_flags
-            .consensus_enable_sliding_window_leader_schedule = val;
-    }
-
-    pub fn set_consensus_enable_absolute_score_leader_schedule_for_testing(&mut self, val: bool) {
-        self.feature_flags
-            .consensus_enable_absolute_score_leader_schedule = val;
-    }
-
     pub fn set_allow_dkg_completion_after_timeout_for_testing(&mut self, val: bool) {
         self.feature_flags.allow_dkg_completion_after_timeout = val;
     }
@@ -5057,8 +5056,17 @@ impl ProtocolConfig {
         self.feature_flags.validate_identifier_inputs = val;
     }
 
+    /// Turning `refuted_attestation_charges_nobody` off also turns
+    /// `charge_gas_owner_for_judge_rerun` off, since it requires it.
     pub fn set_refuted_attestation_charges_nobody_for_testing(&mut self, val: bool) {
         self.feature_flags.refuted_attestation_charges_nobody = val;
+        if !val {
+            self.set_charge_gas_owner_for_judge_rerun_for_testing(false);
+        }
+    }
+
+    pub fn set_charge_gas_owner_for_judge_rerun_for_testing(&mut self, val: bool) {
+        self.feature_flags.charge_gas_owner_for_judge_rerun = val;
     }
 }
 
@@ -5077,6 +5085,22 @@ impl Drop for OverrideGuard {
         CONFIG_OVERRIDE.with(|ovr| {
             *ovr.borrow_mut() = None;
         });
+    }
+}
+
+static BASE_CONFIG_OVERRIDES: Mutex<Vec<Arc<OverrideFn>>> = Mutex::new(Vec::new());
+
+#[must_use]
+pub struct BaseOverrideGuard {
+    override_fn: Arc<OverrideFn>,
+}
+
+impl Drop for BaseOverrideGuard {
+    fn drop(&mut self) {
+        BASE_CONFIG_OVERRIDES
+            .lock()
+            .expect("no thread panics while holding the base override list")
+            .retain(|f| !Arc::ptr_eq(f, &self.override_fn));
     }
 }
 
@@ -5195,6 +5219,24 @@ mod test {
                 );
             }
         }
+    }
+
+    /// An environment override that turns `refuted_attestation_charges_nobody`
+    /// off turns off the re-run charge that requires it too, so the overridden
+    /// config passes the checks of `get_for_version`.
+    #[test]
+    fn env_override_of_refuted_attestation_charges_nobody_turns_the_rerun_charge_off() {
+        let mut config = ProtocolConfig::get_for_max_version_UNSAFE();
+        assert!(config.charge_gas_owner_for_judge_rerun());
+
+        config.apply_env_overrides(&[(
+            "IOTA_PROTOCOL_CONFIG_FEATURE_FLAGS_OVERRIDE_REFUTED_ATTESTATION_CHARGES_NOBODY"
+                .to_string(),
+            "false".to_string(),
+        )]);
+
+        assert!(!config.refuted_attestation_charges_nobody());
+        assert!(!config.charge_gas_owner_for_judge_rerun());
     }
 
     #[test]
@@ -5612,14 +5654,15 @@ mod test {
         }
     }
 
-    /// The penalty's value is calibrated for refuted attestations of at most
-    /// 2 × `gas_rounding_step` units, execution's run plus the judge's re-run.
-    /// That holds while `max_auth_gas` buys no more than one step per run at a
-    /// gas price of 1,000, and while a refuted attestation charges nobody: a
-    /// gas owner that pays is also charged for reading the inputs. Version 41
-    /// set the penalty before that flag existed.
+    /// The penalty's value is calibrated for refuted attestations of one to
+    /// two `gas_rounding_step`s, execution's run plus the judge's re-run.
+    /// At least one holds while the smallest gas budget, `base_tx_cost_fixed`,
+    /// covers a step. At most two holds while `max_auth_gas` buys no more than
+    /// one step per run at a gas price of 1,000, and while a refuted
+    /// attestation charges nobody: a gas owner that pays is also charged for
+    /// reading the inputs. Version 41 set the penalty before that flag existed.
     #[test]
-    fn refuted_attestation_penalty_requires_at_most_two_rounding_steps_per_attestation() {
+    fn refuted_attestation_penalty_requires_one_to_two_rounding_steps_per_attestation() {
         const GAS_PRICE: u64 = 1_000;
         for chain in [Chain::Unknown, Chain::Mainnet, Chain::Testnet] {
             for version in MIN_PROTOCOL_VERSION..=MAX_PROTOCOL_VERSION {
@@ -5628,6 +5671,11 @@ mod test {
                     .attestation_max_refuted_units_squared_as_option()
                     .is_some()
                 {
+                    assert!(
+                        config.base_tx_cost_fixed() >= config.gas_rounding_step(),
+                        "version {version} on {chain:?} penalizes refuted attestations while \
+                         the smallest gas budget covers less than one gas_rounding_step"
+                    );
                     assert!(
                         config.max_auth_gas() <= config.gas_rounding_step() * GAS_PRICE,
                         "version {version} on {chain:?} penalizes refuted attestations while \
@@ -5732,6 +5780,121 @@ mod test {
     }
 
     #[test]
+    fn every_version_meets_the_max_concurrent_execution_workers_requirements() {
+        for chain in [Chain::Unknown, Chain::Mainnet, Chain::Testnet] {
+            for version in MIN_PROTOCOL_VERSION..=MAX_PROTOCOL_VERSION {
+                let config = ProtocolConfig::get_for_version(ProtocolVersion::new(version), chain);
+                let Some(execution_workers) = config.max_concurrent_execution_workers_as_option()
+                else {
+                    continue;
+                };
+                let at = format!("version {version} on {chain:?}");
+                assert!(execution_workers > 0, "{at}");
+                assert!(config.enable_pcool_flow(), "{at}");
+                assert!(
+                    config
+                        .max_accumulated_txn_cost_per_object_in_mysticeti_commit_as_option()
+                        .is_some(),
+                    "{at}"
+                );
+                assert!(
+                    !config.per_object_congestion_control_mode().is_none(),
+                    "{at}"
+                );
+                assert!(
+                    config.congestion_control_gas_price_feedback_mechanism(),
+                    "{at}"
+                );
+                assert!(
+                    !config.separate_gas_price_feedback_mechanism_for_randomness(),
+                    "{at}"
+                );
+            }
+        }
+    }
+
+    /// Sets 8 execution workers and turns off the separate randomness gas
+    /// price feedback they exclude. The latest Devnet config meets their
+    /// other requirements.
+    fn with_max_concurrent_execution_workers(mut config: ProtocolConfig) -> ProtocolConfig {
+        config.set_max_concurrent_execution_workers_for_testing(8);
+        config.set_separate_gas_price_feedback_mechanism_for_randomness_for_testing(false);
+        config
+    }
+
+    #[test]
+    #[should_panic(expected = "excludes separate_gas_price_feedback_mechanism_for_randomness")]
+    fn max_concurrent_execution_workers_with_separate_randomness_gas_price_feedback_is_rejected() {
+        let _guard = ProtocolConfig::apply_overrides_for_testing(|_, config| {
+            let mut config = with_max_concurrent_execution_workers(config);
+            config.set_separate_gas_price_feedback_mechanism_for_randomness_for_testing(true);
+            config
+        });
+        let _ = ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
+    }
+
+    #[test]
+    #[should_panic(expected = "max_concurrent_execution_workers requires enable_pcool_flow")]
+    fn max_concurrent_execution_workers_without_the_pcool_flow_is_rejected() {
+        let _guard = ProtocolConfig::apply_overrides_for_testing(|_, config| {
+            let mut config = with_max_concurrent_execution_workers(config);
+            config.feature_flags.enable_pcool_flow = false;
+            config
+        });
+        let _ = ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "max_concurrent_execution_workers requires max_accumulated_txn_cost_per_object_in_mysticeti_commit"
+    )]
+    fn max_concurrent_execution_workers_without_per_object_congestion_control_is_rejected() {
+        let _guard = ProtocolConfig::apply_overrides_for_testing(|_, config| {
+            let mut config = with_max_concurrent_execution_workers(config);
+            config.disable_max_accumulated_txn_cost_per_object_in_mysticeti_commit_for_testing();
+            config
+        });
+        let _ = ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
+    }
+
+    #[test]
+    #[should_panic(expected = "requires a per_object_congestion_control_mode other than None")]
+    fn max_concurrent_execution_workers_with_congestion_control_mode_none_is_rejected() {
+        let _guard = ProtocolConfig::apply_overrides_for_testing(|_, config| {
+            let mut config = with_max_concurrent_execution_workers(config);
+            config.set_per_object_congestion_control_mode_for_testing(
+                PerObjectCongestionControlMode::None,
+            );
+            config
+        });
+        let _ = ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "max_concurrent_execution_workers requires congestion_control_gas_price_feedback_mechanism"
+    )]
+    fn max_concurrent_execution_workers_without_gas_price_feedback_is_rejected() {
+        let _guard = ProtocolConfig::apply_overrides_for_testing(|_, config| {
+            let mut config = with_max_concurrent_execution_workers(config);
+            config.set_congestion_control_gas_price_feedback_mechanism_for_testing(false);
+            config
+        });
+        let _ = ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
+    }
+
+    #[test]
+    #[should_panic(expected = "max_concurrent_execution_workers must be positive")]
+    fn zero_execution_workers_are_rejected() {
+        let _guard = ProtocolConfig::apply_overrides_for_testing(|_, config| {
+            let mut config = with_max_concurrent_execution_workers(config);
+            config.set_max_concurrent_execution_workers_for_testing(0);
+            config
+        });
+        let _ = ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
+    }
+
+    #[test]
     fn limit_range_fn_test() {
         let low = 100u32;
         let high = 10000u64;
@@ -5786,26 +5949,20 @@ mod test {
         }
     }
 
-    /// No version and chain accepts `ClaimAccount` together with the execution
-    /// worker limit, and every one that accepts it sets the costs of the
-    /// natives the claim calls. A claim has no shared input, so only that limit
-    /// can defer or cancel it, and a kept claim that does not create its
-    /// account would leave the address unable to claim again or to sign with a
-    /// plain signature until the epoch ends. Overrides in tests are not
+    /// Every version and chain that accepts `ClaimAccount` sets the costs of
+    /// the natives the claim calls. A claim has no shared input, so only the
+    /// execution worker limit can defer or cancel it, and where that limit is
+    /// set the address of a failed claim can be claimed again (see
+    /// `allow_claim_account_after_failed_claim`). Overrides in tests are not
     /// covered.
     #[test]
-    fn every_kept_claim_account_can_execute() {
+    fn every_version_with_claim_account_sets_the_native_costs() {
         for chain in [Chain::Unknown, Chain::Mainnet, Chain::Testnet] {
             for version in MIN_PROTOCOL_VERSION..=MAX_PROTOCOL_VERSION {
                 let config = ProtocolConfig::get_for_version(ProtocolVersion::new(version), chain);
                 if !config.enable_claim_account_transaction() {
                     continue;
                 }
-                assert!(
-                    config.concurrent_execution_workers().is_none(),
-                    "version {version} on {chain:?} accepts ClaimAccount with an execution \
-                     worker limit, which can cancel a kept claim"
-                );
                 for (name, cost) in [
                     (
                         "ed25519_ed25519_validate_pubkey_cost_base",
@@ -5932,5 +6089,44 @@ mod test {
         // Turning the rule off turns claims off too; turn them back on.
         config.set_enable_claim_account_transaction_for_testing(true);
         config.enable_claim_account_transaction();
+    }
+
+    /// An address can be claimed again after a failed claim exactly where
+    /// claims are accepted under the execution worker limit.
+    #[test]
+    fn allow_claim_account_after_failed_claim_follows_the_execution_worker_limit() {
+        let mut config = ProtocolConfig::get_for_version(ProtocolVersion::MAX, Chain::Unknown);
+        assert!(config.enable_claim_account_transaction());
+        config.disable_max_concurrent_execution_workers_for_testing();
+        assert!(!config.allow_claim_account_after_failed_claim());
+
+        config.set_max_concurrent_execution_workers_for_testing(1);
+        assert!(config.allow_claim_account_after_failed_claim());
+
+        config.set_enable_claim_account_transaction_for_testing(false);
+        assert!(!config.allow_claim_account_after_failed_claim());
+    }
+
+    /// Every version and chain where an address can be claimed again after a
+    /// failed claim limits the failed claims of an address in an epoch, so
+    /// the lookup of the lock on an address takes a limited number of steps.
+    /// Overrides in tests are not covered.
+    #[test]
+    fn every_version_that_allows_a_claim_after_a_failed_claim_limits_the_failed_claims() {
+        for chain in [Chain::Unknown, Chain::Mainnet, Chain::Testnet] {
+            for version in MIN_PROTOCOL_VERSION..=MAX_PROTOCOL_VERSION {
+                let config = ProtocolConfig::get_for_version(ProtocolVersion::new(version), chain);
+                if !config.allow_claim_account_after_failed_claim() {
+                    continue;
+                }
+                assert!(
+                    config
+                        .claim_account_max_failed_claims_per_address_as_option()
+                        .is_some_and(|max| max > 0),
+                    "version {version} on {chain:?} lets an address be claimed again after a \
+                     failed claim without a positive claim_account_max_failed_claims_per_address"
+                );
+            }
+        }
     }
 }

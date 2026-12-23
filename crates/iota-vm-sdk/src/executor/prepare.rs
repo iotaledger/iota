@@ -478,9 +478,9 @@ pub(super) fn build_auth_context_data(
     })
 }
 
-/// Run `authenticate_transaction` over `auths_to_run` under `gas_status`,
-/// returning the aggregate outcome (`Err` if any authenticator rejected).
-/// Models the node's pre-consensus signing check.
+/// Run the authenticators in `auths_to_run` under `gas_status`, without the
+/// transaction body, returning the aggregate outcome (`Err` if any
+/// authenticator rejected). Models the node's pre-consensus signing check.
 pub(super) fn authenticate_only(
     env: &ExecutionEnv,
     store: &dyn BackingStore,
@@ -489,43 +489,44 @@ pub(super) fn authenticate_only(
     gas_status: IotaGasStatus,
     auth_context_data: AuthContextData,
 ) -> Result<Result<(), iota_types::error::ExecutionError>, VmSdkError> {
-    // `authenticate_transaction` takes the inner `AuthenticatorFunctionRef`;
     // `CheckedInputObjects` is not `Clone`, so rebuild it for the call.
     let authenticators = auths_to_run
         .iter()
-        .map(|(a, fn_ref, inputs)| {
-            (
-                a.clone(),
-                fn_ref.authenticator_function_ref.clone(),
-                CheckedInputObjects::new_with_checked_transaction_inputs(inputs.clone()),
-            )
+        .map(|(a, fn_ref, inputs)| MoveAuthenticatorForExecution {
+            authenticator: a.clone(),
+            function_ref: fn_ref.clone(),
+            input_objects: CheckedInputObjects::new_with_checked_transaction_inputs(inputs.clone()),
         })
         .collect::<Vec<_>>();
     let checked_refs: Vec<&CheckedInputObjects> = authenticators
         .iter()
-        .map(|(_, _, checked)| checked)
+        .map(|authenticator| &authenticator.input_objects)
         .collect();
     let aggregated_auth_inputs =
         iota_transaction_checks::aggregate_authenticator_input_objects(&checked_refs)
             .map_err(|e| ValidationError::new("aggregate authenticator inputs", e))?;
     let (kind, signer, gas_data) = transaction.execution_parts();
-    let (_gas_status, result) = env.executor.authenticate_transaction(
-        store,
-        &env.protocol_config,
-        env.limits_metrics.clone(),
-        env.chain_identifier,
-        &env.epoch_id,
-        env.epoch_timestamp_ms,
-        gas_data,
-        gas_status,
-        authenticators,
-        aggregated_auth_inputs,
-        kind,
-        signer,
-        transaction.digest(),
-        auth_context_data,
-        &mut None,
-    );
+    let (_gas_status, result) = env
+        .executor
+        .authenticate_transaction(
+            store,
+            &env.protocol_config,
+            env.limits_metrics.clone(),
+            false,
+            env.chain_identifier,
+            &env.epoch_id,
+            env.epoch_timestamp_ms,
+            gas_data,
+            gas_status,
+            MoveAuthenticatorsForExecution::Resolved(authenticators),
+            aggregated_auth_inputs,
+            kind,
+            signer,
+            transaction.digest(),
+            auth_context_data,
+            &mut None,
+        )
+        .into_authentication_result();
     Ok(result)
 }
 

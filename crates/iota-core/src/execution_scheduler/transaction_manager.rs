@@ -396,30 +396,33 @@ impl Inner {
             return ready_transactions;
         };
 
-        // Queue ages are kept per object only.
-        if let Some(id) = input_key.object_id() {
-            let input_txns = self.input_objects.get_mut(&id).unwrap_or_else(|| {
-                panic!("# of transactions waiting on object {id:?} cannot be 0")
-            });
-            for digest in digests.iter() {
-                let age_opt = input_txns.remove(digest).expect("digest must be in map");
-                metrics
-                    .transaction_manager_transaction_queue_age_s
-                    .observe(age_opt.elapsed().as_secs_f64());
-            }
-
-            if input_txns.is_empty() {
-                self.input_objects.remove(&id);
-            }
-        }
-
+        let object_id = input_key.object_id();
         for digest in digests {
-            // Pending transaction must exist.
-            let pending_transaction = self.pending_transactions.get_mut(&digest).unwrap();
-            assert!(pending_transaction.waiting_input_objects.remove(&input_key));
+            let pending_transaction = self
+                .pending_transactions
+                .get_mut(&digest)
+                .expect("a transaction waiting on an input must be pending");
+            assert!(
+                pending_transaction.waiting_input_objects.remove(&input_key),
+                "a pending transaction must list each input it waits on"
+            );
+
+            if let Some(id) = object_id {
+                let still_waiting_on_object = pending_transaction
+                    .waiting_input_objects
+                    .iter()
+                    .any(|key| key.object_id() == Some(id));
+                if !still_waiting_on_object {
+                    Self::remove_from_object_queue(&mut self.input_objects, id, &digest, metrics);
+                }
+            }
+
             // When a transaction has all its input objects, it is ready to execute.
             if pending_transaction.waiting_input_objects.is_empty() {
-                let pending_transaction = self.pending_transactions.remove(&digest).unwrap();
+                let pending_transaction = self
+                    .pending_transactions
+                    .remove(&digest)
+                    .expect("the transaction was found pending above");
                 ready_transactions.push(pending_transaction);
             } else {
                 // TODO: we should start logging this at a higher level after some period of
@@ -429,6 +432,26 @@ impl Inner {
         }
 
         ready_transactions
+    }
+
+    /// Removes `digest` from the queue of `id` and records how long it waited.
+    fn remove_from_object_queue(
+        input_objects: &mut HashMap<ObjectId, TransactionQueue>,
+        id: ObjectId,
+        digest: &TransactionDigest,
+        metrics: &AuthorityMetrics,
+    ) {
+        let Some(queue) = input_objects.get_mut(&id) else {
+            return;
+        };
+        if let Some(enqueued_at) = queue.remove(digest) {
+            metrics
+                .transaction_manager_transaction_queue_age_s
+                .observe(enqueued_at.elapsed().as_secs_f64());
+        }
+        if queue.is_empty() {
+            input_objects.remove(&id);
+        }
     }
 
     fn maybe_reserve_capacity(&mut self) {
@@ -532,9 +555,12 @@ impl TransactionManager {
 
                     let digest = *tx.digest();
                     // skip already executed txes
+                    // A transaction that reaches the scheduler was not
+                    // executed before its own epoch, so the records of that
+                    // epoch and later ones are enough.
                     if self
                         .transaction_cache_read
-                        .try_is_tx_already_executed(&digest)
+                        .try_is_tx_already_executed_since_epoch(tx.epoch(), &digest)
                         .unwrap_or_else(|err| {
                             fatal!("Failed to check if tx {digest} is already executed: {err:?}")
                         })
@@ -740,8 +766,12 @@ impl TransactionManager {
                 continue;
             }
             // skip already executed txes
-            let is_tx_already_executed =
-                self.transaction_cache_read.is_tx_already_executed(&digest);
+            let is_tx_already_executed = self
+                .transaction_cache_read
+                .is_tx_already_executed_since_epoch(
+                    pending_transaction.transaction.epoch(),
+                    &digest,
+                );
             if is_tx_already_executed {
                 self.metrics
                     .transaction_manager_num_enqueued_certificates

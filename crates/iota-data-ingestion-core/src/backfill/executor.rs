@@ -227,7 +227,7 @@ impl<W: Worker + 'static> BackfillExecutor<W> {
                     let Some(status) = status else { break };
                     if let WorkerPoolStatus::Running((_, reported)) = status {
                         processed = reported;
-                        if processed >= expected.total() {
+                        if expected.is_range_processed(processed) {
                             token.cancel();
                         }
                     }

@@ -83,3 +83,4 @@
 81: AccountAlreadyExplicit
 82: PlainSignatureForExplicitAccount
 83: AccountClaimPending
+84: TooManyFailedAccountClaims

@@ -21,6 +21,15 @@ use rocksdb::{PerfContext, PerfMetric, PerfStatsLevel, perf::set_perf_stats};
 use tap::TapFallible;
 use tracing::warn;
 
+// Under the simulator, tokio's clock panics on a thread that runs outside the
+// simulation. The standard clock works on every thread and returns simulated
+// time inside the simulation. Other builds use tokio's clock, which tests can
+// pause.
+#[cfg(msim)]
+type Instant = std::time::Instant;
+#[cfg(not(msim))]
+type Instant = tokio::time::Instant;
+
 thread_local! {
     static PER_THREAD_ROCKS_PERF_CONTEXT: std::cell::RefCell<rocksdb::PerfContext>  = RefCell::new(PerfContext::default());
 }
@@ -42,6 +51,14 @@ pub struct SamplingInterval {
     pub after_num_ops: u64,
     // Counter for keeping track of previous sample
     pub counter: Arc<AtomicU64>,
+    // When this interval was created. The time since then is split into
+    // periods of `once_every_duration`, numbered from 1.
+    created_at: Instant,
+    // Number of the latest period in which `sample` was called, or 0 before
+    // the first call. A call in a later period is the first one of that
+    // period. With `after_num_ops` at 0, that call is the one sampled;
+    // otherwise, only such a call can restart the counter.
+    last_seen_period: Arc<AtomicU64>,
 }
 
 impl Default for SamplingInterval {
@@ -53,23 +70,12 @@ impl Default for SamplingInterval {
 
 impl SamplingInterval {
     pub fn new(once_every_duration: Duration, after_num_ops: u64) -> Self {
-        let counter = Arc::new(AtomicU64::new(1));
-        if !once_every_duration.is_zero() {
-            let counter = Arc::downgrade(&counter);
-            tokio::task::spawn(async move {
-                while let Some(counter) = counter.upgrade() {
-                    if counter.load(Ordering::SeqCst) > after_num_ops {
-                        counter.store(0, Ordering::SeqCst);
-                    }
-                    drop(counter);
-                    tokio::time::sleep(once_every_duration).await;
-                }
-            });
-        }
         SamplingInterval {
             once_every_duration,
             after_num_ops,
-            counter,
+            counter: Arc::new(AtomicU64::new(1)),
+            created_at: Instant::now(),
+            last_seen_period: Arc::new(AtomicU64::new(0)),
         }
     }
     pub fn new_from_self(&self) -> SamplingInterval {
@@ -80,8 +86,45 @@ impl SamplingInterval {
             self.counter
                 .fetch_add(1, Ordering::Relaxed)
                 .is_multiple_of(self.after_num_ops + 1)
+        } else if self.after_num_ops == 0 {
+            // With no operations to wait for, the first call in each period is
+            // the one sampled, and the counter is not needed. The `load` lets
+            // the later calls of a period skip the write that `fetch_max` does.
+            let current_period = self.current_period();
+
+            self.last_seen_period.load(Ordering::Relaxed) < current_period
+                && self
+                    .last_seen_period
+                    .fetch_max(current_period, Ordering::SeqCst)
+                    < current_period
         } else {
+            self.reset_counter_on_new_period();
             self.counter.fetch_add(1, Ordering::Relaxed) == 0
+        }
+    }
+
+    /// Returns the number of the current period of `once_every_duration`,
+    /// counted from 1 since this interval was created.
+    fn current_period(&self) -> u64 {
+        let elapsed_periods =
+            self.created_at.elapsed().as_nanos() / self.once_every_duration.as_nanos();
+
+        u64::try_from(elapsed_periods)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1)
+    }
+
+    /// Resets the counter on the first call in each period of
+    /// `once_every_duration`, if more than `after_num_ops` operations were
+    /// counted since the last sample. The operation that `sample` is deciding
+    /// on is then the one sampled.
+    fn reset_counter_on_new_period(&self) {
+        let current_period = self.current_period();
+        let seen = self
+            .last_seen_period
+            .fetch_max(current_period, Ordering::SeqCst);
+        if seen < current_period && self.counter.load(Ordering::SeqCst) > self.after_num_ops {
+            self.counter.store(0, Ordering::SeqCst);
         }
     }
 }
@@ -1220,28 +1263,49 @@ mod tests {
             .num_alive_tasks()
     }
 
-    /// A timed interval keeps a task resetting its counter, and that task stops
-    /// once the last clone of the interval is dropped.
+    /// Tables are opened for every epoch of history a node keeps, each with
+    /// its own intervals, so an interval must not hold a task.
     #[cfg(not(msim))]
     #[tokio::test]
-    async fn a_dropped_interval_stops_its_task() {
+    async fn timed_interval_starts_no_task() {
         let tasks_before = alive_tasks();
         let interval = SamplingInterval::new(Duration::from_millis(10), 0);
-        let clone = interval.clone();
-        assert_eq!(alive_tasks(), tasks_before + 1);
+        assert!(interval.sample());
+        assert_eq!(alive_tasks(), tasks_before);
+    }
 
-        drop(interval);
-        drop(clone);
-        for _ in 0..100 {
-            if alive_tasks() == tasks_before {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    /// An interval with too few operations at the start of a period is not
+    /// sampled until the next period starts, however many operations follow.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn too_few_operations_at_period_start_wait_for_next_period() {
+        let interval = SamplingInterval::new(Duration::from_secs(1), 3);
+        for _ in 0..10 {
+            assert!(!interval.sample());
         }
-        assert_eq!(
-            alive_tasks(),
-            tasks_before,
-            "the task outlived the interval"
-        );
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(interval.sample());
+        assert!(!interval.sample());
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..10 {
+            assert!(!interval.sample());
+        }
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(interval.sample());
+    }
+
+    /// Clones share the counter and the periods.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn clones_sample_once_per_period() {
+        let interval = SamplingInterval::new(Duration::from_secs(1), 0);
+        let clone = interval.clone();
+        assert!(interval.sample());
+        assert!(!clone.sample());
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(clone.sample());
+        assert!(!interval.sample());
     }
 }

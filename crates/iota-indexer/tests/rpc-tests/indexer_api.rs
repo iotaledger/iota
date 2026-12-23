@@ -263,8 +263,8 @@ async fn query_transaction_blocks_reports_oldest_available_checkpoint() {
     // Reads `tx_senders` too.
     let by_affected_address = TransactionFilter::FromOrToAddress { addr: sender };
     let by_kind = TransactionFilter::TransactionKind(IotaTransactionKind::ProgrammableTransaction);
-    // Reads `transactions`, `pruner_cp_watermark` and `tx_global_order`, none
-    // of which this test prunes.
+    // Reads `transactions`, `checkpoints` and `tx_global_order`, none of
+    // which this test prunes.
     let by_checkpoint = TransactionFilter::Checkpoint(0);
 
     let oldest = retry_with_timeout(WATERMARK_REFRESH_TIMEOUT, || {
@@ -295,9 +295,9 @@ async fn query_transaction_blocks_reports_oldest_available_checkpoint() {
                 .filter(|cp| *cp > 0)
         })
         .await
-        .unwrap_or_else(|_| {
+        .unwrap_or_else(|error| {
             panic!(
-                "timeout waiting for {filter:?} to report a checkpoint above the pruned genesis one"
+                "timeout waiting for {filter:?} to report a checkpoint above the pruned genesis one: {error}"
             )
         });
     }

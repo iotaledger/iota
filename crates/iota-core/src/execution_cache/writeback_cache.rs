@@ -2312,6 +2312,21 @@ impl TransactionCacheRead for WritebackCache {
     }
 
     #[instrument(level = "trace", skip_all)]
+    fn try_multi_get_executed_effects_digests_since_epoch(
+        &self,
+        epoch: EpochId,
+        digests: &[TransactionDigest],
+    ) -> IotaResult<Vec<Option<TransactionEffectsDigest>>> {
+        // None of `digests` can have been executed before `epoch`, so a miss
+        // holds for every epoch and is remembered.
+        self.executed_effects_digests_with_fallback(
+            digests,
+            |store, digests| store.multi_get_executed_effects_digests_since_epoch(epoch, digests),
+            true,
+        )
+    }
+
+    #[instrument(level = "trace", skip_all)]
     fn try_multi_get_effects(
         &self,
         digests: &[TransactionEffectsDigest],

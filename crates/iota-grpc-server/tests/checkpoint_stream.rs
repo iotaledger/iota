@@ -7,7 +7,9 @@ use std::{
     time::Duration,
 };
 
-use common::MockGrpcStateReader;
+use common::{
+    CLIENT_REQUESTED_MAX_MESSAGE_SIZE_BYTES, MockGrpcStateReader, OPERATOR_MAX_MESSAGE_SIZE_BYTES,
+};
 use iota_config::node::GrpcApiConfig;
 use iota_grpc_client::{
     CheckpointStreamItem, CheckpointsStreamQuery, GrpcClient,
@@ -1112,4 +1114,46 @@ fn stream_in_range(
         query = query.end_sequence_number(end);
     }
     query
+}
+
+/// `get_checkpoint` clamps the client's requested size to the operator
+/// config through `GrpcApiConfig::max_message_size_client_bytes`, with the
+/// operator config below the client's request.
+#[tokio::test]
+async fn get_checkpoint_message_size_clamped_by_operator_config() {
+    // 20 000 transactions clearly exceed the 8 MiB operator cap (10 000
+    // already exceeds 4 MB per the test above).
+    let transactions = common::build_checkpoint_transactions_with_events(20_000, 0);
+    let summary = common::mock_summary(0, &common::EMPTY_CHECKPOINT_CONTENTS);
+    let contents = common::EMPTY_CHECKPOINT_CONTENTS.clone();
+
+    let state_reader = Arc::new(MockGrpcStateReader {
+        summary: Some(summary),
+        contents: Some(contents),
+        checkpoint_transactions: transactions,
+        ..Default::default()
+    });
+    let (server_handle, _) = common::start_test_server(state_reader, |config| {
+        config.max_message_size_bytes = OPERATOR_MAX_MESSAGE_SIZE_BYTES;
+    })
+    .await;
+    let mut client = common::connect_ledger_client_without_decoding_limit(&server_handle).await;
+
+    let stream = get_checkpoint_raw(
+        &mut client,
+        "checkpoint.summary,transactions",
+        CLIENT_REQUESTED_MAX_MESSAGE_SIZE_BYTES,
+    )
+    .await;
+    let (all_messages, tx_sizes, _) = collect_checkpoint_data_stream(stream).await;
+
+    assert!(
+        tx_sizes.len() > 1,
+        "the operator cap ({OPERATOR_MAX_MESSAGE_SIZE_BYTES} bytes) must force more than one \
+         transaction batch even though the client asked for \
+         {CLIENT_REQUESTED_MAX_MESSAGE_SIZE_BYTES}"
+    );
+    common::assert_messages_sized_by_operator_value(&all_messages, OPERATOR_MAX_MESSAGE_SIZE_BYTES);
+
+    server_handle.shutdown().await.expect("shutdown");
 }

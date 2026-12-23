@@ -79,7 +79,7 @@ const client = new IotaGrpcClient({ transport });
 
 ## Set the message size
 
-The node splits large responses, such as a checkpoint with many transactions, into several messages. `maxMessageSizeBytes` sets the size limit for each message. The default is 4 MiB, and the node accepts anything from 1 MiB to 128 MiB. Values outside that range throw a `RangeError`.
+The node splits large responses, such as a checkpoint with many transactions, into several messages. `maxMessageSizeBytes` sets the size limit for each message. The default is 4 MiB. The client accepts values from 1 MiB to 128 MiB and throws a `RangeError` for other values. The node has its own limit, `max-message-size-bytes`. If your value is larger, the node uses its own limit.
 
 ```ts
 const client = new IotaGrpcClient({

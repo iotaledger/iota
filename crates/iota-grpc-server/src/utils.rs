@@ -78,6 +78,40 @@ pub(crate) fn repeated_field_item_overhead(item_encoded_len: usize) -> usize {
     1 + prost::length_delimiter_len(item_encoded_len)
 }
 
+/// The message size left for the items of one page of a list response, whose
+/// items are in a repeated field and which can end with a `next_page_token`.
+pub(crate) struct ListPageMessageSizeBudget {
+    remaining_bytes: usize,
+    has_items: bool,
+}
+
+impl ListPageMessageSizeBudget {
+    /// A budget for a response of at most `max_message_size` bytes whose
+    /// `next_page_token` is at most `max_page_token_len` bytes.
+    pub(crate) fn new(max_message_size: usize, max_page_token_len: usize) -> Self {
+        // The `next_page_token` field: tag (1 byte), length, bytes.
+        let page_token_field_len =
+            1 + prost::length_delimiter_len(max_page_token_len) + max_page_token_len;
+        Self {
+            remaining_bytes: max_message_size.saturating_sub(page_token_field_len),
+            has_items: false,
+        }
+    }
+
+    /// Adds an item of `item_encoded_len` bytes to the page and returns
+    /// `true`, or returns `false` if it does not fit. The first item always
+    /// fits, so that every page makes progress.
+    pub(crate) fn try_add_item(&mut self, item_encoded_len: usize) -> bool {
+        let item_field_len = item_encoded_len + repeated_field_item_overhead(item_encoded_len);
+        if self.has_items && item_field_len > self.remaining_bytes {
+            return false;
+        }
+        self.remaining_bytes = self.remaining_bytes.saturating_sub(item_field_len);
+        self.has_items = true;
+        true
+    }
+}
+
 /// Wrapper overhead for a `CheckpointData` oneof message wrapping an inner
 /// message (e.g. `ExecutedTransactions` or `Events`).
 ///
@@ -131,4 +165,57 @@ pub(crate) fn mask_names_field(mask: &iota_grpc_types::field::FieldMaskTree, fie
     // ordinary fields yet still carry an explicit-only leaf (a `json` requested
     // alongside a bare parent), which `map_keys` reports as "no filter".
     mask.explicit_children().any(|name| name == field)
+}
+
+#[cfg(test)]
+mod tests {
+    use iota_grpc_types::v1::{
+        bcs::BcsData, object::Object, state_service::ListOwnedObjectsResponse,
+    };
+    use prost::Message;
+
+    use super::*;
+
+    /// A page fills the budget of its exact encoded size, with item lengths
+    /// and page token lengths on both sides of each length prefix size.
+    #[test]
+    fn list_page_message_size_budget_takes_the_items_of_a_page_of_that_size() {
+        const ITEM_COUNT: usize = 3;
+        for bcs_len in (110..=140).chain(16_360..=16_400).chain([200_000]) {
+            for page_token_len in [0, 91, 127, 128] {
+                let mut item = Object::default();
+                item.bcs = Some(BcsData::default().with_data(vec![0u8; bcs_len]));
+                let item_len = item.encoded_len();
+                let page_len = ListOwnedObjectsResponse::default()
+                    .with_objects(vec![item; ITEM_COUNT])
+                    .with_next_page_token(vec![0u8; page_token_len])
+                    .encoded_len();
+                let added_items = |max_message_size| {
+                    let mut budget =
+                        ListPageMessageSizeBudget::new(max_message_size, page_token_len);
+                    (0..=ITEM_COUNT)
+                        .take_while(|_| budget.try_add_item(item_len))
+                        .count()
+                };
+
+                assert_eq!(
+                    added_items(page_len),
+                    ITEM_COUNT,
+                    "bcs_len {bcs_len}, page_token_len {page_token_len}"
+                );
+                assert_eq!(
+                    added_items(page_len - 1),
+                    ITEM_COUNT - 1,
+                    "bcs_len {bcs_len}, page_token_len {page_token_len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn list_page_message_size_budget_takes_a_first_item_above_the_budget() {
+        let mut budget = ListPageMessageSizeBudget::new(10, 0);
+        assert!(budget.try_add_item(100));
+        assert!(!budget.try_add_item(0));
+    }
 }

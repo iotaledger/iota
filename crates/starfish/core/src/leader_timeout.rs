@@ -208,90 +208,24 @@ impl<D: CoreThreadDispatcher> LeaderTimeoutTask<D> {
 mod tests {
     use std::{sync::Arc, time::Duration};
 
-    use bytes::Bytes;
     use parking_lot::RwLock;
-    use starfish_config::{AuthorityIndex, Parameters};
+    use starfish_config::Parameters;
     use tokio::time::{Instant, sleep};
 
     use crate::{
-        BlockRef, Round, TestBlockHeader,
+        TestBlockHeader,
         block_header::VerifiedBlock,
         block_verifier::NoopBlockVerifier,
-        commit::CommitRange,
+        commit_syncer::tests::FakeNetworkClient,
         context::Context,
         core::{CoreSignals, ReasonToCreateBlock},
         core_thread::tests::MockCoreThreadDispatcher,
         dag_state::DagState,
         encoder::create_encoder,
-        error::ConsensusResult,
         leader_timeout::LeaderTimeoutTask,
-        network::{BlockBundleStream, FetchedCommitsAndTransactions, NetworkClient},
         storage::mem_store::MemStore,
-        transaction_ref::TransactionRef,
         transactions_synchronizer::TransactionsSynchronizer,
     };
-
-    #[derive(Default)]
-    struct FakeNetworkClient {}
-
-    #[async_trait::async_trait]
-    impl NetworkClient for FakeNetworkClient {
-        async fn subscribe_block_bundles(
-            &self,
-            _peer: AuthorityIndex,
-            _last_received: Round,
-            _timeout: Duration,
-        ) -> ConsensusResult<BlockBundleStream> {
-            unimplemented!("Unimplemented")
-        }
-
-        async fn fetch_transactions(
-            &self,
-            _peer: AuthorityIndex,
-            _transaction_refs: Vec<TransactionRef>,
-            _timeout: Duration,
-        ) -> ConsensusResult<Vec<Bytes>> {
-            unimplemented!("Unimplemented")
-        }
-
-        // Returns a vector of serialized block headers
-        async fn fetch_block_headers(
-            &self,
-            _peer: AuthorityIndex,
-            _block_refs: Vec<BlockRef>,
-            _highest_accepted_rounds: Vec<Round>,
-            _timeout: Duration,
-        ) -> ConsensusResult<Vec<Bytes>> {
-            unimplemented!();
-        }
-
-        async fn fetch_commits(
-            &self,
-            _peer: AuthorityIndex,
-            _commit_range: CommitRange,
-            _timeout: Duration,
-        ) -> ConsensusResult<(Vec<Bytes>, Vec<Bytes>)> {
-            unimplemented!("Unimplemented")
-        }
-
-        async fn fetch_latest_block_headers(
-            &self,
-            _peer: AuthorityIndex,
-            _authorities: Vec<AuthorityIndex>,
-            _timeout: Duration,
-        ) -> ConsensusResult<Vec<Bytes>> {
-            unimplemented!("Unimplemented")
-        }
-
-        async fn fetch_commits_and_transactions(
-            &self,
-            _peer: AuthorityIndex,
-            _commit_range: CommitRange,
-            _timeout: Duration,
-        ) -> ConsensusResult<FetchedCommitsAndTransactions> {
-            unimplemented!("Unimplemented")
-        }
-    }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn multiple_leader_timeouts() {

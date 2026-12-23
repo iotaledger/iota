@@ -577,3 +577,40 @@ async fn an_epochs_read_finds_only_that_epochs_execution_records() {
     );
     assert_eq!(historic.bucket_walks(), before);
 }
+
+/// A read since an epoch finds the execution records of that epoch and later
+/// ones without walking every bucket. Only debug builds read the earlier
+/// bucket, for the transaction that is not found, and find no record there.
+#[tokio::test]
+async fn read_since_epoch_finds_execution_records_of_that_epoch_and_later_ones() {
+    let dir = iota_common::tempdir();
+    let (_perpetual, _historic_objects, historic, _epoch_markers) =
+        AuthorityPerpetualTables::open_with_historic_objects(dir.path(), None).unwrap();
+    write_executed_transaction(&historic, 1);
+    let (in_two, in_two_effects) = write_executed_transaction(&historic, 2);
+    let (in_three, in_three_effects) = write_executed_transaction(&historic, 3);
+    let digests = [in_two, in_three, TransactionDigest::random()];
+
+    let before = historic.bucket_walks();
+    assert_eq!(
+        historic
+            .multi_get_executed_effects_digests_since_epoch(2, &digests)
+            .unwrap(),
+        vec![Some(in_two_effects), Some(in_three_effects), None]
+    );
+    assert_eq!(historic.bucket_walks(), before);
+}
+
+/// In debug builds, a read since an epoch panics for a transaction executed
+/// in an earlier epoch, which release builds report as not executed.
+#[cfg(debug_assertions)]
+#[tokio::test]
+#[should_panic(expected = "but was executed in epoch 1")]
+async fn read_since_epoch_of_transaction_executed_earlier_panics() {
+    let dir = iota_common::tempdir();
+    let (_perpetual, _historic_objects, historic, _epoch_markers) =
+        AuthorityPerpetualTables::open_with_historic_objects(dir.path(), None).unwrap();
+    let (in_one, _) = write_executed_transaction(&historic, 1);
+
+    let _ = historic.multi_get_executed_effects_digests_since_epoch(2, &[in_one]);
+}

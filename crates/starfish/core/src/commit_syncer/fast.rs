@@ -34,7 +34,7 @@ use crate::{
     commit_syncer::{
         CommitSyncType, CommitSyncerHandle, FAST_FETCH_ATTEMPT_MULTIPLIER, FetchedCommits, Inner,
         fetch_loop as shared_fetch_loop, handle_fetch_join_error, requeue_partial_range,
-        schedule_commit_ranges, try_start_fetches as shared_try_start_fetches,
+        schedule_commit_ranges, shortfall_factor, try_start_fetches as shared_try_start_fetches,
         verify_fetched_headers, verify_transactions_commitments,
     },
     commit_vote_monitor::CommitVoteMonitor,
@@ -55,7 +55,8 @@ use crate::{
 pub(crate) const FETCH_HEADERS_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Demotes `authority` for subsequent header chunks after it failed to serve
-/// one, whether it errored, timed out, or returned headers that did not verify.
+/// one, whether it errored, timed out, returned no header, or returned headers
+/// that did not verify.
 fn record_headers_for_reinitialization_failure<C: NetworkClient>(
     inner: &Inner<C>,
     failed_authorities: &mut BTreeSet<AuthorityIndex>,
@@ -907,7 +908,7 @@ impl<C: NetworkClient> FastCommitSyncer<C> {
         let mut all_headers = Vec::new();
         let mut failed_authorities = BTreeSet::new();
         for chunk in block_refs.chunks(max_headers_per_fetch) {
-            let chunk_refs: Vec<_> = chunk.to_vec();
+            let mut missing_refs: Vec<_> = chunk.to_vec();
 
             // Reordered per chunk rather than once, so a peer that stalls on one
             // chunk is demoted for the rest instead of costing the full timeout
@@ -930,15 +931,15 @@ impl<C: NetworkClient> FastCommitSyncer<C> {
                 &failed_authorities,
             );
 
-            // Try fetching from different authorities until successful
-            let mut fetched = false;
+            // Ask one authority after another, each only for the headers still
+            // missing, until the chunk is complete.
             for &authority in &chunk_authorities {
                 let started = Instant::now();
                 match tokio::time::timeout(
                     FETCH_HEADERS_TIMEOUT,
                     inner.network_client.fetch_block_headers(
                         authority,
-                        chunk_refs.clone(),
+                        missing_refs.clone(),
                         vec![],
                         FETCH_HEADERS_TIMEOUT,
                     ),
@@ -946,23 +947,49 @@ impl<C: NetworkClient> FastCommitSyncer<C> {
                 .await
                 {
                     Ok(Ok(serialized_headers)) => {
-                        // Verify headers match requested refs
-                        match verify_fetched_headers(authority, &chunk_refs, serialized_headers) {
+                        // Verify the headers are among the requested refs
+                        match verify_fetched_headers(authority, &missing_refs, serialized_headers) {
+                            Ok(headers) if headers.is_empty() => {
+                                record_headers_for_reinitialization_failure(
+                                    &inner,
+                                    &mut failed_authorities,
+                                    authority,
+                                );
+                                warn!(
+                                    "[{}] Authority {} returned none of {} headers",
+                                    inner.sync_type.as_str(),
+                                    authority,
+                                    missing_refs.len()
+                                );
+                            }
                             Ok(headers) => {
+                                // The latency grows with the share of headers left
+                                // out, up to the latency a failure records.
                                 inner.context.peer_responsiveness.record_success(
                                     DataSource::FastCommitSyncer,
                                     authority,
-                                    started.elapsed(),
+                                    started
+                                        .elapsed()
+                                        .mul_f64(shortfall_factor(
+                                            missing_refs.len(),
+                                            headers.len(),
+                                        ))
+                                        .min(FETCH_HEADERS_TIMEOUT),
                                 );
                                 info!(
-                                    "[{}] Fetched {} headers from authority {}",
+                                    "[{}] Fetched {} of {} headers from authority {}",
                                     inner.sync_type.as_str(),
                                     headers.len(),
+                                    missing_refs.len(),
                                     authority
                                 );
+                                let fetched_refs: BTreeSet<_> =
+                                    headers.iter().map(|header| header.reference()).collect();
+                                missing_refs.retain(|block_ref| !fetched_refs.contains(block_ref));
                                 all_headers.extend(headers);
-                                fetched = true;
-                                break;
+                                if missing_refs.is_empty() {
+                                    break;
+                                }
                             }
                             Err(e) => {
                                 inner.misbehavior_store.record_fault(&e, None, [authority]);
@@ -1009,9 +1036,9 @@ impl<C: NetworkClient> FastCommitSyncer<C> {
                 }
             }
 
-            if !fetched {
+            if !missing_refs.is_empty() {
                 return Err(ConsensusError::FailedToFetchBlockHeaders {
-                    num_requested: chunk_refs.len(),
+                    num_missing: missing_refs.len(),
                 });
             }
         }
@@ -1166,7 +1193,7 @@ mod tests {
             commit_syncer::{
                 CommitSyncType, Inner,
                 fast::{FastCommitSyncer, FastSyncOutput},
-                tests::FakeNetworkClient,
+                tests::{FakeNetworkClient, assert_unprovable_faults},
             },
             commit_vote_monitor::CommitVoteMonitor,
             context::Context,
@@ -1638,19 +1665,6 @@ mod tests {
             (err, inner)
         }
 
-        /// Asserts the peers' unprovable fault counts and that no provable
-        /// fault was recorded.
-        fn assert_unprovable_faults(inner: &Inner<FakeNetworkClient>, expected: Vec<u64>) {
-            assert_eq!(
-                inner.misbehavior_store.in_memory_faulty_blocks_unprovable(),
-                expected
-            );
-            assert_eq!(
-                inner.misbehavior_store.in_memory_faulty_blocks_provable(),
-                vec![0; 4]
-            );
-        }
-
         /// An entry referencing a transaction no commit in the range commits
         /// to is charged to the serving peer.
         #[tokio::test]
@@ -1822,22 +1836,41 @@ mod tests {
     /// reinitialization header fetch. `fetch_loop` is driven through the fast
     /// syncer because that is the flavour `FakeNetworkClient` serves.
     mod peer_selection_by_commit_votes {
-        use std::{sync::Arc, time::Duration};
+        use std::{
+            collections::{BTreeMap, BTreeSet},
+            sync::Arc,
+            time::Duration,
+        };
 
+        use rstest::rstest;
         use starfish_config::AuthorityIndex;
 
         use super::fetch_once::make_inner;
         use crate::{
             block_header::{BlockHeaderDigest, BlockRef, TestBlockHeader, VerifiedBlockHeader},
             commit::{CommitDigest, CommitRef, TrustedCommit},
-            commit_syncer::{fast::FastCommitSyncer, fetch_loop, tests::FakeNetworkClient},
+            commit_syncer::{
+                fast::{FETCH_HEADERS_TIMEOUT, FastCommitSyncer},
+                fetch_loop,
+                tests::FakeNetworkClient,
+            },
             context::Context,
             dag_state::DataSource,
         };
 
-        /// Drives one pass of `fetch_loop` over a committee where no peer can
-        /// serve, and reports the order peers were asked in.
-        async fn asked_peers(enabled: bool, voters: &[u8]) -> Vec<AuthorityIndex> {
+        /// Runs `fetch_loop` for one second over a committee where no peer can
+        /// serve and peer 3 voted for the end of the range, and checks the
+        /// first three peers asked. With the flag on, the voter leads and the
+        /// peers without a vote still follow rather than being dropped; with it
+        /// off, the votes are ignored and the plain order is kept.
+        #[rstest]
+        #[case::enabled(true, [3, 1, 2])]
+        #[case::disabled(false, [1, 2, 3])]
+        #[tokio::test(start_paused = true)]
+        async fn voters_are_asked_first_when_enabled(
+            #[case] enabled: bool,
+            #[case] expected: [u8; 3],
+        ) {
             let (mut context, _) = Context::new_for_test(4);
             context
                 .parameters
@@ -1848,15 +1881,13 @@ mod tests {
             // trying peers, exposing the full selection order.
             let network_client = Arc::new(FakeNetworkClient::default());
             let inner = make_inner(context, network_client.clone());
-            for voter in voters {
-                inner
-                    .commit_vote_monitor
-                    .observe_block(&VerifiedBlockHeader::new_for_test(
-                        TestBlockHeader::new(3, *voter)
-                            .set_commit_votes(vec![CommitRef::new(2, CommitDigest::MIN)])
-                            .build(),
-                    ));
-            }
+            inner
+                .commit_vote_monitor
+                .observe_block(&VerifiedBlockHeader::new_for_test(
+                    TestBlockHeader::new(3, 3)
+                        .set_commit_votes(vec![CommitRef::new(2, CommitDigest::MIN)])
+                        .build(),
+                ));
 
             let _ = tokio::time::timeout(
                 Duration::from_secs(1),
@@ -1865,41 +1896,12 @@ mod tests {
             .await;
 
             let asked = network_client.requested_peers.lock().clone();
-            asked.into_iter().take(3).collect()
-        }
-
-        /// A peer that voted for the end of the range leads, and the peers
-        /// without a vote still follow rather than being dropped.
-        #[tokio::test(start_paused = true)]
-        async fn voters_are_asked_first() {
-            let asked = asked_peers(true, &[3]).await;
-            assert_eq!(
-                asked,
-                vec![
-                    AuthorityIndex::new_for_test(3),
-                    AuthorityIndex::new_for_test(1),
-                    AuthorityIndex::new_for_test(2),
-                ]
-            );
-        }
-
-        /// With the flag off the votes are ignored, restoring the plain order.
-        #[tokio::test(start_paused = true)]
-        async fn disabled_ignores_commit_votes() {
-            let asked = asked_peers(false, &[3]).await;
-            assert_eq!(
-                asked,
-                vec![
-                    AuthorityIndex::new_for_test(1),
-                    AuthorityIndex::new_for_test(2),
-                    AuthorityIndex::new_for_test(3),
-                ]
-            );
+            assert_eq!(asked[..3], expected.map(AuthorityIndex::new_for_test));
         }
 
         /// The reinitialization header fetch asks a peer that voted for the
         /// last commit first, even when the responsiveness ranking prefers the
-        /// peers without a vote.
+        /// peers without a vote, and records an empty answer as a failure.
         #[tokio::test(start_paused = true)]
         async fn reinitialization_asks_voters_first() {
             let (mut context, _) = Context::new_for_test(4);
@@ -1912,8 +1914,8 @@ mod tests {
                     Duration::from_millis(1),
                 );
             }
-            // An empty answer never matches the requested header, so every
-            // peer is asked in turn.
+            // An empty answer leaves the header missing, so every peer is asked
+            // in turn.
             let network_client = Arc::new(FakeNetworkClient {
                 block_headers: Some(vec![]),
                 ..Default::default()
@@ -1946,6 +1948,13 @@ mod tests {
             let asked = network_client.requested_header_peers.lock().clone();
             assert_eq!(asked.len(), 3);
             assert_eq!(asked[0], AuthorityIndex::new_for_test(3));
+            assert_eq!(
+                context.peer_responsiveness.effective_latency_ms(
+                    DataSource::FastCommitSyncer,
+                    AuthorityIndex::new_for_test(3)
+                ),
+                Some(FETCH_HEADERS_TIMEOUT.as_millis() as f64)
+            );
         }
 
         /// A voter that fails one chunk of the reinitialization header fetch
@@ -2003,6 +2012,85 @@ mod tests {
                     AuthorityIndex::new_for_test(1),
                     AuthorityIndex::new_for_test(1),
                 ]
+            );
+        }
+
+        /// A voter that returns part of a chunk keeps the headers it returned
+        /// and its voters-first place for the next chunk, and the next peer is
+        /// asked only for the headers it left out.
+        #[tokio::test(start_paused = true)]
+        async fn reinitialization_asks_the_next_peer_only_for_missing_headers() {
+            let (mut context, _) = Context::new_for_test(4);
+            context.parameters.max_headers_per_commit_sync_fetch = 2;
+            let context = Arc::new(context);
+            let headers: Vec<_> = (0..3)
+                .map(|author| {
+                    VerifiedBlockHeader::new_for_test(TestBlockHeader::new(1, author).build())
+                })
+                .collect();
+            let block_refs: Vec<_> = headers.iter().map(|header| header.reference()).collect();
+            let voter = AuthorityIndex::new_for_test(3);
+            let network_client = Arc::new(FakeNetworkClient {
+                stored_block_headers: headers
+                    .iter()
+                    .map(|header| (header.reference(), header.serialized().clone()))
+                    .collect(),
+                missing_headers_by_peer: BTreeMap::from([(voter, BTreeSet::from([block_refs[0]]))]),
+                ..Default::default()
+            });
+            let inner = make_inner(context.clone(), network_client.clone());
+            {
+                let mut dag_state = inner.dag_state.write();
+                dag_state.add_commit(TrustedCommit::new_for_test(
+                    1,
+                    CommitDigest::MIN,
+                    0,
+                    block_refs[0],
+                    block_refs.clone(),
+                    vec![],
+                ));
+                dag_state.flush();
+            }
+            inner
+                .commit_vote_monitor
+                .observe_block(&VerifiedBlockHeader::new_for_test(
+                    TestBlockHeader::new(3, 3)
+                        .set_commit_votes(vec![CommitRef::new(1, CommitDigest::MIN)])
+                        .build(),
+                ));
+
+            let fetched = FastCommitSyncer::fetch_headers_for_reinitialization(inner)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                fetched
+                    .iter()
+                    .map(|header| header.reference())
+                    .collect::<BTreeSet<_>>(),
+                block_refs.iter().copied().collect::<BTreeSet<_>>()
+            );
+            assert_eq!(
+                *network_client.requested_header_peers.lock(),
+                vec![voter, AuthorityIndex::new_for_test(1), voter]
+            );
+            assert_eq!(
+                *network_client.requested_header_refs.lock(),
+                vec![
+                    vec![block_refs[0], block_refs[1]],
+                    vec![block_refs[0]],
+                    vec![block_refs[2]],
+                ]
+            );
+            // Answers arrive at once, so only a recorded failure could lift the
+            // voter above 1 s.
+            let latency = context
+                .peer_responsiveness
+                .effective_latency_ms(DataSource::FastCommitSyncer, voter)
+                .expect("the voter's answers are recorded");
+            assert!(
+                latency < 1_000.0,
+                "a partial answer must count as a success, got {latency}"
             );
         }
     }

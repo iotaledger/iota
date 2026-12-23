@@ -29,10 +29,11 @@ use iota_types::{
         MoveAuthenticatorsForExecution, authenticator_function_ref_v1_from_dynamic_field_object,
         derive_authenticator_function_ref_v1_dynamic_field_id, extract_auth_fun_refs,
     },
+    attestation::GasOwnerPays,
     auth_context::AuthContextData,
     base_types::VersionNumber,
     committee::EpochId,
-    error::{ExecutionError, ExecutionErrorKind, IotaError, IotaResult},
+    error::{ExecutionError, IotaError, IotaResult},
     executable_transaction::VerifiedExecutableTransaction,
     execution::SharedInput,
     gas::IotaGasStatus,
@@ -89,11 +90,31 @@ pub struct ExecutionSandboxState {
     /// Status from executing this locally in `execute_transaction_to_effects`
     #[serde(skip)]
     pub local_exec_status: Option<Result<(), ExecutionError>>,
+    /// Whether a Move authentication failed when executing this locally under
+    /// validator attestation, so that who pays for it, which the judge's
+    /// verdict answers on chain, is replay's guess; see `gas_owner_pays`.
+    #[serde(skip)]
+    pub local_exec_guessed_gas_owner_pays: bool,
 }
 
 impl ExecutionSandboxState {
+    /// Fails with `EffectsForked` when the local effects differ from those on
+    /// chain, or with `TransactionNotSupported` when they differ after replay
+    /// guessed who pays for a failed Move authentication.
     pub fn check_effects(&self) -> Result<(), ReplayEngineError> {
         if self.transaction_info.effects != self.local_exec_effects {
+            // TODO(https://github.com/iotaledger/iota/issues/14066): remove this
+            // branch and `local_exec_guessed_gas_owner_pays` once
+            // `gas_owner_pays` reads the certified record.
+            if self.local_exec_guessed_gas_owner_pays {
+                return Err(ReplayEngineError::TransactionNotSupported {
+                    digest: self.transaction_info.tx_digest,
+                    reason: "the Move authentication failed, and who pays for it depends on the \
+                             judge's verdict certified in the checkpoint summary, which replay \
+                             does not read"
+                        .to_string(),
+                });
+            }
             error!("Replay tool forked {}", self.transaction_info.tx_digest);
             let diff = self.diff_effects();
             println!("{diff}");
@@ -788,6 +809,7 @@ impl LocalExec {
 
         let move_authenticators = tx_info.sender_signed_data.move_authenticators();
 
+        let mut guessed_gas_owner_pays = false;
         let (inner_store, gas_status, effects, _timings, result) = if move_authenticators.is_empty()
         {
             // Standard path: no MoveAuthenticator
@@ -885,9 +907,7 @@ impl LocalExec {
                 sponsor_authenticator_function_ref,
             };
 
-            // The authentication error only feeds the validator's attestation
-            // verdict; replay must reproduce effects regardless, so drop it.
-            let (inner_store, gas_status, effects, timings, result, _authentication_error) =
+            let (inner_store, gas_status, effects, timings, result, authentication_error) =
                 executor.authenticate_then_execute_transaction_to_effects(
                     &self,
                     protocol_config,
@@ -908,6 +928,8 @@ impl LocalExec {
                     auth_context_data,
                     &mut None,
                 );
+            guessed_gas_owner_pays =
+                protocol_config.enable_validator_attestation() && authentication_error.is_some();
 
             (inner_store, gas_status, effects, timings, result)
         };
@@ -936,6 +958,7 @@ impl LocalExec {
             local_exec_temporary_store: Some(inner_store),
             local_exec_effects: effects,
             local_exec_status: Some(result),
+            local_exec_guessed_gas_owner_pays: guessed_gas_owner_pays,
         })
     }
 
@@ -1060,6 +1083,7 @@ impl LocalExec {
 
         let move_authenticators = sender_signed_data.move_authenticators();
 
+        let mut guessed_gas_owner_pays = false;
         let (_, _, effects, _timings, exec_res) = if move_authenticators.is_empty() {
             // Standard path: no MoveAuthenticator
             let mut input_objects = store.read_input_objects_for_transaction(
@@ -1220,9 +1244,7 @@ impl LocalExec {
                 sponsor_authenticator_function_ref,
             };
 
-            // The authentication error only feeds the validator's attestation
-            // verdict; replay must reproduce effects regardless, so drop it.
-            let (inner_store, gas_status, effects, timings, exec_res, _authentication_error) =
+            let (inner_store, gas_status, effects, timings, exec_res, authentication_error) =
                 executor.authenticate_then_execute_transaction_to_effects(
                     &store,
                     &protocol_config,
@@ -1243,6 +1265,8 @@ impl LocalExec {
                     auth_context_data,
                     &mut None,
                 );
+            guessed_gas_owner_pays =
+                protocol_config.enable_validator_attestation() && authentication_error.is_some();
 
             (inner_store, gas_status, effects, timings, exec_res)
         };
@@ -1256,6 +1280,7 @@ impl LocalExec {
             local_exec_temporary_store: None, // We dont capture it for cert exec run
             local_exec_effects: effects,
             local_exec_status: Some(exec_res),
+            local_exec_guessed_gas_owner_pays: guessed_gas_owner_pays,
         })
     }
 
@@ -2276,18 +2301,20 @@ fn load_authenticator_function_ref(
 /// answers it. Replay has no judge and no certified record. In an epoch with
 /// validator attestation, every user transaction was attested, and the gas
 /// owner paid unless the judge found the attestor at fault or could not
-/// decide. Replay assumes it paid, so only those two cases replay wrongly.
-fn gas_owner_pays(
-    protocol_config: &ProtocolConfig,
-) -> Option<&'static dyn Fn(&ExecutionErrorKind) -> bool> {
-    fn always_pays(_: &ExecutionErrorKind) -> bool {
-        true
-    }
-
-    // TODO: read the certified record from the checkpoint summary.
+/// decide, and under `charge_gas_owner_for_judge_rerun` also paid for the
+/// judge's re-run when it passed. Replay assumes it paid, for no re-run, so
+/// only those three cases replay wrongly. Replay counts every failed Move
+/// authentication under attestation as a guess, so that
+/// [`ExecutionSandboxState::check_effects`] does not report such a case as a
+/// fork.
+fn gas_owner_pays(protocol_config: &ProtocolConfig) -> Option<GasOwnerPays> {
+    // TODO(https://github.com/iotaledger/iota/issues/14066): read the certified
+    // record from the checkpoint summary.
     protocol_config
         .enable_validator_attestation()
-        .then_some(&always_pays)
+        .then_some(GasOwnerPays::Yes {
+            rerun_computation_units: 0,
+        })
 }
 
 // <---------------------  Implement necessary traits for LocalExec to work with
@@ -2587,7 +2614,34 @@ fn parse_denied_error_string(error: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_denied_error_string;
+    use iota_protocol_config::ProtocolConfig;
+    use iota_types::attestation::GasOwnerPays;
+
+    use super::{gas_owner_pays, parse_denied_error_string};
+
+    /// With validator attestation, replay guesses that the gas owner pays for
+    /// a failed Move authentication, for no re-run.
+    #[test]
+    fn under_attestation_replay_guesses_the_gas_owner_pays() {
+        let config = ProtocolConfig::get_for_max_version_UNSAFE();
+        assert!(config.enable_validator_attestation());
+        assert_eq!(
+            gas_owner_pays(&config),
+            Some(GasOwnerPays::Yes {
+                rerun_computation_units: 0
+            })
+        );
+    }
+
+    /// Without validator attestation, the engine decides who pays and replay
+    /// guesses nothing.
+    #[test]
+    fn without_attestation_replay_does_not_answer_who_pays() {
+        let mut config = ProtocolConfig::get_for_max_version_UNSAFE();
+        config.set_enable_validator_attestation_for_testing(false);
+        assert!(gas_owner_pays(&config).is_none());
+    }
+
     #[test]
     fn test_regex_regulated_coin_errors() {
         let test_bank = vec![

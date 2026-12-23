@@ -1,0 +1,70 @@
+---
+description: 'Why attaching a public key to a SmartAccount needs a key proof, what the key holder signs, and why the proof names the network, the account and a nonce.'
+tags:
+  - explanation
+  - move-sc
+  - move-vm
+  - account-abstraction
+---
+
+# Key Proof
+
+import SmartAccountAvailability from '../../../../_snippets/developer/move/smart-account.mdx';
+
+<SmartAccountAvailability />
+
+A **key proof** is the key holder's approval to attach their public key to a [`SmartAccount`](./overview.mdx). It is a signature by the key, made as an IOTA personal message, over a short text that names where the key goes. Three functions take one, next to the key they attach:
+
+| Function | The proof approves |
+| --- | --- |
+| [`smart_account_builtin_authenticator::builder_v1`](../../../references/framework/devnet/iota/smart_account_builtin_authenticator.mdx#iota_smart_account_builtin_authenticator_builder_v1) | a new account, created by the transaction's sender |
+| [`smart_account_builtin_authenticator::rotate_public_key`](../../../references/framework/devnet/iota/smart_account_builtin_authenticator.mdx#iota_smart_account_builtin_authenticator_rotate_public_key) | replacing the key of an existing account |
+| [`smart_account_builtin_authenticator::rotate_to_builtin_authenticator_v1`](../../../references/framework/devnet/iota/smart_account_builtin_authenticator.mdx#iota_smart_account_builtin_authenticator_rotate_to_builtin_authenticator_v1) | attaching a key to an existing account that uses a custom authenticator |
+
+A [`ClaimAccount`](./claim-account.mdx) transaction needs no key proof: the key signs the claim itself.
+
+## Why a Key Needs Its Holder's Approval
+
+A public key is public. Without a proof, anyone could attach someone else's key to an account they create. The account would be useless to its creator, since only the key holder can sign for it, but it would still be among the [accounts of the key](./overview.mdx#finding-the-accounts-of-a-key) that nodes return: the holder's wallet would list an account they never asked for. The proof rules that out: every key on a `SmartAccount` was put there with its holder's signature.
+
+## What the Key Holder Signs
+
+The key holder signs this text, written by the Rust SDK function `key_proof_message_v1` in the `key_proof` module of `iota-sdk-types`. The values here are an example:
+
+```text
+check: 0x2::smart_account_builtin_authenticator::verify_key_proof
+network: 2304aa976b1765b020886e8b5c7369e169bc779154b9c3efb4dd15c6039c0679
+account: 0xf9e4f7f66304ca332d20636b5358b0b9297afbc7428bc107fc5dbc64fb204125
+new account: true
+nonce: dbf7a1f60789ef83fe154a99c04c583785f44a74760105e17a8e7338c77c6cd1
+valid until epoch: 730
+```
+
+The text is signed as an IOTA personal message, the same kind of signature that wallets already produce when they sign a message for a dApp. Because it is text, a wallet that shows personal messages as text shows the key holder the network, the account and the expiry they approve.
+
+The Move function that checks a proof reads the network and the nonce from the transaction it runs in, and takes the account from the transaction's sender for a new account or from the account object otherwise. It writes the same text through a native that calls the same SDK function, with the `valid until epoch` passed next to the proof, and checks the signature against the key being attached. A proof made for another network, another account or another transaction produces a different text, and its signature does not match: the function aborts with `EInvalidKeyProof`. A proof used after its `valid until epoch` aborts with `EKeyProofExpired`.
+
+## What Each Line Is For
+
+- **`check`** names the function that checks the proof, at the framework address `0x2`. It ties the signature to this check.
+- **`network`** is the chain identifier, the digest of the network's genesis checkpoint. A proof made for Devnet does not work on any other network.
+- **`account`** is the account the key goes to. For a new account its address is not known before the transaction runs, so the line names the transaction's sender instead, and `new account` says so.
+- **`new account`** is `true` only for `builder_v1`. It keeps a proof for a new account and a proof for an existing one from ever having the same text.
+- **`nonce`** identifies one transaction. It is the hash of the transaction's first gas coin, as the transaction lists it: object ID, version and digest. Only one executed transaction can spend that coin version, so the proof works in that transaction and in no later one.
+- **`valid until epoch`** is the last epoch in which the proof is accepted. It limits how long a signed proof that was never sent stays usable.
+
+## Why a Proof Cannot Be Signed Ahead of Time
+
+The nonce comes from the gas coin, so the key holder can sign only after the gas coin is chosen, by the sender or, in a sponsored transaction, by the sponsor. If that coin is spent by any other transaction first, the proof stops working and the key holder signs again. A key that lives in a wallet that is offline, or that has to sign long before the transaction is built, cannot produce a key proof.
+
+The gas budget, on the other hand, is not part of the nonce. A transaction can be [simulated](../../how-tos/smart-account/set-gas-budget.mdx) and its budget changed after the key holder signed, as long as the gas coin stays the same. A simulation must use that coin too: a simulation with another coin, or with none, reads another nonce, and the proof check fails in it.
+
+## Keys That Cannot Sign a Proof
+
+The proof is checked for Ed25519, Secp256k1, Secp256r1 and passkey keys. A MultiSig committee has no single key to sign a personal message with, so a MultiSig key is refused as a proof signer: a `SmartAccount` gets a MultiSig key only by [claiming](./claim-account.mdx) the committee's address.
+
+## One Proof, One Transaction
+
+Within its transaction a proof is accepted by every check for the same account, so a transaction can, for example, create several accounts for the same key with one proof from that key. In any other transaction it fails.
+
+To build and sign a proof, see [Create a SmartAccount with a Public Key](../../how-tos/smart-account/create-smart-account.mdx). The exact format of the text is in the [reference](../../references/smart-account.mdx#key-proof-message).

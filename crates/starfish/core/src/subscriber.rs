@@ -586,6 +586,55 @@ mod test {
         VerifiedBlockHeader::new_for_test(TestBlockHeader::new(round, peer.value() as u8).build())
     }
 
+    /// A subscriber on `service` whose bundles are all rejected for solid
+    /// commit lag. Commits led at rounds 1 to 12 with nothing solid put the
+    /// lag at 12 rounds, over the threshold of 10. The peer's latest header
+    /// is at round 7.
+    fn solid_commit_lag_fixture(service: TestService) -> Fixture {
+        let (context, _keys) = Context::new_for_test(4);
+        let context = Arc::new(context.with_parameters(Parameters {
+            solid_commit_lag_threshold: 10,
+            ..Default::default()
+        }));
+        let service = TestService {
+            block_bundle_outcome: BlockBundleOutcome::RejectedSolidCommitLag,
+            ..service
+        };
+        let f = fixture(context, service, StreamMode::BufferedOnceThenOpen);
+        let mut dag_state = f.dag_state.write();
+        for index in 1..=12 {
+            let leader = BlockRef::new(
+                index,
+                AuthorityIndex::new_for_test(0),
+                BlockHeaderDigest::MIN,
+            );
+            dag_state.add_commit(TrustedCommit::new_for_test(
+                index,
+                CommitDigest::MIN,
+                0,
+                leader,
+                vec![],
+                vec![],
+            ));
+        }
+        dag_state.accept_block_headers(vec![header_for(f.peer, 7)], DataSource::BlockBundleStream);
+        drop(dag_state);
+        f
+    }
+
+    /// Makes the commit led at round 12 the last solid one, which clears the
+    /// solid commit lag of `solid_commit_lag_fixture`.
+    fn clear_solid_commit_lag(dag_state: &RwLock<DagState>) {
+        dag_state.write().update_last_solid_subdag_base(SubDagBase {
+            leader: BlockRef::new(12, AuthorityIndex::new_for_test(0), BlockHeaderDigest::MIN),
+            headers: vec![],
+            committed_header_refs: vec![],
+            timestamp_ms: 0,
+            commit_ref: CommitRef::new(12, CommitDigest::MIN),
+            reputation_scores_desc: vec![],
+        });
+    }
+
     #[tokio::test]
     async fn unsubscribe_clears_streaming_block_latency() {
         let f = fixture(test_context(4), TestService::new(), StreamMode::Pending);
@@ -612,32 +661,22 @@ mod test {
         f.dag_state
             .write()
             .accept_block_headers(vec![header_for(f.peer, 7)], DataSource::BlockBundleStream);
-        wait_for_subscription_attempts(&f.network_client, 2).await;
+        // Each stream ends after 10 bundles and reconnects at once, so attempt
+        // 11 follows at least 100 handled bundles.
+        wait_for_subscription_attempts(&f.network_client, 11).await;
+        f.subscriber.stop();
 
-        // Wait for enough block bundles received.
-        for _ in 0..10 {
-            sleep(Duration::from_secs(1)).await;
-            let service = f.authority_service.lock();
-            if service.handle_subscribed_block_bundle.len() >= 100 {
-                break;
-            }
-        }
-
-        // Even if the stream ends after 10 blocks, the subscriber should retry and get
-        // enough blocks eventually.
         let service = f.authority_service.lock();
         assert!(service.handle_subscribed_block_bundle.len() >= 100);
-        for (p, block) in service.handle_subscribed_block_bundle.iter() {
-            assert_eq!(*p, f.peer);
-            assert_eq!(*block, test_bundle());
+        for (peer, bundle) in &service.handle_subscribed_block_bundle {
+            assert_eq!(*peer, f.peer);
+            assert_eq!(*bundle, test_bundle());
         }
         let rounds = f.network_client.last_received_rounds();
         assert!(
-            rounds.len() > 1 && rounds[1..].iter().all(|round| *round == 7),
+            rounds[1..].iter().all(|round| *round == 7),
             "reconnects should resume from the peer's latest header: {rounds:?}"
         );
-        drop(service);
-        f.subscriber.stop();
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -752,37 +791,7 @@ mod test {
     /// the peer.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn subscriber_resubscribes_when_solid_commit_lag_clears() {
-        let (context, _keys) = Context::new_for_test(4);
-        let context = Arc::new(context.with_parameters(Parameters {
-            solid_commit_lag_threshold: 10,
-            ..Default::default()
-        }));
-        let service = TestService {
-            block_bundle_outcome: BlockBundleOutcome::RejectedSolidCommitLag,
-            ..TestService::new()
-        };
-        let f = fixture(context, service, StreamMode::BufferedOnceThenOpen);
-        // Commits led at rounds 1 to 12 with nothing solid put the lag at 12
-        // rounds, over the threshold.
-        {
-            let mut dag_state = f.dag_state.write();
-            for index in 1..=12 {
-                dag_state.add_commit(TrustedCommit::new_for_test(
-                    index,
-                    CommitDigest::MIN,
-                    0,
-                    BlockRef::new(
-                        index,
-                        AuthorityIndex::new_for_test(0),
-                        BlockHeaderDigest::MIN,
-                    ),
-                    vec![],
-                    vec![],
-                ));
-            }
-            dag_state
-                .accept_block_headers(vec![header_for(f.peer, 7)], DataSource::BlockBundleStream);
-        }
+        let f = solid_commit_lag_fixture(TestService::new());
         f.subscriber.subscribe(f.peer);
         wait_for_subscription_attempts(&f.network_client, 1).await;
 
@@ -798,16 +807,7 @@ mod test {
         );
         assert_eq!(f.network_client.last_received_rounds(), vec![7]);
 
-        f.dag_state
-            .write()
-            .update_last_solid_subdag_base(SubDagBase {
-                leader: BlockRef::new(12, AuthorityIndex::new_for_test(0), BlockHeaderDigest::MIN),
-                headers: vec![],
-                committed_header_refs: vec![],
-                timestamp_ms: 0,
-                commit_ref: CommitRef::new(12, CommitDigest::MIN),
-                reputation_scores_desc: vec![],
-            });
+        clear_solid_commit_lag(&f.dag_state);
         wait_for_subscription_attempts(&f.network_client, 2).await;
         assert_eq!(f.network_client.last_received_rounds(), vec![7, 7]);
         f.subscriber.stop();
@@ -818,36 +818,8 @@ mod test {
     /// requested again.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn subscriber_resubscribes_after_far_future_drop_once_solid_commit_lag_clears() {
-        let (context, _keys) = Context::new_for_test(4);
-        let context = Arc::new(context.with_parameters(Parameters {
-            solid_commit_lag_threshold: 10,
-            ..Default::default()
-        }));
         let (service, gate) = TestService::with_bundle_handler_gate();
-        let service = TestService {
-            block_bundle_outcome: BlockBundleOutcome::RejectedSolidCommitLag,
-            ..service
-        };
-        let f = fixture(context, service, StreamMode::BufferedOnceThenOpen);
-        {
-            let mut dag_state = f.dag_state.write();
-            for index in 1..=12 {
-                dag_state.add_commit(TrustedCommit::new_for_test(
-                    index,
-                    CommitDigest::MIN,
-                    0,
-                    BlockRef::new(
-                        index,
-                        AuthorityIndex::new_for_test(0),
-                        BlockHeaderDigest::MIN,
-                    ),
-                    vec![],
-                    vec![],
-                ));
-            }
-            dag_state
-                .accept_block_headers(vec![header_for(f.peer, 7)], DataSource::BlockBundleStream);
-        }
+        let f = solid_commit_lag_fixture(service);
         f.subscriber.subscribe(f.peer);
 
         for _ in 0..9 {
@@ -857,16 +829,7 @@ mod test {
         // The lag clears while the last bundle is in flight, and that bundle's
         // block is dropped as far-future.
         gate.started.notified().await;
-        f.dag_state
-            .write()
-            .update_last_solid_subdag_base(SubDagBase {
-                leader: BlockRef::new(12, AuthorityIndex::new_for_test(0), BlockHeaderDigest::MIN),
-                headers: vec![],
-                committed_header_refs: vec![],
-                timestamp_ms: 0,
-                commit_ref: CommitRef::new(12, CommitDigest::MIN),
-                reputation_scores_desc: vec![],
-            });
+        clear_solid_commit_lag(&f.dag_state);
         f.authority_service.lock().block_bundle_outcome = BlockBundleOutcome::DroppedFarFuture;
         gate.release.notify_one();
 

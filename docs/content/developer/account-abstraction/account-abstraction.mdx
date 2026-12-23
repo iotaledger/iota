@@ -1,0 +1,34 @@
+---
+description: "Account Abstraction in IOTA: overview and how-to guides for Move and the IOTA SDKs"
+tags:
+  - move-sc
+  - move-vm
+  - account-abstraction
+---
+
+# Account Abstraction
+
+import AccountAbstraction from '../../_snippets/developer/move/aa.mdx';
+
+<AccountAbstraction />
+
+Account Abstraction (AA) in IOTA lets you replace fixed cryptographic signature verification with programmable Move logic, enabling flexible and extensible account authentication. 
+This feature allows you to implement custom authentication logic, multi-signature schemes, time-locked accounts, and other advanced account management patterns.
+
+For a full conceptual introduction, see the [Account Abstraction explanation](./explanations/introduction.mdx).
+
+## Move How-Tos
+
+These guides show how to implement and manage abstract accounts in Move.
+
+Go to [How To](./how-tos).
+
+## SmartAccount
+
+`SmartAccount` is the account type of the IOTA framework: an abstract account with a built-in authenticator that checks the standard IOTA signature schemes against a public key stored in the account. It needs no Move package of your own, and an existing address can become one with a `ClaimAccount` transaction. `SmartAccount` is available on Devnet, Testnet and local networks; it is not enabled on Mainnet yet.
+
+- Learn how it works in the [SmartAccount explanation](./explanations/smart-account/overview.mdx).
+- Create one, send from it, rotate its key or claim an address with the [SmartAccount how-tos](./how-tos/smart-account).
+- Follow the [Create and Use a SmartAccount](../tutorials/account-abstraction/create-and-use-a-smart-account.mdx) tutorial in Rust, or [Use a SmartAccount from TypeScript](../tutorials/account-abstraction/smart-account-typescript.mdx) with the browser demo.
+- Look up formats, errors, events and APIs in the [SmartAccount reference](./references/smart-account.mdx).
+
