@@ -14,7 +14,7 @@ workspace = true
 anemo.workspace = true
 anemo-tower.workspace = true
 bcs.workspace = true
-fastcrypto = { workspace = true, features = ["copy_key"] }
+fastcrypto.workspace = true
 lru.workspace = true
 rand.workspace = true
 serde.workspace = true

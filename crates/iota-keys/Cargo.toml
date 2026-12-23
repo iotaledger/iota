@@ -10,7 +10,7 @@ publish = false
 # external dependencies
 anyhow.workspace = true
 bip32.workspace = true
-fastcrypto = { workspace = true, features = ["copy_key"] }
+fastcrypto.workspace = true
 rand.workspace = true
 regex.workspace = true
 serde.workspace = true
