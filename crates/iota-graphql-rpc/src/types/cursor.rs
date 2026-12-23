@@ -381,26 +381,27 @@ impl Page<JsonCursor<ConsistentIndexCursor>> {
         &self,
         total: usize,
         checkpoint_viewed_at: u64,
-    ) -> Result<Option<ConsistentPage<impl Iterator<Item = ConsistentPageCursor>>>, Error> {
+    ) -> Result<Option<ConsistentPage<impl Iterator<Item = ConsistentPageCursor> + use<>>>, Error>
+    {
         let cursor_viewed_at = self.validate_cursor_consistency()?;
         let checkpoint_viewed_at = cursor_viewed_at.unwrap_or(checkpoint_viewed_at);
 
-        if let Some(after) = self.after() {
-            if after.ix > total {
-                return Err(Error::Client(format!(
-                    "`after` cursor (index {}) is above the number of elements, {total}.",
-                    after.ix
-                )));
-            }
+        if let Some(after) = self.after()
+            && after.ix > total
+        {
+            return Err(Error::Client(format!(
+                "`after` cursor (index {}) is above the number of elements, {total}.",
+                after.ix
+            )));
         }
 
-        if let Some(before) = self.before() {
-            if before.ix > total {
-                return Err(Error::Client(format!(
-                    "`before` cursor (index {}) is above the number of elements, {total}.",
-                    before.ix
-                )));
-            }
+        if let Some(before) = self.before()
+            && before.ix > total
+        {
+            return Err(Error::Client(format!(
+                "`before` cursor (index {}) is above the number of elements, {total}.",
+                before.ix
+            )));
         }
 
         let mut lo = match self.after() {
@@ -452,7 +453,7 @@ impl<C: CursorType + Eq + Clone + Send + Sync + 'static> Page<C> {
         conn: &mut Conn<'_>,
         checkpoint_viewed_at: u64,
         query: Q,
-    ) -> QueryResult<(bool, bool, impl Iterator<Item = T>)>
+    ) -> QueryResult<(bool, bool, impl Iterator<Item = T> + use<T, Q, ST, GB, C>)>
     where
         Q: Fn() -> Query<ST, T::Source, GB>,
         Query<ST, T::Source, GB>: LoadQuery<'static, DieselConn, T>,
@@ -512,7 +513,7 @@ impl<C: CursorType + Eq + Clone + Send + Sync + 'static> Page<C> {
         conn: &mut Conn<'_>,
         checkpoint_viewed_at: u64,
         query: RawQuery,
-    ) -> QueryResult<(bool, bool, impl Iterator<Item = T>)>
+    ) -> QueryResult<(bool, bool, impl Iterator<Item = T> + use<T, C>)>
     where
         T: Send + RawPaginated<C> + FromSqlRow<Untyped, DieselBackend> + 'static,
     {
@@ -558,7 +559,7 @@ impl<C: CursorType + Eq + Clone + Send + Sync + 'static> Page<C> {
         f_cursor: Option<C>,
         l_cursor: Option<C>,
         results: Vec<T>,
-    ) -> (bool, bool, impl Iterator<Item = T>)
+    ) -> (bool, bool, impl Iterator<Item = T> + use<T, C>)
     where
         T: Target<C> + Send + 'static,
     {

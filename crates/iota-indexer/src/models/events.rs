@@ -87,7 +87,7 @@ impl StoredEvent {
             }
         };
         let sender = match sender {
-            Some(ref s) => Address::from_bytes(s).map_err(|_e| {
+            Some(s) => Address::from_bytes(s).map_err(|_e| {
                 IndexerError::PersistentStorageDataCorruption(format!(
                     "Failed to parse event sender address: {sender:?}"
                 ))

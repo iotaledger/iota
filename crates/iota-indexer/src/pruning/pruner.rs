@@ -312,7 +312,7 @@ impl<'a> TablePruner<'a> {
     fn create_pruning_chunks(
         &self,
         watermark: &StoredWatermark,
-    ) -> impl Iterator<Item = (u64, u64)> + Send {
+    ) -> impl Iterator<Item = (u64, u64)> + Send + use<> {
         let strategy = self.table.pruning_strategy();
         let lowest_unpruned_key = watermark.lowest_unpruned_key as u64;
         let range_end = strategy.range_end(watermark);

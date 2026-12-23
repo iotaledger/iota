@@ -960,11 +960,11 @@ impl IndexerReader {
             .copied()
             .filter(|s| !by_seq.contains_key(s))
             .collect();
-        if !missing.is_empty() {
-            if let Some(fallback) = self.fallback_reader() {
-                for stored in fallback.checkpoints(missing).await?.into_iter().flatten() {
-                    by_seq.insert(stored.sequence_number as u64, stored);
-                }
+        if !missing.is_empty()
+            && let Some(fallback) = self.fallback_reader()
+        {
+            for stored in fallback.checkpoints(missing).await?.into_iter().flatten() {
+                by_seq.insert(stored.sequence_number as u64, stored);
             }
         }
 
@@ -999,16 +999,16 @@ impl IndexerReader {
             .filter(|d| !by_digest.contains_key(d.bytes().as_slice()))
             .copied()
             .collect();
-        if !missing.is_empty() {
-            if let Some(fallback) = self.fallback_reader() {
-                for stored in fallback
-                    .checkpoints_by_digests(missing)
-                    .await?
-                    .into_iter()
-                    .flatten()
-                {
-                    by_digest.insert(stored.checkpoint_digest.clone(), stored);
-                }
+        if !missing.is_empty()
+            && let Some(fallback) = self.fallback_reader()
+        {
+            for stored in fallback
+                .checkpoints_by_digests(missing)
+                .await?
+                .into_iter()
+                .flatten()
+            {
+                by_digest.insert(stored.checkpoint_digest.clone(), stored);
             }
         }
 
