@@ -570,14 +570,14 @@ mod tests {
             .collect::<Vec<_>>();
 
         let commits = linearizer.get_pending_sub_dags(with_standard_metastate(leaders.clone()));
-        for (idx, subdag) in commits.into_iter().enumerate() {
+        for (idx, (subdag, leader)) in commits.into_iter().zip(&leaders).enumerate() {
             tracing::info!("{subdag:?}");
-            assert_eq!(subdag.leader, leaders[idx].reference());
+            assert_eq!(subdag.leader, leader.reference());
 
-            let block_refs = leaders[idx]
+            let block_refs = leader
                 .ancestors()
                 .iter()
-                .filter(|block_ref| block_ref.round == leaders[idx].round() - 1)
+                .filter(|block_ref| block_ref.round == leader.round() - 1)
                 .cloned()
                 .collect::<Vec<_>>();
             let blocks = dag_state
@@ -589,29 +589,22 @@ mod tests {
 
             assert_eq!(subdag.timestamp_ms, expected_ts);
 
-            if idx == 0 {
-                // First subdag includes the leader block only and no committed data
-                assert_eq!(subdag.headers.len(), 1);
-                assert_eq!(subdag.committed_transaction_refs.len(), 0);
-            } else if idx == 1 {
-                // Genesis blocks are included in the first commit
-                assert_eq!(subdag.headers.len(), num_authorities);
-                // Transactions from genesis are not committed
-                assert_eq!(subdag.committed_transaction_refs.len(), 0);
-            } else {
-                // Every subdag after will be missing the leader block from the previous
-                // committed subdag
-                assert_eq!(subdag.headers.len(), num_authorities);
-                // Every subdag after the first one will have all the committed transactions
-                // from 2 rounds before the leader round
-                assert_eq!(subdag.committed_transaction_refs.len(), num_authorities);
-            }
+            let (headers, transaction_refs) = match idx {
+                // Only the leader: genesis blocks are never committed.
+                0 => (1, 0),
+                // The leader and the round below it, less the previous leader.
+                1 => (num_authorities, 0),
+                // As above, plus the transactions of the round 2 below the leader.
+                _ => (num_authorities, num_authorities),
+            };
+            assert_eq!(subdag.headers.len(), headers);
+            assert_eq!(subdag.committed_transaction_refs.len(), transaction_refs);
             for block_ref in subdag.base.committed_header_refs.iter() {
-                assert!(block_ref.round <= leaders[idx].round());
+                assert!(block_ref.round <= leader.round());
             }
 
             for committed_transactions_ref in subdag.committed_transaction_refs.iter() {
-                assert!(committed_transactions_ref.round == leaders[idx].round() - 2);
+                assert!(committed_transactions_ref.round == leader.round() - 2);
             }
 
             assert_eq!(subdag.commit_ref.index, idx as CommitIndex + 1);
@@ -702,8 +695,7 @@ mod tests {
             context.clone(),
             LeaderSwapTable::default(),
         ));
-        let mut linearizer =
-            Linearizer::new(context.clone(), dag_state.clone(), leader_schedule.clone());
+        let mut linearizer = Linearizer::new(context.clone(), dag_state.clone(), leader_schedule);
         let wave_length = WAVE_LENGTH;
 
         let leader_round_wave_1 = 3;
@@ -716,22 +708,17 @@ mod tests {
         // Now retrieve all the blocks up to round leader_round_wave_1 - 1
         // And then only the leader of round leader_round_wave_1
         // Also store those to DagState
+        let first_leader = dag_builder
+            .leader_block(leader_round_wave_1)
+            .expect("Wave 1 leader round block should exist");
         let mut block_headers_wave_1 = dag_builder.block_headers(0..=leader_round_wave_1 - 1);
-        block_headers_wave_1.push(
-            dag_builder
-                .leader_block(leader_round_wave_1)
-                .expect("Leader block should have been found"),
-        );
+        block_headers_wave_1.push(first_leader.clone());
         dag_state
             .write()
             .accept_block_headers(block_headers_wave_1.clone(), DataSource::Test);
 
-        let first_leader = dag_builder
-            .leader_block(leader_round_wave_1)
-            .expect("Wave 1 leader round block should exist");
-        let mut last_commit_index = 1;
         let first_commit_data = TrustedCommit::new_for_test(
-            last_commit_index,
+            1,
             CommitDigest::MIN,
             0,
             first_leader.reference(),
@@ -748,16 +735,12 @@ mod tests {
         let mut block_headers_wave_2 =
             dag_builder.block_headers(leader_round_wave_1..=leader_round_wave_2 - 1);
         // Filter out leader block of round `leader_round_wave_1`
-        block_headers_wave_2.retain(|block| {
-            !(block.round() == leader_round_wave_1
-                && block.author() == leader_schedule.elect_leader(leader_round_wave_1))
-        });
+        block_headers_wave_2.retain(|block| block.reference() != first_leader.reference());
         // Add the leader block of round `leader_round_wave_2`
-        block_headers_wave_2.push(
-            dag_builder
-                .leader_block(leader_round_wave_2)
-                .expect("Leader block should have been found"),
-        );
+        let leader = dag_builder
+            .leader_block(leader_round_wave_2)
+            .expect("Leader block should exist");
+        block_headers_wave_2.push(leader.clone());
         // Write them in dag state
         dag_state
             .write()
@@ -768,28 +751,13 @@ mod tests {
             .map(|block| block.reference())
             .collect();
 
-        // Now get the latest leader which is the leader round of wave 2
-        let leader = dag_builder
-            .leader_block(leader_round_wave_2)
-            .expect("Leader block should exist");
-
-        last_commit_index += 1;
-        let expected_second_commit = TrustedCommit::new_for_test(
-            last_commit_index,
-            CommitDigest::MIN,
-            0,
-            leader.reference(),
-            block_refs_wave_2.clone(),
-            vec![],
-        );
-
         let commit = linearizer.get_pending_sub_dags(with_standard_metastate(vec![leader.clone()]));
         assert_eq!(commit.len(), 1);
 
         let subdag = &commit[0];
         tracing::info!("{subdag:?}");
         assert_eq!(subdag.leader, leader.reference());
-        assert_eq!(subdag.commit_ref.index, expected_second_commit.index());
+        assert_eq!(subdag.commit_ref.index, 2);
 
         let expected_ts = median_timestamp_by_stake(
             &context,
@@ -810,7 +778,7 @@ mod tests {
             .sort_by(|a, b| a.round.cmp(&b.round).then_with(|| a.author.cmp(&b.author)));
         assert_eq!(subdag.committed_header_refs, block_refs_wave_2);
         for block_ref in subdag.base.committed_header_refs.iter() {
-            assert!(block_ref.round <= expected_second_commit.leader().round);
+            assert!(block_ref.round <= leader.round());
         }
     }
 
@@ -876,19 +844,40 @@ mod tests {
             .flatten()
             .collect::<Vec<_>>();
 
-        for (idx, leader) in leaders.iter().enumerate() {
+        let authorities = |count: u8| {
+            (0..count)
+                .map(AuthorityIndex::new_for_test)
+                .collect::<BTreeSet<_>>()
+        };
+        // Per commit: the number of headers, the number of committed transaction
+        // refs, and the authorities that acknowledged each of those refs.
+        let expected = [
+            // Only the leader.
+            (1, 0, authorities(0)),
+            (3, 0, authorities(0)),
+            // The leader, the 3 round-3 blocks (round 3 has no leader block) and
+            // the 2 round-2 blocks they reference that are not committed yet;
+            // the transactions of 3 round-1 and 3 round-2 blocks, acknowledged
+            // by all but D.
+            (6, 6, authorities(3)),
+            // The transactions of the 3 round-3 blocks, acknowledged by everyone.
+            (6, 3, authorities(4)),
+        ];
+        for (idx, (leader, (headers, transaction_refs, ack_authors))) in
+            leaders.iter().zip(expected).enumerate()
+        {
             let subdags =
                 linearizer.get_pending_sub_dags(with_standard_metastate(vec![leader.clone()]));
             assert_eq!(subdags.len(), 1);
             let subdag = &subdags[0];
 
             tracing::info!("{subdag:?}");
-            assert_eq!(subdag.leader, leaders[idx].reference());
+            assert_eq!(subdag.leader, leader.reference());
 
-            let block_refs = leaders[idx]
+            let block_refs = leader
                 .ancestors()
                 .iter()
-                .filter(|block_ref| block_ref.round == leaders[idx].round() - 1)
+                .filter(|block_ref| block_ref.round == leader.round() - 1)
                 .cloned()
                 .collect::<Vec<_>>();
             let blocks = dag_state
@@ -901,66 +890,23 @@ mod tests {
 
             assert_eq!(subdag.timestamp_ms, expected_ts);
 
-            if idx == 0 {
-                // First subdag includes the leader block only
-                assert_eq!(subdag.headers.len(), 1);
-                // First subdag does not commit any transactions
-                assert_eq!(subdag.committed_transaction_refs.len(), 0);
-            } else if idx == 1 {
-                assert_eq!(subdag.headers.len(), 3);
-                // The second subdag does not commit any transactions either yet
-                assert_eq!(subdag.committed_transaction_refs.len(), 0);
-            } else if idx == 2 {
-                // We commit:
-                // * 1 block on round 4, the leader block
-                // * 3 blocks on round 3, as no commit happened on round 3 since the leader was
-                //   missing
-                // * 2 blocks on round 2, again as no commit happened on round 3, we commit the "sub
-                //   dag" of leader of round 3, which will be another 2 blocks
-                assert_eq!(subdag.headers.len(), 6);
-
-                // We commit transactions from:
-                // * 3 blocks on round 1, as no commit happened on round 3 since the leader was
-                //   missing
-                // * 3 blocks on round 2, committed without delay
-                assert_eq!(subdag.committed_transaction_refs.len(), 6);
-                // Check that transactions are acknowledged by all authorities except authority
-                // 3.
-                let ack_authors = linearizer
-                    .get_transaction_ack_authors(subdag.committed_transaction_refs.clone());
-                for (block_ref, authors) in ack_authors {
-                    assert_eq!(
-                        authors,
-                        (0..3).map(AuthorityIndex::new_for_test).collect(),
-                        "{block_ref}"
-                    );
-                }
-            } else {
-                // we expect to see all blocks of round >= 1
-                assert_eq!(subdag.headers.len(), 6);
-                assert!(
-                    subdag.headers.iter().all(|block| block.round() >= 1),
-                    "Found blocks that are of round < 1."
-                );
-
-                // The following subdag commits all data from round 3 (leader block was missing,
-                // so only 3 block refs)
-                assert_eq!(subdag.committed_transaction_refs.len(), 3);
-
-                // Check that transactions are acknowledged by all authorities.
-                let ack_authors = linearizer
-                    .get_transaction_ack_authors(subdag.committed_transaction_refs.clone());
-                for (block_ref, authors) in ack_authors {
-                    tracing::info!("{block_ref:?}");
-                    assert_eq!(authors, (0..=3).map(AuthorityIndex::new_for_test).collect());
-                }
+            assert_eq!(subdag.headers.len(), headers);
+            assert!(
+                subdag.headers.iter().all(|block| block.round() >= 1),
+                "Found blocks that are of round < 1."
+            );
+            assert_eq!(subdag.committed_transaction_refs.len(), transaction_refs);
+            for (block_ref, authors) in
+                linearizer.get_transaction_ack_authors(subdag.committed_transaction_refs.clone())
+            {
+                assert_eq!(authors, ack_authors, "{block_ref}");
             }
             for block_ref in subdag.base.committed_header_refs.iter() {
-                assert!(block_ref.round <= leaders[idx].round());
+                assert!(block_ref.round <= leader.round());
             }
 
             for committed_transactions_ref in subdag.committed_transaction_refs.iter() {
-                assert!(committed_transactions_ref.round < leaders[idx].round());
+                assert!(committed_transactions_ref.round < leader.round());
             }
             assert_eq!(subdag.commit_ref.index, idx as CommitIndex + 1);
         }
@@ -998,16 +944,17 @@ mod tests {
             .flatten()
             .collect::<Vec<_>>();
         linearizer.get_pending_sub_dags(with_standard_metastate(leaders));
-        // Check that before eviction acknowledgements for all rounds up to num_rounds-2
-        // are stored
-        for round in 1..=num_rounds - 2 {
-            let round_references: Vec<_> = dag_builder
+        let round_references = |round: Round| -> Vec<_> {
+            dag_builder
                 .block_headers(round..=round)
                 .into_iter()
                 .map(|bh| bh.transaction_ref())
-                .collect();
-
-            let ack_authors = linearizer.get_transaction_ack_authors(round_references);
+                .collect()
+        };
+        // Check that before eviction acknowledgements for all rounds up to num_rounds-2
+        // are stored
+        for round in 1..=num_rounds - 2 {
+            let ack_authors = linearizer.get_transaction_ack_authors(round_references(round));
             assert_eq!(ack_authors.len(), 4);
             assert!(ack_authors.values().all(|authors| !authors.is_empty()));
         }
@@ -1016,12 +963,7 @@ mod tests {
         // Check that acknowledgements for the first num_rounds_to_evict rounds are
         // evicted and the rest are still stored
         for round in 1..=num_rounds - 2 {
-            let round_references: Vec<_> = dag_builder
-                .block_headers(round..=round)
-                .into_iter()
-                .map(|bh| bh.transaction_ref())
-                .collect();
-            let ack_authors = linearizer.get_transaction_ack_authors(round_references);
+            let ack_authors = linearizer.get_transaction_ack_authors(round_references(round));
             assert_eq!(ack_authors.len(), 4);
             if round <= num_rounds_to_evict {
                 assert!(ack_authors.values().all(BTreeSet::is_empty));
@@ -1033,40 +975,32 @@ mod tests {
 
     #[tokio::test]
     async fn test_calculate_commit_timestamp() {
-        let timestamp_1 = 3_000;
-        let timestamp_2 = 3_000;
-        let timestamp_3 = 6_000;
         // GIVEN
         telemetry_subscribers::init_for_testing();
         let num_authorities = 4;
         let context = Arc::new(Context::new_for_test(num_authorities).0);
         let store = Arc::new(MemStore::new());
         let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-        let ancestors = vec![
-            VerifiedBlockHeader::new_for_test(
-                TestBlockHeader::new(4, 0).set_timestamp_ms(1_000).build(),
-            ),
-            VerifiedBlockHeader::new_for_test(
-                TestBlockHeader::new(4, 1).set_timestamp_ms(2_000).build(),
-            ),
-            VerifiedBlockHeader::new_for_test(
-                TestBlockHeader::new(4, 2).set_timestamp_ms(3_000).build(),
-            ),
-            VerifiedBlockHeader::new_for_test(
-                TestBlockHeader::new(4, 3).set_timestamp_ms(4_000).build(),
-            ),
-        ];
-        let leader_block = VerifiedBlockHeader::new_for_test(
-            TestBlockHeader::new(5, 0)
-                .set_timestamp_ms(5_000)
-                .set_ancestors(
-                    ancestors
-                        .iter()
-                        .map(|block| block.reference())
-                        .collect::<Vec<_>>(),
+        let ancestors: Vec<_> = [1_000, 2_000, 3_000, 4_000]
+            .into_iter()
+            .enumerate()
+            .map(|(author, timestamp_ms)| {
+                VerifiedBlockHeader::new_for_test(
+                    TestBlockHeader::new(4, author as u8)
+                        .set_timestamp_ms(timestamp_ms)
+                        .build(),
                 )
-                .build(),
-        );
+            })
+            .collect();
+        let leader_with_ancestors = |ancestors: &[VerifiedBlockHeader]| {
+            VerifiedBlockHeader::new_for_test(
+                TestBlockHeader::new(5, 0)
+                    .set_timestamp_ms(5_000)
+                    .set_ancestors(ancestors.iter().map(|block| block.reference()).collect())
+                    .build(),
+            )
+        };
+        let leader_block = leader_with_ancestors(&ancestors);
         {
             let mut dag_state_guard = dag_state.write();
             for block in &ancestors {
@@ -1083,27 +1017,16 @@ mod tests {
             &leader_block,
             last_commit_timestamp_ms,
         );
-        assert_eq!(timestamp, timestamp_1);
+        assert_eq!(timestamp, 3_000);
         // AND skip the block of authority 0 and round 4.
-        let leader_block = VerifiedBlockHeader::new_for_test(
-            TestBlockHeader::new(5, 0)
-                .set_timestamp_ms(5_000)
-                .set_ancestors(
-                    ancestors
-                        .iter()
-                        .skip(1)
-                        .map(|block| block.reference())
-                        .collect::<Vec<_>>(),
-                )
-                .build(),
-        );
+        let leader_block = leader_with_ancestors(&ancestors[1..]);
         let timestamp = Linearizer::calculate_commit_timestamp(
             &context,
             &dag_state_guard,
             &leader_block,
             last_commit_timestamp_ms,
         );
-        assert_eq!(timestamp, timestamp_2);
+        assert_eq!(timestamp, 3_000);
         // AND set the `last_commit_timestamp_ms` to 6_000
         let last_commit_timestamp_ms = 6_000;
         let timestamp = Linearizer::calculate_commit_timestamp(
@@ -1112,21 +1035,10 @@ mod tests {
             &leader_block,
             last_commit_timestamp_ms,
         );
-        assert_eq!(timestamp, timestamp_3);
+        assert_eq!(timestamp, 6_000);
         // AND there is only one ancestor block to commit
         let (context, _) = Context::new_for_test(1);
-        let leader_block = VerifiedBlockHeader::new_for_test(
-            TestBlockHeader::new(5, 0)
-                .set_timestamp_ms(5_000)
-                .set_ancestors(
-                    ancestors
-                        .iter()
-                        .take(1)
-                        .map(|block| block.reference())
-                        .collect::<Vec<_>>(),
-                )
-                .build(),
-        );
+        let leader_block = leader_with_ancestors(&ancestors[..1]);
         let last_commit_timestamp_ms = 0;
         let timestamp = Linearizer::calculate_commit_timestamp(
             &context,
@@ -1358,61 +1270,39 @@ mod tests {
             context.clone(),
             LeaderSwapTable::default(),
         ));
-        let mut linearizer = Linearizer::new(context.clone(), dag_state.clone(), leader_schedule);
+        let mut linearizer = Linearizer::new(context, dag_state.clone(), leader_schedule);
         let all_authorities: Vec<AuthorityIndex> = (0..num_authorities as u8)
             .map(AuthorityIndex::new_for_test)
             .collect();
-        let leader_author = AuthorityIndex::new_for_test(1);
-        let orphan_author = AuthorityIndex::new_for_test(2);
 
-        let mut dag_builder = DagBuilder::new(context);
-        dag_builder
-            .layers(1..=4)
-            .build()
-            .persist_layers(dag_state.clone());
-        let round_4 = dag_builder.block_headers(4..=4);
-        let orphan_ref = round_4
+        // The round-5 leader B5 acknowledges every round-4 block but does not
+        // reference the orphan C4; the others reference every round-4 block.
+        let dag_builder = parse_dag(
+            "DAG {
+                Round 0 : { 4 },
+                Round 1 : { * },
+                Round 2 : { * },
+                Round 3 : { * },
+                Round 4 : { * },
+                Round 5 : {
+                    A -> [*],
+                    B -> ([-C4],[*]),
+                    C -> [*],
+                    D -> [*],
+                },
+                Round 6 : { * },
+                Round 7 : { * },
+            }",
+        )
+        .expect("Invalid dag");
+        dag_builder.persist_all_blocks(dag_state);
+        let leader = dag_builder.leader_block(5).unwrap();
+        let orphan_ref = dag_builder
+            .block_headers(4..=4)
             .iter()
-            .find(|b| b.author() == orphan_author)
+            .find(|b| b.author() == AuthorityIndex::new_for_test(2))
             .unwrap()
             .reference();
-        // The round-5 leader acknowledges every round-4 block but does not
-        // reference the orphan.
-        let mut ancestors = vec![
-            round_4
-                .iter()
-                .find(|b| b.author() == leader_author)
-                .unwrap()
-                .reference(),
-        ];
-        ancestors.extend(
-            round_4
-                .iter()
-                .filter(|b| b.author() != leader_author && b.author() != orphan_author)
-                .map(|b| b.reference()),
-        );
-        let leader = VerifiedBlockHeader::new_for_test(
-            TestBlockHeader::new(5, leader_author.value() as u8)
-                .set_ancestors(ancestors)
-                .set_acknowledgments(round_4.iter().map(|b| b.reference()).collect())
-                .build(),
-        );
-        dag_state
-            .write()
-            .accept_block_header(leader.clone(), DataSource::Test);
-        // The others build round 5 on every round-4 block, and round 6 on top.
-        dag_builder
-            .layers(5..=5)
-            .authorities(vec![leader_author])
-            .skip_block()
-            .build()
-            .persist_layers(dag_state.clone());
-        dag_builder.layers(6..=7).build().persist_layers(dag_state);
-        let second_leader = dag_builder
-            .block_headers(6..=6)
-            .into_iter()
-            .find(|b| b.author() == AuthorityIndex::new_for_test(0))
-            .unwrap();
 
         let first = linearizer.get_pending_sub_dags(vec![(
             leader,
@@ -1435,7 +1325,7 @@ mod tests {
         );
 
         let second = linearizer.get_pending_sub_dags(vec![(
-            second_leader,
+            dag_builder.leader_block(6).unwrap(),
             CommitMetastate::Standard,
             vec![],
         )]);

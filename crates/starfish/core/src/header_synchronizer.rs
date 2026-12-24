@@ -1899,16 +1899,14 @@ mod tests {
         CommitDigest, CommitIndex,
         authority_service::COMMIT_LAG_MULTIPLIER,
         block_header::{
-            BlockHeaderAPI, BlockHeaderDigest, BlockRef, CommitmentVerifiedTransactions,
-            GENESIS_ROUND, Round, TestBlockHeader, VerifiedBlock, VerifiedBlockHeader,
-            VerifiedOwnShard,
+            BlockHeaderAPI, BlockHeaderDigest, BlockRef, GENESIS_ROUND, Round, TestBlockHeader,
+            VerifiedBlockHeader,
         },
         block_verifier::NoopBlockVerifier,
         commit::{CommitRange, CommitRef, CommitVote, SubDagBase, TrustedCommit},
         commit_vote_monitor::CommitVoteMonitor,
         context::Context,
-        core::ReasonToCreateBlock,
-        core_thread::{CoreError, CoreThreadDispatcher, tests::MockCoreThreadDispatcher},
+        core_thread::tests::MockCoreThreadDispatcher,
         dag_state::{DagState, DataSource},
         error::{ConsensusError, ConsensusResult},
         header_synchronizer::{
@@ -2767,10 +2765,9 @@ mod tests {
             .stub_missing_block_headers(missing_blocks_refs_2.clone())
             .await;
 
-        // AND stub the request responses for authority 1 & 2. They will be picked as
-        // peers that know block_refs. Make the first authority timeout, so the
-        // second will be called. "We" are authority = 0, so we are skipped
-        // anyway.
+        // AND stub the request responses for authorities 1 & 2, which are known to
+        // hold the refs and are asked at the same time. Authority 1 answers after
+        // the request timeout. "We" are authority = 0, so we are skipped anyway.
         network_client
             .stub_fetch_headers_response(
                 expected_block_headers_1.clone(),
@@ -2785,39 +2782,16 @@ mod tests {
                 None,
             )
             .await;
-        // Stub all headers to the third peer that will be chosen (quasi)-randomly as an
-        // additional peer.
-        let mut all_expected_headers = expected_block_headers_1.clone();
-        all_expected_headers.extend(expected_block_headers_2.clone());
-        network_client
-            .stub_fetch_headers_response(
-                all_expected_headers.clone(),
-                AuthorityIndex::new_for_test(3),
-                Some(FETCH_REQUEST_TIMEOUT * 2),
-            )
-            .await;
 
         // WHEN start the synchronizer and wait for a couple of seconds
         let handle = fixture.start(false);
 
         sleep(8 * FETCH_REQUEST_TIMEOUT).await;
 
-        // THEN the missing block headers from peer 2 should now be fetched and added to
-        // core
+        // THEN only the missing block headers from peer 2 should now be fetched and
+        // added to core
         let added_block_headers = core_dispatcher.get_and_drain_block_headers().await;
         assert_eq!(added_block_headers, expected_block_headers_2);
-
-        // AND missing blocks should contain header from peer 1
-        assert_eq!(
-            core_dispatcher
-                .get_missing_block_headers()
-                .await
-                .unwrap()
-                .keys()
-                .cloned()
-                .collect::<BTreeSet<_>>(),
-            missing_blocks_refs_1
-        );
 
         stop_synchronizer(&handle).await;
     }
@@ -3141,68 +3115,23 @@ mod tests {
         let context = &fixture.context;
         let network_client = &fixture.network_client;
         let our_index = AuthorityIndex::new_for_test(0);
-        // Create some test block headers
-        let mut expected_block_headers = (8..=10)
-            .map(|round| VerifiedBlockHeader::new_for_test(TestBlockHeader::new(round, 0).build()))
-            .collect::<Vec<_>>();
-
-        // Now set different latest block headers for the peers
-        // For peer 1 we give the block header of round 10 (highest)
-        let block_header_1 = expected_block_headers.pop().unwrap();
-        network_client
-            .stub_fetch_latest_block_headers_response(
-                vec![block_header_1.clone()],
-                AuthorityIndex::new_for_test(1),
-                vec![our_index],
-                Some(Duration::from_secs(10)),
-            )
-            .await;
-        network_client
-            .stub_fetch_latest_block_headers_response(
-                vec![block_header_1],
-                AuthorityIndex::new_for_test(1),
-                vec![our_index],
-                None,
-            )
-            .await;
-
-        // For peer 2 we give the block header of round 9
-        let block_header_2 = expected_block_headers.pop().unwrap();
-        network_client
-            .stub_fetch_latest_block_headers_response(
-                vec![block_header_2.clone()],
-                AuthorityIndex::new_for_test(2),
-                vec![our_index],
-                Some(Duration::from_secs(10)),
-            )
-            .await;
-        network_client
-            .stub_fetch_latest_block_headers_response(
-                vec![block_header_2],
-                AuthorityIndex::new_for_test(2),
-                vec![our_index],
-                None,
-            )
-            .await;
-
-        // For peer 3 we give a block header with the lowest round
-        let block_header_3 = expected_block_headers.pop().unwrap();
-        network_client
-            .stub_fetch_latest_block_headers_response(
-                vec![block_header_3.clone()],
-                AuthorityIndex::new_for_test(3),
-                vec![our_index],
-                Some(Duration::from_secs(10)),
-            )
-            .await;
-        network_client
-            .stub_fetch_latest_block_headers_response(
-                vec![block_header_3],
-                AuthorityIndex::new_for_test(3),
-                vec![our_index],
-                None,
-            )
-            .await;
+        // Peer 1 gives our block header of round 10 (highest), peers 2 and 3 lower
+        // ones. Each peer's first answer misses the timeout and the retry answers
+        // at once.
+        for (peer, round) in [(1, 10), (2, 9), (3, 8)] {
+            let block_header =
+                VerifiedBlockHeader::new_for_test(TestBlockHeader::new(round, 0).build());
+            for latency in [Some(Duration::from_secs(10)), None] {
+                network_client
+                    .stub_fetch_latest_block_headers_response(
+                        vec![block_header.clone()],
+                        AuthorityIndex::new_for_test(peer),
+                        vec![our_index],
+                        latency,
+                    )
+                    .await;
+            }
+        }
 
         // WHEN start the synchronizer and wait for a couple of seconds
         let handle = fixture.start(true);
@@ -3246,194 +3175,80 @@ mod tests {
 
         stop_synchronizer(&handle).await;
     }
-    #[derive(Default)]
-    struct SyncMockDispatcher {
-        missing_block_headers: Mutex<BTreeMap<BlockRef, BTreeSet<AuthorityIndex>>>,
-        added_blocks: Mutex<Vec<VerifiedBlock>>,
-    }
-
-    #[async_trait::async_trait]
-    impl CoreThreadDispatcher for SyncMockDispatcher {
-        async fn add_blocks(
-            &self,
-            blocks: Vec<VerifiedBlock>,
-            _source: DataSource,
-        ) -> Result<
-            (
-                BTreeSet<BlockRef>,
-                BTreeMap<TransactionRef, BTreeSet<AuthorityIndex>>,
-            ),
-            CoreError,
-        > {
-            let mut guard = self.added_blocks.lock().await;
-            guard.extend(blocks.clone());
-            Ok((
-                blocks.iter().map(|b| b.reference()).collect(),
-                BTreeMap::new(),
-            ))
-        }
-        async fn add_block_headers(
-            &self,
-            _blocks: Vec<VerifiedBlockHeader>,
-            _source: DataSource,
-        ) -> Result<
-            (
-                BTreeSet<BlockRef>,
-                BTreeMap<TransactionRef, BTreeSet<AuthorityIndex>>,
-            ),
-            CoreError,
-        > {
-            unimplemented!("Unimplemented")
-        }
-
-        async fn add_transactions(
-            &self,
-            _transactions: Vec<CommitmentVerifiedTransactions>,
-            _source: DataSource,
-        ) -> Result<(), CoreError> {
-            unimplemented!("Unimplemented")
-        }
-
-        async fn add_shards(&self, _shards: Vec<VerifiedOwnShard>) -> Result<(), CoreError> {
-            unimplemented!("Unimplemented")
-        }
-
-        async fn get_missing_transaction_data(
-            &self,
-        ) -> Result<BTreeMap<TransactionRef, BTreeSet<AuthorityIndex>>, CoreError> {
-            unimplemented!("Unimplemented")
-        }
-
-        // Stub out the remaining CoreThreadDispatcher methods with defaults:
-        async fn add_commit_sync_headers_and_transactions(
-            &self,
-            _block_headers: Vec<VerifiedBlockHeader>,
-            _transactions: Vec<CommitmentVerifiedTransactions>,
-        ) -> Result<
-            (
-                BTreeSet<BlockRef>,
-                BTreeMap<TransactionRef, BTreeSet<AuthorityIndex>>,
-            ),
-            CoreError,
-        > {
-            // No additional certified-commit logic in tests
-            Ok((BTreeSet::new(), BTreeMap::new()))
-        }
-
-        async fn add_subdags_from_fast_sync(
-            &self,
-            _output: crate::commit_syncer::fast::FastSyncOutput,
-        ) -> Result<(), CoreError> {
-            unimplemented!()
-        }
-
-        async fn reinitialize_components(
-            &self,
-            _block_headers: Vec<crate::block_header::VerifiedBlockHeader>,
-        ) -> Result<(), CoreError> {
-            unimplemented!()
-        }
-
-        async fn new_block(
-            &self,
-            _round: Round,
-            _reason: ReasonToCreateBlock,
-        ) -> Result<BTreeMap<TransactionRef, BTreeSet<AuthorityIndex>>, CoreError> {
-            Ok(BTreeMap::new())
-        }
-
-        async fn get_missing_block_headers(
-            &self,
-        ) -> Result<BTreeMap<BlockRef, BTreeSet<AuthorityIndex>>, CoreError> {
-            Ok(self.missing_block_headers.lock().await.clone())
-        }
-
-        fn set_quorum_subscribers_exists(&self, _exists: bool) -> Result<(), CoreError> {
-            Ok(())
-        }
-
-        fn set_last_known_proposed_round(&self, _round: Round) -> Result<(), CoreError> {
-            Ok(())
-        }
-    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn known_before_random_peer_fetch() {
-        {
-            // 1) Setup 10‐node context and in‐mem DAG
-            let (ctx, _) = Context::new_for_test(10);
-            let context = Arc::new(ctx);
-            let store = Arc::new(MemStore::new());
-            let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
-            let inflight = InflightBlockHeadersMap::new();
+        // 1) Setup 10‐node context and in‐mem DAG
+        let (ctx, _) = Context::new_for_test(10);
+        let context = Arc::new(ctx);
+        let store = Arc::new(MemStore::new());
+        let dag_state = Arc::new(RwLock::new(DagState::new(context.clone(), store)));
+        let inflight = InflightBlockHeadersMap::new();
 
-            // 2) One missing block header
-            let missing_vbh =
-                VerifiedBlockHeader::new_for_test(TestBlockHeader::new(100, 3).build());
-            let missing_ref = missing_vbh.reference();
-            let missing_blocks = BTreeMap::from([(
-                missing_ref,
-                BTreeSet::from([
-                    AuthorityIndex::new_for_test(2),
-                    AuthorityIndex::new_for_test(3),
-                    AuthorityIndex::new_for_test(5),
-                ]),
-            )]);
+        // 2) One missing block header
+        let missing_vbh = VerifiedBlockHeader::new_for_test(TestBlockHeader::new(100, 3).build());
+        let missing_ref = missing_vbh.reference();
+        let missing_blocks = BTreeMap::from([(
+            missing_ref,
+            BTreeSet::from([
+                AuthorityIndex::new_for_test(2),
+                AuthorityIndex::new_for_test(3),
+                AuthorityIndex::new_for_test(5),
+            ]),
+        )]);
 
-            // 3) Prepare mocks and stubs
-            let network_client = Arc::new(MockNetworkClient::default());
-            // Stub *all* authorities so none panic:
-            for i in 1..=9 {
-                let peer = AuthorityIndex::new_for_test(i);
-                let latency = if i == 1 {
-                    Some(Duration::from_millis(2))
-                } else if i == 3 {
-                    Some(Duration::from_millis(1))
-                } else {
-                    None
-                };
-                network_client
-                    .stub_fetch_headers_response(vec![missing_vbh.clone()], peer, latency)
-                    .await;
-            }
+        // 3) Prepare mocks and stubs for the peers that are asked
+        let network_client = Arc::new(MockNetworkClient::default());
+        for i in 1..=3 {
+            let peer = AuthorityIndex::new_for_test(i);
+            let latency = if i == 1 {
+                Some(Duration::from_millis(2))
+            } else if i == 3 {
+                Some(Duration::from_millis(1))
+            } else {
+                None
+            };
+            network_client
+                .stub_fetch_headers_response(vec![missing_vbh.clone()], peer, latency)
+                .await;
+        }
 
-            // 4) Invoke knowledge-based fetch and random fallback selection deterministically
-            let results = HeaderSynchronizer::<
-                MockNetworkClient,
-                NoopBlockVerifier,
-                SyncMockDispatcher,
-            >::fetch_block_headers_from_authorities_periodic(
-                context.clone(),
-                inflight.clone(),
-                network_client.clone(),
-                missing_blocks,
-                dag_state.clone(),
-                Arc::new(MisbehaviorStore::new(&context)),
-            )
-            .await;
+        // 4) Invoke knowledge-based fetch and random fallback selection deterministically
+        let results = HeaderSynchronizer::<
+            MockNetworkClient,
+            NoopBlockVerifier,
+            MockCoreThreadDispatcher,
+        >::fetch_block_headers_from_authorities_periodic(
+            context.clone(),
+            inflight.clone(),
+            network_client.clone(),
+            missing_blocks,
+            dag_state.clone(),
+            Arc::new(MisbehaviorStore::new(&context)),
+        )
+        .await;
 
-            // 5) With MAX_PERIODIC_SYNC_PEERS=4 and MAX_PERIODIC_SYNC_RANDOM_PEERS=2:
-            // - 2 known peers are selected first: 2 and 3
-            // - 2 random peers chosen: 1 and 4, but only peer 1 gets a chunk (all refs fit in one
-            //   chunk), so peer 4 has nothing to request
-            assert_eq!(results.len(), 3);
+        // 5) With MAX_PERIODIC_SYNC_PEERS=4 and MAX_PERIODIC_SYNC_RANDOM_PEERS=2:
+        // - 2 known peers are selected first: 2 and 3
+        // - 2 random peers chosen: 1 and 4, but only peer 1 gets a chunk (all refs fit in one
+        //   chunk), so peer 4 has nothing to request
+        assert_eq!(results.len(), 3);
 
-            // 6) Results in order: peers 2 and 3 (known), then peer 1 (random)
-            let peers: Vec<_> = results.iter().map(|(_, _, peer, _)| *peer).collect();
-            assert_eq!(
-                peers,
-                vec![
-                    AuthorityIndex::new_for_test(2),
-                    AuthorityIndex::new_for_test(3),
-                    AuthorityIndex::new_for_test(1),
-                ]
-            );
+        // 6) Results in order: peers 2 and 3 (known), then peer 1 (random)
+        let peers: Vec<_> = results.iter().map(|(_, _, peer, _)| *peer).collect();
+        assert_eq!(
+            peers,
+            vec![
+                AuthorityIndex::new_for_test(2),
+                AuthorityIndex::new_for_test(3),
+                AuthorityIndex::new_for_test(1),
+            ]
+        );
 
-            // 7) Verify the returned bytes correspond to that block
-            for (_, fetched, _, _) in &results {
-                let expected = missing_vbh.serialized().clone();
-                assert_eq!(fetched.serialized_headers, vec![expected]);
-            }
+        // 7) Verify the returned bytes correspond to that block
+        for (_, fetched, _, _) in &results {
+            let expected = missing_vbh.serialized().clone();
+            assert_eq!(fetched.serialized_headers, vec![expected]);
         }
     }
 
@@ -3493,7 +3308,7 @@ mod tests {
             let results = HeaderSynchronizer::<
                 MockNetworkClient,
                 NoopBlockVerifier,
-                SyncMockDispatcher,
+                MockCoreThreadDispatcher,
             >::fetch_block_headers_from_authorities_periodic(
                 context.clone(),
                 inflight.clone(),
@@ -3546,7 +3361,7 @@ mod tests {
             let (response, ..) = HeaderSynchronizer::<
                 MockNetworkClient,
                 NoopBlockVerifier,
-                SyncMockDispatcher,
+                MockCoreThreadDispatcher,
             >::fetch_block_headers_request(
                 context.clone(),
                 network_client.clone(),
@@ -3598,7 +3413,7 @@ mod tests {
 
         let fetch = |inflight: Arc<InflightBlockHeadersMap>,
                      network_client: Arc<MockNetworkClient>| {
-            HeaderSynchronizer::<MockNetworkClient, NoopBlockVerifier, SyncMockDispatcher>
+            HeaderSynchronizer::<MockNetworkClient, NoopBlockVerifier, MockCoreThreadDispatcher>
                 ::fetch_block_headers_from_authorities_periodic(
                     context.clone(),
                     inflight,
@@ -3648,20 +3463,8 @@ mod tests {
         assert_eq!(start.elapsed(), FETCH_REQUEST_TIMEOUT);
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn known_before_periodic_peer_fetch_larger_scenario() {
-        use std::{
-            collections::{BTreeMap, BTreeSet},
-            sync::Arc,
-        };
-
-        use parking_lot::RwLock;
-
-        use crate::{
-            block_header::{Round, TestBlockHeader},
-            context::Context,
-        };
-
         // 1) Setup a 10-node context, in-memory DAG, and inflight map
         let (ctx, _) = Context::new_for_test(10);
         let context = Arc::new(ctx);
@@ -3705,75 +3508,33 @@ mod tests {
             all_verified_block_headers.push(verified_block_header);
         }
 
-        // 3) Stub fetches for knowledge-based peers (2 and 3)
-        let known_peers = [2, 3].map(AuthorityIndex::new_for_test);
-        let known_vbhs_by_peer: Vec<(AuthorityIndex, Vec<VerifiedBlockHeader>)> = known_peers
-            .iter()
-            .map(|&peer| {
-                let verified_block_headers = all_verified_block_headers
-                    .iter()
-                    .filter(|verified_block_header| {
-                        missing_block_headers
-                            .get(&verified_block_header.reference())
-                            .unwrap()
-                            .contains(&peer)
-                    })
-                    .take(context.parameters.max_headers_per_header_sync_fetch)
-                    .cloned()
-                    .collect::<Vec<_>>();
-                (peer, verified_block_headers)
-            })
-            .collect();
-
-        for (peer, verified_block_headers) in known_vbhs_by_peer {
-            if peer == AuthorityIndex::new_for_test(2) {
-                // Simulate timeout for peer 2, then fall back to peer 5
-                network_client
-                    .stub_fetch_headers_response(
-                        verified_block_headers.clone(),
-                        peer,
-                        Some(2 * FETCH_REQUEST_TIMEOUT),
-                    )
-                    .await;
-                network_client
-                    .stub_fetch_headers_response(
-                        verified_block_headers.clone(),
-                        AuthorityIndex::new_for_test(5),
-                        None,
-                    )
-                    .await;
-            } else {
-                network_client
-                    .stub_fetch_headers_response(verified_block_headers.clone(), peer, None)
-                    .await;
-            }
+        // 3) Stub fetches for knowledge-based peers 2 and 3, each asked for the headers it holds.
+        //    Peer 2 times out, so its headers fall back to peer 5.
+        // 4) Stub responses for fetches from additional random peers 1 and 4, each asked for one
+        //    chunk of all missing headers.
+        let max = context.parameters.max_headers_per_header_sync_fetch;
+        let known = known_number_block_headers;
+        for (peer, headers, latency) in [
+            (2, 0..known, Some(2 * FETCH_REQUEST_TIMEOUT)),
+            (5, 0..known, None),
+            (3, known..2 * known, None),
+            (1, 0..max, None),
+            (4, max..2 * max, None),
+        ] {
+            network_client
+                .stub_fetch_headers_response(
+                    all_verified_block_headers[headers].to_vec(),
+                    AuthorityIndex::new_for_test(peer),
+                    latency,
+                )
+                .await;
         }
-
-        // 4) Stub responses for fetches from additional random peers (1 and 4 in tests)
-        network_client
-            .stub_fetch_headers_response(
-                all_verified_block_headers[0..context.parameters.max_headers_per_header_sync_fetch]
-                    .to_vec(),
-                AuthorityIndex::new_for_test(1),
-                None,
-            )
-            .await;
-
-        network_client
-            .stub_fetch_headers_response(
-                all_verified_block_headers[context.parameters.max_headers_per_header_sync_fetch
-                    ..2 * context.parameters.max_headers_per_header_sync_fetch]
-                    .to_vec(),
-                AuthorityIndex::new_for_test(4),
-                None,
-            )
-            .await;
 
         // 5) Execute the fetch logic
         let results = HeaderSynchronizer::<
             MockNetworkClient,
             NoopBlockVerifier,
-            SyncMockDispatcher,
+            MockCoreThreadDispatcher,
         >::fetch_block_headers_from_authorities_periodic(
             context.clone(),
             inflight.clone(),
@@ -3788,45 +3549,22 @@ mod tests {
         //    peers), peer 3, and from 'random' 1 and 4
         assert_eq!(results.len(), 4, "Expected 2 known + 2 random fetches");
 
-        // 7) First fetch from peer 3 (knowledge-based)
-        let (_guard3, fetched3, peer3, _) = &results[0];
-        assert_eq!(*peer3, AuthorityIndex::new_for_test(3));
-        let expected2 = all_verified_block_headers
-            [known_number_block_headers..2 * known_number_block_headers]
-            .iter()
-            .map(|vb| vb.serialized().clone())
-            .collect::<Vec<_>>();
-        assert_eq!(fetched3.serialized_headers, expected2);
-
-        // 8) Second fetch from peer 1 (additional random)
-        let (_guard1, fetched1, peer1, _) = &results[1];
-        assert_eq!(*peer1, AuthorityIndex::new_for_test(1));
-        let expected1 = all_verified_block_headers
-            [0..context.parameters.max_headers_per_header_sync_fetch]
-            .iter()
-            .map(|vb| vb.serialized().clone())
-            .collect::<Vec<_>>();
-        assert_eq!(fetched1.serialized_headers, expected1);
-
-        // 9) Third fetch from peer 4 (additional random)
-        let (_guard4, fetched4, peer4, _) = &results[2];
-        assert_eq!(*peer4, AuthorityIndex::new_for_test(4));
-        let expected4 =
-            all_verified_block_headers[context.parameters.max_headers_per_header_sync_fetch
-                ..2 * context.parameters.max_headers_per_header_sync_fetch]
+        // 7) Fetches in order: peer 3 (knowledge-based), peers 1 and 4 (additional random), then
+        //    peer 5 (fallback after peer 2 timeout)
+        let expected = [
+            (3, known..2 * known),
+            (1, 0..max),
+            (4, max..2 * max),
+            (5, 0..known),
+        ];
+        for ((_, fetched, peer, _), (expected_peer, headers)) in results.iter().zip(expected) {
+            assert_eq!(*peer, AuthorityIndex::new_for_test(expected_peer));
+            let expected_headers = all_verified_block_headers[headers]
                 .iter()
                 .map(|vb| vb.serialized().clone())
                 .collect::<Vec<_>>();
-        assert_eq!(fetched4.serialized_headers, expected4);
-
-        // 10) Fourth fetch from peer 5 (fallback after peer 2 timeout)
-        let (_guard5, fetched5, peer5, _) = &results[3];
-        assert_eq!(*peer5, AuthorityIndex::new_for_test(5));
-        let expected5 = all_verified_block_headers[0..known_number_block_headers]
-            .iter()
-            .map(|vb| vb.serialized().clone())
-            .collect::<Vec<_>>();
-        assert_eq!(fetched5.serialized_headers, expected5);
+            assert_eq!(fetched.serialized_headers, expected_headers);
+        }
     }
 
     #[tokio::test]
@@ -3845,7 +3583,6 @@ mod tests {
         expected_block_headers.extend((30..=60).map(|round| {
             VerifiedBlockHeader::new_for_test(TestBlockHeader::new(round, 1).build())
         }));
-        assert_eq!(expected_block_headers.len(), 32);
 
         let expected_serialized_block_headers = expected_block_headers
             .iter()

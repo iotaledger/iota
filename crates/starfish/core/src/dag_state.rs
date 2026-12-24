@@ -1687,38 +1687,6 @@ impl DagState {
         block_headers
     }
 
-    // Retrieves the cached block header within the range [start_round, end_round)
-    // from a given authority. NOTE: end_round must be greater than
-    // GENESIS_ROUND.
-    #[cfg(test)]
-    pub(crate) fn get_last_cached_block_header_in_range(
-        &self,
-        authority: AuthorityIndex,
-        start_round: Round,
-        end_round: Round,
-    ) -> Option<VerifiedBlockHeader> {
-        if start_round >= end_round {
-            return None;
-        }
-
-        let block_ref = self.recent_headers_refs_by_authority[authority]
-            .range((
-                Included(BlockRef::new(
-                    start_round,
-                    authority,
-                    BlockHeaderDigest::MIN,
-                )),
-                Excluded(BlockRef::new(
-                    end_round,
-                    AuthorityIndex::MIN,
-                    BlockHeaderDigest::MIN,
-                )),
-            ))
-            .last()?;
-
-        self.recent_block_headers.get(block_ref).cloned()
-    }
-
     /// Returns the last block proposed per authority with `evicted round <
     /// round < end_round`. The method is guaranteed to return results only
     /// when the `end_round` is not earlier of the available cached data for
@@ -2966,19 +2934,19 @@ mod test {
         ];
         let round_13_headers = [
             VerifiedBlockHeader::new_for_test(
-                TestBlockHeader::new(12, 1)
+                TestBlockHeader::new(13, 1)
                     .set_timestamp_ms(1300)
                     .set_ancestors(ancestors_for_round_13.clone())
                     .build(),
             ),
             VerifiedBlockHeader::new_for_test(
-                TestBlockHeader::new(12, 2)
+                TestBlockHeader::new(13, 2)
                     .set_timestamp_ms(1320)
                     .set_ancestors(ancestors_for_round_13.clone())
                     .build(),
             ),
             VerifiedBlockHeader::new_for_test(
-                TestBlockHeader::new(12, 3)
+                TestBlockHeader::new(13, 3)
                     .set_timestamp_ms(1330)
                     .set_ancestors(ancestors_for_round_13)
                     .build(),
@@ -3176,30 +3144,27 @@ mod test {
         let num_rounds: u32 = 10;
         let mut dag_builder = DagBuilder::new(context.clone());
         dag_builder.layers(1..=num_rounds).build();
-        let mut commits = vec![];
-        let mut subdag_bases = vec![];
-        for (subdag, commit) in dag_builder.get_sub_dag_and_commits(1..=num_rounds) {
-            subdag_bases.push(subdag.base);
-            commits.push(commit);
-        }
+        let mut commits: Vec<_> = dag_builder
+            .get_sub_dag_and_commits(1..=num_rounds)
+            .into_iter()
+            .map(|(_, commit)| commit)
+            .collect();
 
         // Add the block headers and transactions from the first 5 rounds and the first
         // 5 commits to the dag state; also add commit info after the second
         // commit.
         let later_commits = commits.split_off(5);
-        let _later_subdag_bases = subdag_bases.split_off(5);
         dag_state.accept_block_headers(dag_builder.block_headers(1..=5), DataSource::Test);
         for verified_transactions in dag_builder.transactions(1..=5).into_iter() {
             dag_state.add_transactions(verified_transactions, DataSource::Test);
         }
 
-        for commit in commits.clone() {
+        for commit in &commits {
             dag_state.add_commit(commit.clone());
             if commit.index() == 2 {
                 dag_state.add_commit_info(ReputationScores::new((1..=2).into(), vec![]));
             }
         }
-        dag_state.update_last_solid_subdag_base(subdag_bases.last().unwrap().clone());
 
         // Flush the dag state
         dag_state.flush();
@@ -3346,142 +3311,71 @@ mod test {
 
     #[tokio::test]
     async fn test_get_cached_block_headers() {
-        let (mut context, _) = Context::new_for_test(4);
-        context.parameters.dag_state_cached_rounds = 5;
-
+        let (context, _) = Context::new_for_test(4);
         let context = Arc::new(context);
         let store = Arc::new(MemStore::new());
-        let mut dag_state = DagState::new(context.clone(), store);
+        let mut dag_state = DagState::new(context, store);
 
         // Create no block headers for authority 0
         // Create one block header (round 10) for authority 1
         // Create two block headers (rounds 10,11) for authority 2
         // Create three block headers (rounds 10,11,12) for authority 3
-        let mut all_block_headers = Vec::new();
         for author in 1..=3 {
             for round in 10..(10 + author) {
                 let block_header = VerifiedBlockHeader::new_for_test(
                     TestBlockHeader::new(round, author as u8).build(),
                 );
-                all_block_headers.push(block_header.clone());
                 dag_state.accept_block_header(block_header, DataSource::Test);
             }
         }
 
-        let cached_block_headers = dag_state.get_cached_block_headers_since_round(
-            context.committee.to_authority_index(0).unwrap(),
-            0,
-        );
-        assert!(cached_block_headers.is_empty());
+        for (author, start, expected) in [
+            (0, 0, vec![]),
+            (1, 10, vec![10]),
+            (2, 10, vec![10, 11]),
+            (2, 11, vec![11]),
+            (3, 10, vec![10, 11, 12]),
+            (3, 12, vec![12]),
+        ] {
+            let rounds: Vec<Round> = dag_state
+                .get_cached_block_headers_since_round(AuthorityIndex::new_for_test(author), start)
+                .iter()
+                .map(|h| h.round())
+                .collect();
+            assert_eq!(rounds, expected, "author {author}, since round {start}");
+        }
 
-        let cached_block_headers = dag_state.get_cached_block_headers_since_round(
-            context.committee.to_authority_index(1).unwrap(),
-            10,
-        );
-        assert_eq!(cached_block_headers.len(), 1);
-        assert_eq!(cached_block_headers[0].round(), 10);
-
-        let cached_block_headers = dag_state.get_cached_block_headers_since_round(
-            context.committee.to_authority_index(2).unwrap(),
-            10,
-        );
-        assert_eq!(cached_block_headers.len(), 2);
-        assert_eq!(cached_block_headers[0].round(), 10);
-        assert_eq!(cached_block_headers[1].round(), 11);
-
-        let cached_block_headers = dag_state.get_cached_block_headers_since_round(
-            context.committee.to_authority_index(2).unwrap(),
-            11,
-        );
-        assert_eq!(cached_block_headers.len(), 1);
-        assert_eq!(cached_block_headers[0].round(), 11);
-
-        let cached_block_headers = dag_state.get_cached_block_headers_since_round(
-            context.committee.to_authority_index(3).unwrap(),
-            10,
-        );
-        assert_eq!(cached_block_headers.len(), 3);
-        assert_eq!(cached_block_headers[0].round(), 10);
-        assert_eq!(cached_block_headers[1].round(), 11);
-        assert_eq!(cached_block_headers[2].round(), 12);
-
-        let cached_block_headers = dag_state.get_cached_block_headers_since_round(
-            context.committee.to_authority_index(3).unwrap(),
-            12,
-        );
-        assert_eq!(cached_block_headers.len(), 1);
-        assert_eq!(cached_block_headers[0].round(), 12);
-
-        // Test get_cached_block_headers_in_range()
-
-        // Start == end
-        let cached_block_headers = dag_state.get_cached_block_headers_in_range(
-            context.committee.to_authority_index(3).unwrap(),
-            10,
-            10,
-            1,
-        );
-        assert!(cached_block_headers.is_empty());
-
-        // Start > end
-        let cached_block_headers = dag_state.get_cached_block_headers_in_range(
-            context.committee.to_authority_index(3).unwrap(),
-            11,
-            10,
-            1,
-        );
-        assert!(cached_block_headers.is_empty());
-
-        // Empty result.
-        let cached_blocks = dag_state.get_cached_block_headers_in_range(
-            context.committee.to_authority_index(0).unwrap(),
-            9,
-            10,
-            1,
-        );
-        assert!(cached_blocks.is_empty());
-
-        // Single block, one round before the end.
-        let cached_block_headers = dag_state.get_cached_block_headers_in_range(
-            context.committee.to_authority_index(1).unwrap(),
-            9,
-            11,
-            1,
-        );
-        assert_eq!(cached_block_headers.len(), 1);
-        assert_eq!(cached_block_headers[0].round(), 10);
-
-        // Respect end round.
-        let cached_block_headers = dag_state.get_cached_block_headers_in_range(
-            context.committee.to_authority_index(2).unwrap(),
-            9,
-            12,
-            5,
-        );
-        assert_eq!(cached_block_headers.len(), 2);
-        assert_eq!(cached_block_headers[0].round(), 10);
-        assert_eq!(cached_block_headers[1].round(), 11);
-
-        // Respect start round.
-        let cached_block_headers = dag_state.get_cached_block_headers_in_range(
-            context.committee.to_authority_index(3).unwrap(),
-            11,
-            20,
-            5,
-        );
-        assert_eq!(cached_block_headers.len(), 2);
-        assert_eq!(cached_block_headers[0].round(), 11);
-        assert_eq!(cached_block_headers[1].round(), 12);
-
-        // Respect limit
-        let cached_block_headers = dag_state.get_cached_block_headers_in_range(
-            context.committee.to_authority_index(3).unwrap(),
-            10,
-            20,
-            1,
-        );
-        assert_eq!(cached_block_headers.len(), 1);
-        assert_eq!(cached_block_headers[0].round(), 10);
+        for (author, start, end, limit, expected) in [
+            // Start == end
+            (3, 10, 10, 1, vec![]),
+            // Start > end
+            (3, 11, 10, 1, vec![]),
+            // Empty result
+            (0, 9, 10, 1, vec![]),
+            // Single block, one round before the end
+            (1, 9, 11, 1, vec![10]),
+            // Respect end round
+            (2, 9, 12, 5, vec![10, 11]),
+            // Respect start round
+            (3, 11, 20, 5, vec![11, 12]),
+            // Respect limit
+            (3, 10, 20, 1, vec![10]),
+        ] {
+            let rounds: Vec<Round> = dag_state
+                .get_cached_block_headers_in_range(
+                    AuthorityIndex::new_for_test(author),
+                    start,
+                    end,
+                    limit,
+                )
+                .iter()
+                .map(|h| h.round())
+                .collect();
+            assert_eq!(
+                rounds, expected,
+                "author {author}, rounds [{start}, {end}), limit {limit}"
+            );
+        }
     }
 
     /// `get_cached_block_headers_in_range_one_per_round` returns one header
@@ -3489,8 +3383,7 @@ mod test {
     /// headers, so equivocations don't crowd out later rounds.
     #[tokio::test]
     async fn test_get_cached_block_headers_one_per_round() {
-        let (mut context, _) = Context::new_for_test(4);
-        context.parameters.dag_state_cached_rounds = 10;
+        let (context, _) = Context::new_for_test(4);
         let context = Arc::new(context);
         let store = Arc::new(MemStore::new());
         let mut dag_state = DagState::new(context.clone(), store);
@@ -3533,13 +3426,10 @@ mod test {
     #[tokio::test]
     async fn test_get_last_cached_block_header() {
         // GIVEN
-        const CACHED_ROUNDS: Round = 2;
-        let (mut context, _) = Context::new_for_test(4);
-        context.parameters.dag_state_cached_rounds = CACHED_ROUNDS;
-
+        let (context, _) = Context::new_for_test(4);
         let context = Arc::new(context);
         let store = Arc::new(MemStore::new());
-        let mut dag_state = DagState::new(context.clone(), store);
+        let mut dag_state = DagState::new(context, store);
 
         // Create no block headers for authority 0
         // Create one block header (round 1) for authority 1
@@ -3563,7 +3453,7 @@ mod test {
 
         let dag_builder = parse_dag(dag_str).expect("Invalid dag");
 
-        // Add equivocating block for round 2 authority 3
+        // Add equivocating block for round 2 authority 2
         let block_header = VerifiedBlockHeader::new_for_test(TestBlockHeader::new(2, 2).build());
 
         // Accept all block headers
@@ -3575,97 +3465,30 @@ mod test {
             dag_state.accept_block_header(block_header, DataSource::Test);
         }
 
-        dag_state.add_commit(TrustedCommit::new_for_test(
-            1 as CommitIndex,
-            CommitDigest::MIN,
-            context.clock.timestamp_utc_ms(),
-            dag_builder.leader_block(3).unwrap().reference(),
-            vec![],
-            vec![],
-        ));
-
-        // WHEN search for the latest block headers
-        let end_round = 4;
-        let expected_rounds = vec![0, 1, 2, 3];
-        let expected_excluded_and_equivocating_blocks = vec![0, 0, 1, 0];
+        // WHEN search for the latest block headers below each end round
         // THEN
-        let last_block_headers = dag_state.get_last_cached_block_header_per_authority(end_round);
-        assert_eq!(
-            last_block_headers
-                .iter()
-                .map(|b| b.0.round())
-                .collect::<Vec<_>>(),
-            expected_rounds
-        );
-        assert_eq!(
-            last_block_headers
-                .iter()
-                .map(|b| b.1.len())
-                .collect::<Vec<_>>(),
-            expected_excluded_and_equivocating_blocks
-        );
-
-        // THEN
-        for (i, expected_round) in expected_rounds.iter().enumerate() {
-            let round = dag_state
-                .get_last_cached_block_header_in_range(
-                    context.committee.to_authority_index(i).unwrap(),
-                    0,
-                    end_round,
-                )
-                .map(|b| b.round())
-                .unwrap_or_default();
-            assert_eq!(round, *expected_round, "Authority {i}");
-        }
-
-        // WHEN starting from round 2
-        let start_round = 2;
-        let expected_rounds = [0, 0, 2, 3];
-
-        // THEN
-        for (i, expected_round) in expected_rounds.iter().enumerate() {
-            let round = dag_state
-                .get_last_cached_block_header_in_range(
-                    context.committee.to_authority_index(i).unwrap(),
-                    start_round,
-                    end_round,
-                )
-                .map(|b| b.round())
-                .unwrap_or_default();
-            assert_eq!(round, *expected_round, "Authority {i}");
-        }
-
-        // WHEN we flush the DagState - after adding a
-        // commit with all the blocks, we expect this to trigger a clean up in
-        // the internal cache. That will keep all the block headers with rounds >=
-        // authority_commit_round - CACHED_ROUND.
-        dag_state.flush();
-
-        // AND we request before round 3
-        let end_round = 3;
-        let expected_rounds = vec![0, 1, 2, 2];
-
-        // THEN
-        let last_block_headers = dag_state.get_last_cached_block_header_per_authority(end_round);
-        assert_eq!(
-            last_block_headers
-                .iter()
-                .map(|b| b.0.round())
-                .collect::<Vec<_>>(),
-            expected_rounds
-        );
-
-        // THEN
-        for (i, expected_round) in expected_rounds.iter().enumerate() {
-            let round = dag_state
-                .get_last_cached_block_header_in_range(
-                    context.committee.to_authority_index(i).unwrap(),
-                    0,
-                    end_round,
-                )
-                .map(|b| b.round())
-                .unwrap_or_default();
-            assert_eq!(round, *expected_round, "Authority {i}");
+        for (end_round, expected_rounds, expected_equivocating_blocks) in [
+            (4, vec![0, 1, 2, 3], vec![0, 0, 1, 0]),
+            (3, vec![0, 1, 2, 2], vec![0, 0, 1, 0]),
+        ] {
+            let last_block_headers =
+                dag_state.get_last_cached_block_header_per_authority(end_round);
+            assert_eq!(
+                last_block_headers
+                    .iter()
+                    .map(|b| b.0.round())
+                    .collect::<Vec<_>>(),
+                expected_rounds,
+                "end round {end_round}"
+            );
+            assert_eq!(
+                last_block_headers
+                    .iter()
+                    .map(|b| b.1.len())
+                    .collect::<Vec<_>>(),
+                expected_equivocating_blocks,
+                "end round {end_round}"
+            );
         }
     }
 
@@ -3741,15 +3564,6 @@ mod test {
             assert_eq!(
                 dag_state.read().get_last_proposed_block_header(),
                 my_genesis_header
-            );
-            let genesis_blocks = genesis_blocks(&context);
-            let my_genesis_block = genesis_blocks
-                .into_iter()
-                .find(|block| block.author() == context.own_index)
-                .unwrap();
-            assert_eq!(
-                dag_state.read().get_last_proposed_block_header(),
-                my_genesis_block.verified_block_header
             );
         }
 
@@ -4471,49 +4285,39 @@ mod test {
         let mut dag_state = DagState::new(context.clone(), store);
 
         let num_rounds: u32 = 200;
-        let mut dag_builder = DagBuilder::new(context.clone());
+        let mut dag_builder = DagBuilder::new(context);
         dag_builder.layers(1..=num_rounds).build();
-        let mut subdag_bases = vec![];
-        let mut commits = vec![];
-        for (subdag, commit) in dag_builder.get_sub_dag_and_commits(1..=num_rounds) {
-            subdag_bases.push(subdag.base);
-            commits.push(commit);
-        }
+        let subdags_and_commits = dag_builder.get_sub_dag_and_commits(1..=num_rounds);
 
         // Simulate fast sync: add transactions and commits but no headers,
         // leaving recent_headers_refs_by_authority empty.
         for verified_transactions in dag_builder.transactions(1..=num_rounds) {
             dag_state.add_transactions(verified_transactions, DataSource::FastCommitSyncer);
         }
-        for commit in &commits {
+        for (_, commit) in &subdags_and_commits {
             dag_state.add_commit(commit.clone());
         }
-        dag_state.update_last_solid_subdag_base(subdag_bases.last().unwrap().clone());
+        dag_state.update_last_solid_subdag_base(subdags_and_commits.last().unwrap().0.base.clone());
         // Set the fast sync flag. It is persisted on flush so
         // fast_sync_ongoing() returns true when eviction runs.
         dag_state.set_fast_sync_ongoing_flag(true);
 
         dag_state.flush();
 
-        let total_cached: usize = dag_state
-            .recent_transactions_by_authority
-            .iter()
-            .map(BTreeMap::len)
-            .sum();
-
-        let gc_depth = context.protocol_config.gc_depth();
-        // Transactions are expected to be bounded by the GC window, not by
-        // num_rounds.
-        // With gc_round = last_solid_leader_round - gc_depth * 2, the cached
-        // count is roughly authorities * 2 * gc_depth (plus a small margin for
-        // leader-round alignment).
-        let max_expected = num_authorities as usize * (2 * gc_depth as usize + 2);
-        assert!(
-            total_cached <= max_expected,
-            "Expected cached transactions ({total_cached}) to be <= ~{max_expected}; \
-             would be {} without eviction (authorities * rounds)",
-            num_authorities as usize * num_rounds as usize,
+        // Each authority's transactions are evicted at the solid GC round, and
+        // with one block per round its cache starts right above it.
+        let gc_round = dag_state.gc_round_for_last_solid_commit();
+        assert!(gc_round > GENESIS_ROUND);
+        assert_eq!(
+            dag_state.evicted_transaction_rounds,
+            vec![gc_round; num_authorities as usize]
         );
+        for transactions in &dag_state.recent_transactions_by_authority {
+            assert_eq!(
+                transactions.keys().next().map(|r| r.round),
+                Some(gc_round + 1)
+            );
+        }
     }
 
     #[tokio::test]

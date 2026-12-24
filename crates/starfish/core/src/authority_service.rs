@@ -2568,7 +2568,6 @@ mod tests {
             TestBlockHeader::new_with_commitment(1, 0, &context, &mut encoder).build(),
         );
 
-        let service = fixture.authority_service.clone();
         let serialized_block_bundle = SerializedBlockBundle::try_from(input_block.clone()).unwrap();
 
         // Test sending a block from wrong peer
@@ -2590,18 +2589,16 @@ mod tests {
         }
 
         // Now send from correct peer
-        tokio::spawn(async move {
-            service
-                .handle_subscribed_block_bundle(
-                    context.committee.to_authority_index(0).unwrap(),
-                    serialized_block_bundle,
-                    &mut encoder,
-                    &mut StreamPosition::default(),
-                )
-                .await
-                .unwrap();
-        });
-        sleep(Duration::from_millis(200)).await; // wait for the block to be processed
+        fixture
+            .authority_service
+            .handle_subscribed_block_bundle(
+                context.committee.to_authority_index(0).unwrap(),
+                serialized_block_bundle,
+                &mut encoder,
+                &mut StreamPosition::default(),
+            )
+            .await
+            .unwrap();
         let blocks = fixture.core_dispatcher.get_blocks();
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0], input_block);
@@ -3333,8 +3330,6 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
-        let service = fixture.authority_service.clone();
-
         let block_bundle_with_big_rounds = BlockBundle {
             verified_block: input_block.clone(),
             verified_headers: headers.clone(),
@@ -3347,7 +3342,7 @@ mod tests {
         )
         .unwrap();
 
-        // Send a bundle with too many headers
+        // Send a bundle with headers not below the round of its block
         let result = fixture
             .authority_service
             .handle_subscribed_block_bundle(
@@ -3439,18 +3434,16 @@ mod tests {
         .unwrap();
 
         // Send a correct bundle
-        tokio::spawn(async move {
-            service
-                .handle_subscribed_block_bundle(
-                    context.committee.to_authority_index(0).unwrap(),
-                    serialized_block_bundle,
-                    &mut encoder,
-                    &mut StreamPosition::default(),
-                )
-                .await
-                .unwrap();
-        });
-        sleep(Duration::from_millis(200)).await; // wait for the block to be processed
+        fixture
+            .authority_service
+            .handle_subscribed_block_bundle(
+                context.committee.to_authority_index(0).unwrap(),
+                serialized_block_bundle,
+                &mut encoder,
+                &mut StreamPosition::default(),
+            )
+            .await
+            .unwrap();
         let blocks = fixture.core_dispatcher.get_blocks();
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0], input_block);
@@ -4240,15 +4233,15 @@ mod tests {
             "Should receive {expected_number} missed blocks",
         );
 
-        // Check the correctness of the received blocks
-        for (i, bundle) in received_bundles.into_iter().enumerate() {
-            let serialized_block_and_headers =
-                SerializedBlockBundleParts::try_from(bundle).unwrap();
+        // Decodes a served bundle into its block, checked against its
+        // transactions commitment, and its serialized headers.
+        let mut decode_bundle = |bundle: SerializedBlockBundle| {
+            let parts = SerializedBlockBundleParts::try_from(bundle).unwrap();
             let SerializedHeaderAndTransactions {
                 serialized_block_header,
                 serialized_transactions,
             } = SerializedHeaderAndTransactions::try_from(SerializedBlock {
-                serialized_block: serialized_block_and_headers.serialized_block,
+                serialized_block: parts.serialized_block,
             })
             .unwrap();
 
@@ -4276,7 +4269,15 @@ mod tests {
                 Some(verified_block_header.digest()),
                 serialized_transactions,
             );
-            let verified_block = VerifiedBlock::new(verified_block_header, verified_transactions);
+            (
+                VerifiedBlock::new(verified_block_header, verified_transactions),
+                parts.serialized_headers,
+            )
+        };
+
+        // Check the correctness of the received blocks
+        for (i, bundle) in received_bundles.into_iter().enumerate() {
+            let (verified_block, _) = decode_bundle(bundle);
             assert_eq!(
                 verified_block.round(),
                 (i as u32) + last_received_round + 1,
@@ -4326,41 +4327,7 @@ mod tests {
 
         // Check blocks from the second batch
         for (i, bundle) in received_bundles.into_iter().enumerate() {
-            let serialized_block_bundle_parts =
-                SerializedBlockBundleParts::try_from(bundle).unwrap();
-            let SerializedHeaderAndTransactions {
-                serialized_block_header,
-                serialized_transactions,
-            } = SerializedHeaderAndTransactions::try_from(SerializedBlock {
-                serialized_block: serialized_block_bundle_parts.serialized_block,
-            })
-            .unwrap();
-
-            let signed_block_header: SignedBlockHeader = bcs::from_bytes(&serialized_block_header)
-                .map_err(ConsensusError::MalformedHeader)
-                .unwrap();
-            assert_eq!(
-                signed_block_header.transactions_commitment(),
-                TransactionsCommitment::compute_transactions_commitment(
-                    &serialized_transactions,
-                    &context,
-                    &mut encoder
-                )
-                .unwrap()
-            );
-
-            let verified_block_header =
-                VerifiedBlockHeader::new_verified(signed_block_header, serialized_block_header);
-            let transactions: Vec<Transaction> = bcs::from_bytes(&serialized_transactions)
-                .map_err(ConsensusError::MalformedTransactions)
-                .unwrap();
-            let verified_transactions = CommitmentVerifiedTransactions::new(
-                transactions,
-                verified_block_header.transaction_ref(),
-                Some(verified_block_header.digest()),
-                serialized_transactions,
-            );
-            let verified_block = VerifiedBlock::new(verified_block_header, verified_transactions);
+            let (verified_block, serialized_headers) = decode_bundle(bundle);
             assert_eq!(
                 verified_block.round(),
                 (i as u32) + first_batch_end_exclusive,
@@ -4373,7 +4340,7 @@ mod tests {
             );
 
             let mut authorities = vec![];
-            for serialized_header in serialized_block_bundle_parts.serialized_headers {
+            for serialized_header in serialized_headers {
                 let signed_header: SignedBlockHeader = bcs::from_bytes(&serialized_header)
                     .map_err(ConsensusError::MalformedHeader)
                     .unwrap();
@@ -4418,18 +4385,10 @@ mod tests {
         dag_builder.layers(1..=rounds).build();
         dag_builder.persist_all_blocks(fixture.dag_state.clone());
 
-        // Get all block headers
-        let mut all_block_headers: Vec<Vec<VerifiedBlockHeader>> = vec![];
-        for round in 0..=rounds {
-            all_block_headers.push(dag_builder.block_headers(round..=round));
-        }
-
-        let block_refs_to_request: Vec<BlockRef> = (1..=rounds)
-            .flat_map(|round| {
-                all_block_headers[round as usize]
-                    .iter()
-                    .map(|bh| bh.reference())
-            })
+        let block_refs_to_request: Vec<BlockRef> = dag_builder
+            .block_headers(1..=rounds)
+            .iter()
+            .map(|header| header.reference())
             .collect();
 
         let peer = context.committee.to_authority_index(1).unwrap();
@@ -4448,23 +4407,11 @@ mod tests {
             .await
             .unwrap();
 
-        // Verify that we received requested block headers
+        // The first requested headers, up to the fetch limit, in request order.
         assert_eq!(
-            truncated_headers.len(),
-            context.parameters.max_headers_per_commit_sync_fetch,
-            "Should receive {} block headers",
-            context.parameters.max_headers_per_commit_sync_fetch
+            header_refs(&truncated_headers),
+            block_refs_to_request[..context.parameters.max_headers_per_commit_sync_fetch]
         );
-
-        // Check the correctness of the received blocks
-        for (i, serialized_block_header) in truncated_headers.into_iter().enumerate() {
-            let signed_block_header: SignedBlockHeader = bcs::from_bytes(&serialized_block_header)
-                .map_err(ConsensusError::MalformedHeader)
-                .unwrap();
-            let verified_block_header =
-                VerifiedBlockHeader::new_verified(signed_block_header, serialized_block_header);
-            assert_eq!(verified_block_header.reference(), block_refs_to_request[i],);
-        }
 
         // A repeated ref is served once, in the order of its first occurrence.
         let (first, second) = (block_refs_to_request[0], block_refs_to_request[1]);
@@ -4500,18 +4447,10 @@ mod tests {
         dag_builder.layers(1..=rounds).build();
         dag_builder.persist_all_blocks(fixture.dag_state.clone());
 
-        // Get all block headers
-        let mut all_block_headers: Vec<Vec<VerifiedBlockHeader>> = vec![];
-        for round in 0..=rounds {
-            all_block_headers.push(dag_builder.block_headers(round..=round));
-        }
-
-        let mut block_refs_to_request: Vec<BlockRef> = (5..=rounds)
-            .flat_map(|round| {
-                all_block_headers[round as usize]
-                    .iter()
-                    .map(|bh| bh.reference())
-            })
+        let mut block_refs_to_request: Vec<BlockRef> = dag_builder
+            .block_headers(5..=rounds)
+            .iter()
+            .map(|header| header.reference())
             .collect();
 
         let peer = context.committee.to_authority_index(1).unwrap();
@@ -4545,23 +4484,11 @@ mod tests {
             .await
             .unwrap();
 
-        // Verify that we received requested block headers
+        // The first requested headers, up to the fetch limit, in request order.
         assert_eq!(
-            truncated_headers.len(),
-            context.parameters.max_headers_per_header_sync_fetch,
-            "Should receive {} block headers",
-            context.parameters.max_headers_per_header_sync_fetch
+            header_refs(&truncated_headers),
+            block_refs_to_request[..context.parameters.max_headers_per_header_sync_fetch]
         );
-
-        // Check the correctness of the received blocks
-        for (i, serialized_block_header) in truncated_headers.into_iter().enumerate() {
-            let signed_block_header: SignedBlockHeader = bcs::from_bytes(&serialized_block_header)
-                .map_err(ConsensusError::MalformedHeader)
-                .unwrap();
-            let verified_block_header =
-                VerifiedBlockHeader::new_verified(signed_block_header, serialized_block_header);
-            assert_eq!(verified_block_header.reference(), block_refs_to_request[i],);
-        }
 
         // check that missing headers from previous rounds would be added
         block_refs_to_request.truncate(context.parameters.max_headers_per_header_sync_fetch / 2);
@@ -4693,7 +4620,6 @@ mod tests {
         // Set up DAG with blocks
         let mut dag_builder = DagBuilder::new(context.clone());
         dag_builder.layers(1..=rounds).build();
-        // dag_builder.persist_all_blocks(dag_state.clone());
 
         // Get all block headers
         let mut all_block_headers: Vec<Vec<VerifiedBlockHeader>> = vec![];
@@ -4710,12 +4636,12 @@ mod tests {
 
         // Manually construct headers with commit votes
         let range = CommitRange::new(1..=rounds);
-        let commits = store.scan_commits(range.clone()).unwrap();
-        let mut commit_refs = vec![];
-        for commit in commits {
-            let commit_ref = commit.reference();
-            commit_refs.push(commit_ref);
-        }
+        let commit_refs: Vec<CommitRef> = store
+            .scan_commits(range.clone())
+            .unwrap()
+            .iter()
+            .map(TrustedCommit::reference)
+            .collect();
         let mut new_block_headers = vec![];
         let refs_to_headers_from_prev_round = all_block_headers[rounds as usize]
             .iter()
@@ -5015,7 +4941,6 @@ mod tests {
             parameters: Parameters {
                 max_transactions_per_transaction_sync_fetch: 20,
                 max_transactions_per_commit_sync_fetch: 10,
-                enable_fast_commit_syncer: true,
                 dag_state_cached_rounds: 5,
                 ..context.parameters
             },
@@ -5266,26 +5191,7 @@ mod tests {
 
         // THEN: each returned header should match the corresponding input ref at the
         // same index
-        assert_eq!(
-            returned_headers.len(),
-            interleaved_refs.len(),
-            "Should receive all requested headers"
-        );
-        for (i, serialized_block_header) in returned_headers.into_iter().enumerate() {
-            let signed_block_header: SignedBlockHeader = bcs::from_bytes(&serialized_block_header)
-                .map_err(ConsensusError::MalformedHeader)
-                .unwrap();
-            let verified_block_header =
-                VerifiedBlockHeader::new_verified(signed_block_header, serialized_block_header);
-            assert_eq!(
-                verified_block_header.reference(),
-                interleaved_refs[i],
-                "Header at index {i} should match requested ref. \
-                 Expected {:?}, got {:?}",
-                interleaved_refs[i],
-                verified_block_header.reference()
-            );
-        }
+        assert_eq!(header_refs(&returned_headers), interleaved_refs);
 
         let transaction_refs_by_block: BTreeMap<_, _> = headers_by_round
             .iter()
@@ -5304,15 +5210,7 @@ mod tests {
             .try_concat()
             .await
             .unwrap();
-        let returned_refs: Vec<TransactionRef> = returned_transactions
-            .iter()
-            .map(|transaction| {
-                bcs::from_bytes::<SerializedTransactionsV2>(transaction)
-                    .unwrap()
-                    .transaction_ref
-            })
-            .collect();
-        assert_eq!(returned_refs, transaction_refs);
+        assert_eq!(entry_refs(&returned_transactions), transaction_refs);
     }
 
     #[test]
@@ -6173,14 +6071,7 @@ mod tests {
             .unwrap();
 
         let chunk = response.next().await.unwrap().unwrap();
-        let served: Vec<BlockRef> = chunk
-            .into_iter()
-            .map(|serialized| {
-                let signed: SignedBlockHeader = bcs::from_bytes(&serialized).unwrap();
-                VerifiedBlockHeader::new_verified(signed, serialized).reference()
-            })
-            .collect();
-        assert_eq!(served, block_refs);
+        assert_eq!(header_refs(&chunk), block_refs);
         assert!(response.next().await.is_none());
     }
 
@@ -6219,7 +6110,6 @@ mod tests {
 
         let served = header_refs(&messages.concat());
         assert!(messages.len() > 1);
-        assert_eq!(served.len(), block_refs.len());
         assert_eq!(served, block_refs);
     }
 

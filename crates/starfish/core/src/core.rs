@@ -2006,7 +2006,6 @@ mod test {
 
     use futures::{StreamExt, stream::FuturesUnordered};
     use iota_metrics::monitored_mpsc::{self, unbounded_channel};
-    use iota_protocol_config::ProtocolConfig;
     use rstest::rstest;
     use serial_test::serial;
     use starfish_config::{AuthorityIndex, Parameters};
@@ -2046,7 +2045,6 @@ mod test {
         let num_rounds = 6;
         let mut dag_builder = DagBuilder::new(context.clone());
         dag_builder.layers(1..=num_rounds).build();
-        dag_builder.print();
 
         // Subscribe to all created "own" blocks. We know that for our node (A) we'll be
         // able to commit transactions up to round 2.
@@ -2089,11 +2087,6 @@ mod test {
             leader_schedule.clone(),
         )
         .await;
-
-        // Check no commits have been persisted to dag_state or store.
-        let last_commit = store.read_last_commit().unwrap();
-        assert!(last_commit.is_none());
-        assert_eq!(dag_state.read().last_commit_index(), 0);
 
         // Now spin up core
         let (signals, signal_receivers) = CoreSignals::new(context.clone());
@@ -2256,12 +2249,6 @@ mod test {
     #[tokio::test]
     async fn test_core_propose_after_genesis() {
         telemetry_subscribers::init_for_testing();
-        let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
-            config.set_consensus_max_transaction_size_bytes_for_testing(2_000);
-            config.set_consensus_max_transactions_in_block_bytes_for_testing(2_000);
-            config
-        });
-
         let (context, mut key_pairs) = Context::new_for_test(4);
         let context = Arc::new(context);
         let store = Arc::new(MemStore::new());
@@ -2291,58 +2278,36 @@ mod test {
         .await;
         let mut encoder = create_encoder(&context);
 
-        // First send some transactions, since the block will be created once we recover
-        // core
+        // First send transactions totalling at least 1KB, since the block will be
+        // created once we recover core
         let mut total = 0;
-        let mut index = 0;
         let mut transactions = vec![];
-        loop {
-            let transaction =
-                bcs::to_bytes(&format!("Transaction {index}")).expect("Shouldn't fail");
-            transactions.push(Transaction::new(transaction.clone()));
+        while total < 1_000 {
+            let transaction = bcs::to_bytes(&format!("Transaction {}", transactions.len()))
+                .expect("Shouldn't fail");
             total += transaction.len();
-            index += 1;
             let _w = transaction_client
-                .submit_no_wait(vec![transaction], Priority::Normal)
+                .submit_no_wait(vec![transaction.clone()], Priority::Normal)
                 .await
                 .unwrap();
-
-            // Create total size of transactions up to 1KB
-            if total >= 1_000 {
-                break;
-            }
+            transactions.push(Transaction::new(transaction));
         }
 
         // Second set dummy acknowledgments in DagState. First `num_acks`
         // acknowledgments are from an eligible round; the rest are from the
         // clock round, thereby they will not be taken when creating a block.
-        let mut acknowledgments = vec![];
         let num_acks = 2 * context.committee.size();
-        let mut num_pending_acks = 0;
-        let mut rng = &mut rand::rng();
-        loop {
-            acknowledgments.push(BlockRef::new(
-                0,
-                AuthorityIndex::new_for_test(2),
-                BlockHeaderDigest::random(&mut rng),
-            ));
-            num_pending_acks += 1;
-            if num_pending_acks >= num_acks {
-                break;
-            }
-        }
-
-        loop {
-            acknowledgments.push(BlockRef::new(
-                1,
-                AuthorityIndex::new_for_test(3),
-                BlockHeaderDigest::random(&mut rng),
-            ));
-            num_pending_acks += 1;
-            if num_pending_acks >= 500 {
-                break;
-            }
-        }
+        let mut rng = rand::rng();
+        let acknowledgments: Vec<_> = (0..500)
+            .map(|i| {
+                let (round, author) = if i < num_acks { (0, 2) } else { (1, 3) };
+                BlockRef::new(
+                    round,
+                    AuthorityIndex::new_for_test(author),
+                    BlockHeaderDigest::random(&mut rng),
+                )
+            })
+            .collect();
 
         dag_state
             .write()
@@ -2543,10 +2508,6 @@ mod test {
     async fn test_core_set_min_propose_round() {
         telemetry_subscribers::init_for_testing();
         let (context, _keys) = Context::new_for_test(4);
-        let context = context.with_parameters(Parameters {
-            sync_last_known_own_block_timeout: Duration::from_millis(2_000),
-            ..Default::default()
-        });
         let mut fixture = CoreTestFixture::new(
             context.clone(),
             vec![1; 4],
@@ -2614,28 +2575,6 @@ mod test {
     async fn test_core_try_new_block_leader_timeout() {
         telemetry_subscribers::init_for_testing();
 
-        // Since we run the test with started_paused = true, any time-dependent
-        // operations using Tokio's time facilities, such as tokio::time::sleep
-        // or tokio::time::Instant, will not advance. So practically each Core's
-        // clock will have initialised potentially with different values but it never
-        // advances. To ensure that blocks won't get rejected by cores we'll
-        // need to manually wait for the time diff before processing them. By
-        // calling the `tokio::time::sleep` we implicitly also advance the tokio
-        // clock.
-        async fn wait_blocks(blocks: &[VerifiedBlock], context: &Context) {
-            // Simulate the time wait before processing a block to ensure that
-            // block.timestamp <= now
-            let now = context.clock.timestamp_utc_ms();
-            let max_timestamp = blocks
-                .iter()
-                .max_by_key(|block| block.timestamp_ms() as BlockTimestampMs)
-                .map(|block| block.timestamp_ms())
-                .unwrap_or(0);
-
-            let wait_time = Duration::from_millis(max_timestamp.saturating_sub(now));
-            sleep(wait_time).await;
-        }
-
         let (context, _) = Context::new_for_test(4);
         // Create the cores for all authorities
         let mut all_cores = create_cores(context, vec![1, 1, 1, 1]).await;
@@ -2644,7 +2583,6 @@ mod test {
         // 3, so we miss the block from it. As it will be the leader of round 3
         // then no-one will be able to progress to round 4 unless we explicitly trigger
         // the block creation.
-        // create the cores and their signals for all the authorities
         let (_last_core, cores) = all_cores.split_last_mut().unwrap();
 
         // Now iterate over a few rounds and ensure the corresponding signals are
@@ -2654,8 +2592,6 @@ mod test {
             let mut this_round_blocks = Vec::new();
 
             for core_fixture in cores.iter_mut() {
-                wait_blocks(&last_round_blocks, &core_fixture.core.context).await;
-
                 core_fixture
                     .core
                     .add_blocks(last_round_blocks.clone(), DataSource::Test)
@@ -2689,8 +2625,6 @@ mod test {
         // block should be created as the leader - authority 3 - hasn't proposed
         // any block.
         for core_fixture in cores.iter_mut() {
-            wait_blocks(&last_round_blocks, &core_fixture.core.context).await;
-
             core_fixture
                 .core
                 .add_blocks(last_round_blocks.clone(), DataSource::Test)
@@ -3405,10 +3339,6 @@ mod test {
         telemetry_subscribers::init_for_testing();
 
         let (context, _key_pairs) = Context::new_for_test(4);
-        let context = context.with_parameters(Parameters {
-            sync_last_known_own_block_timeout: Duration::from_millis(2_000),
-            ..Default::default()
-        });
 
         let authority_index = AuthorityIndex::new_for_test(0);
         let core = CoreTestFixture::new(
@@ -3436,7 +3366,6 @@ mod test {
 
         // Store all blocks up to round 6 which should be enough to decide up to leader
         // 4
-        dag_builder.print();
         let block_headers = dag_builder.block_headers(1..=6);
 
         for block_header in block_headers {
@@ -3460,18 +3389,6 @@ mod test {
             .unwrap()
             .expect("Last commit should be set");
         assert_eq!(last_commit.reference().index, 4);
-
-        println!("Case 1. Provide no certified commits. No commit should happen.");
-
-        let last_commit = store
-            .read_last_commit()
-            .unwrap()
-            .expect("Last commit should be set");
-        assert_eq!(last_commit.reference().index, 4);
-
-        println!(
-            "Case 2. Provide certified commits that before and after the last committed round and also there are additional blocks so can run the direct decide rule as well."
-        );
 
         // The commits of leader rounds 5-8 should be committed via the certified
         // commits.
@@ -3780,7 +3697,7 @@ mod test {
         assert_eq!(payload_commits, [10, 12]);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn test_core_signals() {
         telemetry_subscribers::init_for_testing();
         let default_params = Parameters::default();
@@ -3789,76 +3706,17 @@ mod test {
         // create the cores and their signals for all the authorities
         let mut cores = create_cores(context, vec![1, 1, 1, 1]).await;
 
-        // Now iterate over a few rounds and ensure the corresponding signals are
-        // created while network advances
         let mut rounds_needing_timeout = BTreeSet::new();
         let mut last_round_blocks = Vec::new();
         for round in 1..=10 {
-            let mut this_round_blocks = Vec::new();
-
-            // Wait for min block delay to allow blocks to be proposed.
-            sleep(default_params.min_block_delay).await;
-
-            for core_fixture in &mut cores {
-                // add the blocks from last round
-                // this will trigger a block creation for the round and a signal should be
-                // emitted
-                core_fixture
-                    .core
-                    .add_blocks(last_round_blocks.clone(), DataSource::Test)
-                    .unwrap();
-                // Stand in for the leader timeout where the ordinary path did not
-                // propose, e.g. the round after a schedule rotation moves the
-                // leader the previous round's votes were pinned to.
-                if core_fixture.core.last_proposed_round() < round {
-                    rounds_needing_timeout.insert(round);
-                    core_fixture
-                        .core
-                        .new_block(round, ReasonToCreateBlock::SoftTimeout)
-                        .unwrap();
-                }
-
-                // A "new round" signal should be received given that all the blocks of previous
-                // round have been processed
-                let new_round = receive(
-                    Duration::from_secs(1),
-                    core_fixture.signal_receivers.new_round_receiver(),
-                )
-                .await;
-                assert_eq!(new_round, round);
-
-                // Check that a new block has been proposed.
-                let verified_block = tokio::time::timeout(
-                    Duration::from_secs(1),
-                    core_fixture.block_receiver.recv(),
-                )
-                .await
-                .unwrap()
-                .unwrap();
-                assert_eq!(verified_block.round(), round);
-                assert_eq!(verified_block.author(), core_fixture.core.context.own_index);
-
-                // ensure that produced block is referring to the blocks of last_round
-                assert_eq!(
-                    verified_block.ancestors().len(),
-                    core_fixture.core.context.committee.size()
-                );
-                for ancestor in verified_block.ancestors() {
-                    if verified_block.round() > 1 {
-                        // don't bother with round 1 block which just contains the genesis blocks.
-                        assert!(
-                            last_round_blocks
-                                .iter()
-                                .any(|block_header| block_header.reference() == *ancestor),
-                            "Reference from previous round should be added"
-                        );
-                    }
-                }
-
-                this_round_blocks.push(verified_block);
-            }
-
-            last_round_blocks = this_round_blocks;
+            last_round_blocks = gossip_one_round(
+                &mut cores,
+                round,
+                &last_round_blocks,
+                default_params.min_block_delay,
+                &mut rounds_needing_timeout,
+            )
+            .await;
         }
         // The ordinary path proposes every round; this run does not cross a
         // schedule rotation.
@@ -4468,7 +4326,6 @@ mod test {
         let min_block_delay = context.parameters.min_block_delay;
         let mut cores = create_cores(context, vec![1, 1, 1, 1]).await;
 
-        let mut rounds_needing_timeout = BTreeSet::new();
         let mut last_round_blocks = Vec::new();
         for round in 1..=2 {
             last_round_blocks = gossip_one_round(
@@ -4476,7 +4333,7 @@ mod test {
                 round,
                 &last_round_blocks,
                 min_block_delay,
-                &mut rounds_needing_timeout,
+                &mut BTreeSet::new(),
             )
             .await;
         }

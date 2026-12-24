@@ -496,11 +496,15 @@ pub(crate) mod tests {
         context::Context,
     };
 
-    fn block_ref(round: Round, author: u8) -> BlockRef {
+    pub(crate) fn block_ref(round: Round, author: u8) -> BlockRef {
         BlockRef::new(round, author.into(), BlockHeaderDigest::default())
     }
 
-    fn header(round: Round, author: u8, ancestors: Vec<BlockRef>) -> VerifiedBlockHeader {
+    pub(crate) fn header(
+        round: Round,
+        author: u8,
+        ancestors: Vec<BlockRef>,
+    ) -> VerifiedBlockHeader {
         let bh = TestBlockHeader::new(round, author)
             .set_ancestors(ancestors)
             .build();
