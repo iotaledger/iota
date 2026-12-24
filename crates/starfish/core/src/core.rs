@@ -130,6 +130,10 @@ pub(crate) struct Core {
     proposal_rate_limiter: BlockRateLimiter,
 }
 
+/// Rounds up to this one are logged when the threshold clock reaches them
+/// and when their leader block is accepted.
+pub(crate) const EPOCH_START_ROUNDS_TO_LOG: Round = 15;
+
 #[derive(Eq, PartialEq, Copy, Clone, Debug)]
 pub(crate) enum ReasonToCreateBlock {
     MinBlockDelayTimeout,
@@ -406,6 +410,7 @@ impl Core {
 
         self.record_strong_blame_metrics(&accepted_blocks_headers);
         self.record_acknowledgment_stats(&accepted_blocks_headers);
+        self.log_epoch_start_leader_blocks(&accepted_blocks_headers, source);
 
         let missing_committed_txns = if !accepted_blocks_headers.is_empty() {
             trace!(
@@ -474,6 +479,7 @@ impl Core {
 
         self.record_strong_blame_metrics(&accepted_block_headers);
         self.record_acknowledgment_stats(&accepted_block_headers);
+        self.log_epoch_start_leader_blocks(&accepted_block_headers, source);
 
         let missing_committed_txns = if !accepted_block_headers.is_empty() {
             trace!(
@@ -1235,6 +1241,7 @@ impl Core {
             .block_manager
             .try_accept_blocks(vec![verified_block.clone()], DataSource::OwnBlock);
         self.record_acknowledgment_stats(&accepted_block_headers);
+        self.log_epoch_start_leader_blocks(&accepted_block_headers, DataSource::OwnBlock);
         if !missing.is_empty() {
             error!(
                 ?missing,
@@ -1255,7 +1262,10 @@ impl Core {
         let transaction_ref = verified_block.transaction_ref();
         ack_transactions(transaction_ref);
 
-        info!("Created block {block_ref} for round {round}");
+        info!(
+            "Created block {block_ref} for round {round}, reason {}",
+            reason.label()
+        );
 
         self.context
             .metrics
@@ -1687,6 +1697,22 @@ impl Core {
         StrongVote {
             leader_authority: leader_header.author(),
             missing,
+        }
+    }
+
+    fn log_epoch_start_leader_blocks(
+        &self,
+        block_headers: &[VerifiedBlockHeader],
+        source: DataSource,
+    ) {
+        for header in block_headers {
+            let round = header.round();
+            if round <= EPOCH_START_ROUNDS_TO_LOG && header.author() == self.leader(round) {
+                info!(
+                    "Accepted leader block {} of round {round} from {source}",
+                    header.reference()
+                );
+            }
         }
     }
 

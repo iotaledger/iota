@@ -6786,9 +6786,17 @@ impl AuthorityPerEpochStore {
                 .is_some_and(|rm| rm.dkg_status() == DkgStatus::Pending);
         if randomness_state_updated || dkg_pending {
             if let Some(randomness_manager) = randomness_manager.as_mut() {
+                let advance_start = Instant::now();
                 randomness_manager
                     .advance_dkg(output, consensus_commit_info.round)
                     .await?;
+                if randomness_state_updated {
+                    info!(
+                        round = consensus_commit_info.round,
+                        "Advanced DKG in {:?}",
+                        advance_start.elapsed()
+                    );
+                }
             }
         }
 
@@ -7178,8 +7186,18 @@ impl AuthorityPerEpochStore {
                             "Received RandomnessDkgMessage from {:?}",
                             authority.concise()
                         );
+                        let decode_start = Instant::now();
                         match bcs::from_bytes(bytes) {
-                            Ok(message) => randomness_manager.add_message(authority, message)?,
+                            Ok(message) => {
+                                info!(
+                                    round = commit_round,
+                                    bytes = bytes.len(),
+                                    "Decoded RandomnessDkgMessage from {:?} in {:?}",
+                                    authority.concise(),
+                                    decode_start.elapsed()
+                                );
+                                randomness_manager.add_message(authority, message)?
+                            }
                             Err(e) => {
                                 warn!(
                                     "Failed to deserialize RandomnessDkgMessage from {:?}: {e:?}",

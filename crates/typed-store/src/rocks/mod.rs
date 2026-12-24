@@ -13,7 +13,7 @@ use std::{
     ffi::CStr,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use backoff::backoff::Backoff;
@@ -22,7 +22,7 @@ use rocksdb::{
     AsColumnFamilyRef, ColumnFamilyDescriptor, Error, MultiThreaded, properties,
     properties::num_files_at_level,
 };
-use tracing::warn;
+use tracing::{info, warn};
 use typed_store_error::TypedStoreError;
 
 pub use crate::{
@@ -71,7 +71,15 @@ impl RocksDB {
 
 impl Drop for RocksDB {
     fn drop(&mut self) {
+        let start = Instant::now();
         self.underlying.cancel_all_background_work(/* wait */ true);
+        let elapsed_ms = start.elapsed().as_millis();
+        if elapsed_ms > 100 {
+            info!(
+                "Stopped the background work of RocksDB at {} in {elapsed_ms} ms",
+                self.underlying.path().display()
+            );
+        }
     }
 }
 
