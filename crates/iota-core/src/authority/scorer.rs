@@ -8,6 +8,7 @@ use iota_protocol_config::ProtocolConfig;
 use iota_types::messages_consensus::{
     MisbehaviorObservations, MisbehaviorObservationsV1, MisbehaviorObservationsV2,
 };
+use starfish_core::EQUIVOCATION_ALLOWANCE;
 
 use crate::authority::authority_per_epoch_store::{
     ConsensusStats, ConsensusStatsV2, report_aggregator::ReportAggregator,
@@ -635,12 +636,10 @@ impl ScorerV3 {
                 weight: SCALE_FACTOR * 10 / 100,
             },
         };
-        // A crash can make an honest authority sign a second header for a
-        // round, since its own header is written without fsync, so two
-        // equivocations are free and the third scores 0.
+        // Equivocations within the allowance are free and the next scores 0.
         let equivocations = MetricParams {
-            allowance: 2,
-            maximum: 3,
+            allowance: EQUIVOCATION_ALLOWANCE,
+            maximum: EQUIVOCATION_ALLOWANCE + 1,
             kind: MetricKind::Major,
         };
 
