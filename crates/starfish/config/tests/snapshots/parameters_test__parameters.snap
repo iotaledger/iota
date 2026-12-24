@@ -63,3 +63,4 @@ dag_visualizer_port: ~
 solid_commit_lag_threshold: 500
 shard_budget_per_authority: 1000
 max_fast_commit_sync_transaction_bytes: 67108864
+enable_starfish_speed_adaptive_leader_transactions: false
