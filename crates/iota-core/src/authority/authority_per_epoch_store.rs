@@ -1231,6 +1231,11 @@ pub struct AuthorityEpochTables {
     /// Holds the timestamp of the most recently generated round of randomness.
     pub(crate) randomness_last_round_timestamp: DBMap<u64, CommitTimestampMs>,
 
+    /// Holds the round of the most recent commit that generated randomness.
+    /// Written only in an epoch with
+    /// `max_deferral_rounds_for_congestion_control_for_randomness`.
+    pub(crate) randomness_last_commit_round: DBMap<u64, CommitRound>,
+
     // Tables for recording per-object debts for congestion control.
 
     //
@@ -3670,7 +3675,7 @@ impl AuthorityPerEpochStore {
                 );
                 let deferral_key =
                     DeferralKey::new_for_consensus_round(commit_round + 1, deferred_from_round);
-                self.count_dependency_deferral(&deferral_key, authority_metrics);
+                self.count_dependency_deferral(transaction, &deferral_key, authority_metrics);
                 let result = SchedulingResult::Defer(
                     deferral_key,
                     DeferralReason::Congestion(CongestionReason::PendingTransactionDependency),
@@ -3713,7 +3718,7 @@ impl AuthorityPerEpochStore {
                         "deferring the transaction until its dependency ends within a commit's \
                          budget"
                     );
-                    self.count_dependency_deferral(&deferral_key, authority_metrics);
+                    self.count_dependency_deferral(transaction, &deferral_key, authority_metrics);
                     SchedulingResult::Defer(
                         deferral_key,
                         DeferralReason::Congestion(CongestionReason::PendingTransactionDependency),
@@ -3731,19 +3736,32 @@ impl AuthorityPerEpochStore {
         result
     }
 
-    /// Counts a deferral for the transaction dependency, unless `deferral_key`
-    /// is past the deferral limit and `handle_scheduling_result` cancels the
-    /// transaction instead.
+    /// The deferral limit of `transaction`: the number of rounds it may stay
+    /// deferred, counted from its first deferral, before it is cancelled.
+    /// For a transaction that uses randomness and has its own limit, it is
+    /// the number of commits that generate randomness at which it may be
+    /// deferred. Only `transaction` itself decides the limit: one that does
+    /// not use randomness keeps `max_deferral_rounds_for_congestion_control`
+    /// also while it waits for a transaction dependency that uses randomness,
+    /// and can be cancelled before that dependency is scheduled.
+    fn max_deferral_rounds(&self, transaction: &VerifiedExecutableAttestedTransaction) -> u64 {
+        let protocol_config = self.protocol_config();
+        protocol_config
+            .max_deferral_rounds_for_congestion_control_for_randomness_as_option()
+            .filter(|_| transaction.uses_randomness())
+            .unwrap_or_else(|| protocol_config.max_deferral_rounds_for_congestion_control())
+    }
+
+    /// Counts a deferral of `transaction` for its transaction dependency,
+    /// unless `deferral_key` is past the deferral limit and
+    /// `handle_scheduling_result` cancels the transaction instead.
     fn count_dependency_deferral(
         &self,
+        transaction: &VerifiedExecutableAttestedTransaction,
         deferral_key: &DeferralKey,
         authority_metrics: &AuthorityMetrics,
     ) {
-        if transaction_deferral_within_limit(
-            deferral_key,
-            self.protocol_config()
-                .max_deferral_rounds_for_congestion_control(),
-        ) {
+        if transaction_deferral_within_limit(deferral_key, self.max_deferral_rounds(transaction)) {
             authority_metrics
                 .consensus_handler_dependency_deferred_transactions
                 .inc();
@@ -4720,6 +4738,33 @@ impl AuthorityPerEpochStore {
             Ok(self
                 .tables()?
                 .randomness_last_round_timestamp
+                .get(&SINGLETON_KEY)?)
+        }
+    }
+
+    /// The round of the most recent commit that generated randomness in this
+    /// epoch, among the commits processed before the current one. `None` in
+    /// an epoch without
+    /// `max_deferral_rounds_for_congestion_control_for_randomness`, where the
+    /// round is not kept.
+    pub(crate) fn get_randomness_last_commit_round(&self) -> IotaResult<Option<CommitRound>> {
+        if self
+            .protocol_config()
+            .max_deferral_rounds_for_congestion_control_for_randomness_as_option()
+            .is_none()
+        {
+            return Ok(None);
+        }
+        if let Some(round) = self
+            .consensus_quarantine
+            .read()
+            .get_randomness_last_commit_round()
+        {
+            Ok(Some(round))
+        } else {
+            Ok(self
+                .tables()?
+                .randomness_last_commit_round
                 .get(&SINGLETON_KEY)?)
         }
     }
@@ -5772,7 +5817,7 @@ impl AuthorityPerEpochStore {
         };
 
         system_transactions.extend(sequenced_transactions);
-        let sequenced_non_randomness_transactions = system_transactions;
+        let transactions = system_transactions;
 
         // Only `process_consensus_transactions` below stops accepting consensus
         // certificates, in the commit where EndOfPublish reaches a quorum.
@@ -5790,7 +5835,7 @@ impl AuthorityPerEpochStore {
         ) = self
             .process_consensus_transactions(
                 &mut output,
-                &sequenced_non_randomness_transactions,
+                &transactions,
                 &sequenced_randomness_transactions,
                 &end_of_publish_transactions,
                 checkpoint_service,
@@ -6398,11 +6443,13 @@ impl AuthorityPerEpochStore {
     pub(crate) async fn process_consensus_transactions<C: CheckpointServiceNotify>(
         &self,
         output: &mut ConsensusCommitOutput,
-        // With the combined congestion tracker, this contains ALL
-        // transactions (including those using randomness) and
-        // `randomness_transactions` is empty. The returned lists are always
-        // split by randomness use.
-        non_randomness_transactions: &[VerifiedSequencedConsensusTransaction],
+        // The system transactions and the user transactions that
+        // `shared_object_congestion_tracker` schedules: with the combined
+        // congestion tracker, all of them, also those that use randomness.
+        // The returned lists are always split by randomness use.
+        transactions: &[VerifiedSequencedConsensusTransaction],
+        // The transactions that use randomness where a separate tracker
+        // schedules them. Empty with the combined congestion tracker.
         randomness_transactions: &[VerifiedSequencedConsensusTransaction],
         end_of_publish_transactions: &[VerifiedSequencedConsensusTransaction],
         checkpoint_service: &Arc<C>,
@@ -6410,7 +6457,7 @@ impl AuthorityPerEpochStore {
         consensus_commit_info: &ConsensusCommitInfo,
         non_randomness_roots: &mut BTreeSet<TransactionKey>,
         randomness_roots: &mut BTreeSet<TransactionKey>,
-        previously_deferred_tx_digests: PreviouslyDeferredTransactions,
+        mut previously_deferred_tx_digests: PreviouslyDeferredTransactions,
         mut randomness_manager: Option<&mut RandomnessManager>,
         dkg_failed: bool,
         randomness_round: Option<RandomnessRound>,
@@ -6438,8 +6485,49 @@ impl AuthorityPerEpochStore {
             assert!(!dkg_failed); // invariant check
         }
 
+        // A transaction that uses randomness can be scheduled only in a commit
+        // that generates it. Where such transactions have their own deferral
+        // limit, it counts those commits only: the rounds since the previous
+        // one, or all rounds before the epoch's first one, are taken out of
+        // the count of every such transaction deferred earlier.
+        if randomness_round.is_some()
+            && self
+                .protocol_config()
+                .max_deferral_rounds_for_congestion_control_for_randomness_as_option()
+                .is_some()
+        {
+            let commit_round = consensus_commit_info.round;
+            let last_randomness_commit_round = self.get_randomness_last_commit_round()?;
+            for transaction in transactions
+                .iter()
+                .chain(randomness_transactions)
+                .filter(|transaction| transaction.0.is_user_tx_with_randomness())
+            {
+                let Some((deferral_key, _)) = transaction
+                    .0
+                    .transaction
+                    .executable_transaction_digest()
+                    .and_then(|digest| previously_deferred_tx_digests.get_mut(&digest))
+                else {
+                    continue;
+                };
+                let deferred_from_round = deferral_key.deferred_from_round();
+                let counted_from_round = match last_randomness_commit_round {
+                    // Counted up to the previous commit that generated
+                    // randomness: the rounds since then are left out.
+                    Some(last) if deferred_from_round <= last => {
+                        deferred_from_round + commit_round.saturating_sub(last + 1)
+                    }
+                    // First deferred after that commit, or before the
+                    // epoch's first one: counted from this commit.
+                    _ => commit_round,
+                };
+                *deferral_key = deferral_key.with_deferred_from_round(counted_from_round);
+            }
+        }
+
         let mut notifications =
-            Vec::with_capacity(non_randomness_transactions.len() + randomness_transactions.len());
+            Vec::with_capacity(transactions.len() + randomness_transactions.len());
 
         let mut deferred_txns: BTreeMap<DeferralKey, Vec<DeferredTransaction>> = BTreeMap::new();
         let mut cancelled_txns: BTreeMap<TransactionDigest, CancelConsensusTransactionReason> =
@@ -6486,16 +6574,12 @@ impl AuthorityPerEpochStore {
         let mut sequenced_non_randomness = Vec::new();
         let mut sequenced_randomness = Vec::new();
         let mut dependency_state = if self.protocol_config.enable_transaction_dependencies() {
-            CommitDependencyState::new(
-                non_randomness_transactions
-                    .iter()
-                    .chain(randomness_transactions.iter()),
-            )
+            CommitDependencyState::new(transactions.iter().chain(randomness_transactions.iter()))
         } else {
             None
         };
 
-        for entry in non_randomness_transactions
+        for entry in transactions
             .iter()
             .map(Either::Left)
             .chain(randomness_transactions.iter().map(Either::Right))
@@ -7401,9 +7485,19 @@ impl AuthorityPerEpochStore {
                 let deferral_result = match deferral_reason {
                     DeferralReason::RandomnessNotReady => {
                         // Always defer transaction due to randomness not ready.
+                        // The wait records no price of its own. Where
+                        // randomness-using transactions have their own deferral
+                        // limit, it keeps the one an earlier deferral recorded.
+                        let suggested_gas_price = self
+                            .protocol_config()
+                            .max_deferral_rounds_for_congestion_control_for_randomness_as_option()
+                            .and_then(|_| {
+                                previously_deferred_tx_digests.get(verified_executable_tx.digest())
+                            })
+                            .and_then(|(_, suggested_gas_price)| *suggested_gas_price);
                         ConsensusTransactionResult::Deferred {
                             deferral_key,
-                            suggested_gas_price: None,
+                            suggested_gas_price,
                         }
                     }
                     DeferralReason::Congestion(reason) => {
@@ -7417,8 +7511,7 @@ impl AuthorityPerEpochStore {
                             matches!(reason, CongestionReason::PendingTransactionDependency);
                         let within_limit = transaction_deferral_within_limit(
                             &deferral_key,
-                            self.protocol_config()
-                                .max_deferral_rounds_for_congestion_control(),
+                            self.max_deferral_rounds(&verified_executable_tx),
                         );
                         // A cancellation reported as a wait for the transaction
                         // dependency carries no suggested gas price.

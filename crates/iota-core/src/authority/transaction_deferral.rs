@@ -77,6 +77,19 @@ impl DeferralKey {
             } => *deferred_from_round,
         }
     }
+
+    /// The same key with `deferred_from_round` replaced.
+    pub fn with_deferred_from_round(self, deferred_from_round: CommitRound) -> Self {
+        match self {
+            Self::Randomness { .. } => Self::Randomness {
+                deferred_from_round,
+            },
+            Self::ConsensusRound { future_round, .. } => Self::ConsensusRound {
+                future_round,
+                deferred_from_round,
+            },
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -121,14 +134,14 @@ impl CongestionReason {
 
 pub fn transaction_deferral_within_limit(
     deferral_key: &DeferralKey,
-    max_deferral_rounds_for_congestion_control: u64,
+    max_deferral_rounds: u64,
 ) -> bool {
     if let DeferralKey::ConsensusRound {
         future_round,
         deferred_from_round,
     } = deferral_key
     {
-        return (future_round - deferred_from_round) <= max_deferral_rounds_for_congestion_control;
+        return (future_round - deferred_from_round) <= max_deferral_rounds;
     }
 
     // TODO: drop transactions at the end of the queue if the queue is too long.

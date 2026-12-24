@@ -143,6 +143,13 @@ impl ConsensusCommitOutput {
         self.next_randomness_round.as_ref().map(|(_, ts)| *ts)
     }
 
+    /// The round of this commit if it generates randomness.
+    fn get_randomness_last_commit_round(&self) -> Option<CommitRound> {
+        self.next_randomness_round
+            .is_some()
+            .then_some(self.consensus_round)
+    }
+
     fn get_highest_pending_checkpoint_height(&self) -> Option<CheckpointHeight> {
         self.pending_checkpoints.last().map(|cp| cp.height())
     }
@@ -408,6 +415,16 @@ impl ConsensusCommitOutput {
                 &tables.randomness_last_round_timestamp,
                 [(SINGLETON_KEY, commit_timestamp)],
             )?;
+            if epoch_store
+                .protocol_config
+                .max_deferral_rounds_for_congestion_control_for_randomness_as_option()
+                .is_some()
+            {
+                batch.insert_batch(
+                    &tables.randomness_last_commit_round,
+                    [(SINGLETON_KEY, self.consensus_round)],
+                )?;
+            }
         }
 
         batch.insert_batch(&tables.dkg_confirmations, self.dkg_confirmations)?;
@@ -1234,6 +1251,14 @@ impl ConsensusOutputQuarantine {
             .iter()
             .rev()
             .filter_map(|output| output.get_randomness_last_round_timestamp())
+            .next()
+    }
+
+    pub(super) fn get_randomness_last_commit_round(&self) -> Option<CommitRound> {
+        self.output_queue
+            .iter()
+            .rev()
+            .filter_map(|output| output.get_randomness_last_commit_round())
             .next()
     }
 
