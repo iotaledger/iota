@@ -2,7 +2,7 @@
 // Modifications Copyright (c) 2024 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{collections::BTreeMap, fmt::Display};
+use std::{collections::BTreeMap, fmt::Display, time::Instant};
 
 use iota_sdk_types::ConsensusCommitDigest;
 use iota_types::messages_consensus::ConsensusTransaction;
@@ -59,6 +59,10 @@ pub(crate) trait ConsensusOutputAPI: Display {
     /// commit, ordered by author and then by round.
     fn committed_header_rounds(&self) -> Vec<(AuthorityIndex, u64)>;
 
+    /// When this node committed the sub-dag; `None` if it was rebuilt from
+    /// storage or received through fast sync.
+    fn committed_at(&self) -> Option<Instant>;
+
     /// Per-authority misbehavior counts observed in this commit. The default
     /// impl returns the all-empty struct so unwired implementations get
     /// correct behavior for free; the mapper zero-fills empty fields.
@@ -67,6 +71,10 @@ pub(crate) trait ConsensusOutputAPI: Display {
     }
 }
 impl ConsensusOutputAPI for starfish_core::CommittedSubDag {
+    fn committed_at(&self) -> Option<Instant> {
+        self.committed_at
+    }
+
     fn reputation_score_sorted_desc(&self) -> Option<Vec<(AuthorityIndex, u64)>> {
         if !self.reputation_scores_desc.is_empty() {
             Some(

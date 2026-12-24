@@ -9,6 +9,7 @@ use std::{
     hash::{Hash, Hasher},
     ops::{Deref, Range, RangeInclusive},
     sync::Arc,
+    time::Instant,
 };
 
 use bytes::Bytes;
@@ -594,7 +595,7 @@ impl fmt::Debug for SubDagBase {
 ///
 /// The application processing CommittedSubDag can arbitrarily sort the blocks
 /// within each sub-dag (but using a deterministic algorithm).
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub struct CommittedSubDag {
     /// Common fields shared with PendingSubDag
     pub base: SubDagBase,
@@ -604,6 +605,19 @@ pub struct CommittedSubDag {
     /// snapshotted from `MisbehaviorStore` at emission. Indexed by
     /// `AuthorityIndex`; consumers diff for deltas.
     pub misbehavior_counts: Vec<MisbehaviorCounts>,
+    /// When this node committed the sub-dag with all its transactions
+    /// available. `None` for a sub-dag that was already in storage when this
+    /// node started or finished fast sync. Local to this node, so not
+    /// compared.
+    pub committed_at: Option<Instant>,
+}
+
+impl PartialEq for CommittedSubDag {
+    fn eq(&self, other: &Self) -> bool {
+        self.base == other.base
+            && self.transactions == other.transactions
+            && self.misbehavior_counts == other.misbehavior_counts
+    }
 }
 
 impl CommittedSubDag {
@@ -629,6 +643,7 @@ impl CommittedSubDag {
             },
             transactions,
             misbehavior_counts,
+            committed_at: None,
         }
     }
 
