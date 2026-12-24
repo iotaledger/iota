@@ -21,5 +21,5 @@ index 1a337b0f..9a72817a 100644
  typed-store-error = { path = "crates/typed-store-error" }
 +
 +[patch.crates-io]
-+tokio = { git = "https://github.com/iotaledger/iota-sim.git", rev = "78dcb6e81b16a772fff2579db9ed0fbf83b20ef3" }
-+futures-timer = { git = "https://github.com/iotaledger/iota-sim.git", rev = "78dcb6e81b16a772fff2579db9ed0fbf83b20ef3" }
++tokio = { git = "https://github.com/iotaledger/iota-sim.git", rev = "12bec60b8edb645b2d0b598dd0a48233bf28b95f" }
++futures-timer = { git = "https://github.com/iotaledger/iota-sim.git", rev = "12bec60b8edb645b2d0b598dd0a48233bf28b95f" }
