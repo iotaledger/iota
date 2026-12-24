@@ -18,6 +18,11 @@ use crate::{
     },
 };
 
+/// Completes request metrics with the final result after checkpoint and cache
+/// processing. Dropping the callback releases in-flight metrics without
+/// recording an outcome.
+pub type TransactionExecutionMetrics = Box<dyn FnOnce(Result<(), QuorumDriverError>) + Send>;
+
 /// Trait to define the interface for how the REST service interacts with a
 /// QuorumDriver or a simulated transaction executor.
 #[async_trait::async_trait]
@@ -28,6 +33,24 @@ pub trait TransactionExecutor: Send + Sync {
         skip_certification: bool,
         client_addr: Option<std::net::SocketAddr>,
     ) -> Result<ExecuteTransactionResponseV1, QuorumDriverError>;
+
+    /// Returns deferred metrics when the caller must establish finality and
+    /// rebuild uncertified effects. Complete them with the client-visible result.
+    async fn execute_transaction_with_metrics(
+        &self,
+        request: ExecuteTransactionRequestV1,
+        skip_certification: bool,
+        client_addr: Option<std::net::SocketAddr>,
+    ) -> (
+        Result<ExecuteTransactionResponseV1, QuorumDriverError>,
+        Option<TransactionExecutionMetrics>,
+    ) {
+        (
+            self.execute_transaction(request, skip_certification, client_addr)
+                .await,
+            None,
+        )
+    }
 
     fn simulate_transaction(
         &self,

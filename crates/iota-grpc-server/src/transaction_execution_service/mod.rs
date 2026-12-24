@@ -29,8 +29,11 @@ use iota_node_transaction_builder::NodeTransactionBuilderLedgerClient;
 use iota_sdk_types::TransactionDigest;
 use iota_types::{
     effects::TransactionEffectsAPI,
-    quorum_driver_types::{ExecuteTransactionRequestV1, ExecuteTransactionResponseV1},
-    transaction_executor::TransactionExecutor,
+    error::IotaError,
+    quorum_driver_types::{
+        ExecuteTransactionRequestV1, ExecuteTransactionResponseV1, QuorumDriverError,
+    },
+    transaction_executor::{TransactionExecutionMetrics, TransactionExecutor},
 };
 use tonic::{Request, Response};
 pub(crate) use transaction::CommandOutputsReadSource;
@@ -360,16 +363,17 @@ pub async fn execute_transactions(
     let mut transaction_results: Vec<ExecuteTransactionResult> = (0..request.transactions.len())
         .map(|_| ExecuteTransactionResult::default())
         .collect();
-    // For each successful execution: (index, digest, rebuild_ctx). `rebuild_ctx`
-    // is `Some` only when the response carried uncertified single-validator
-    // data and must be rebuilt from cache after checkpoint inclusion.
-    let mut successful_digests: Vec<(usize, TransactionDigest, Option<RebuildCtx>)> = Vec::new();
+    // Uncertified responses carry their cache-rebuild context and request
+    // metrics through the checkpoint wait, so only finalized results count
+    // as successful requests.
+    let mut successful_digests = Vec::new();
     let read_mask_ref = &read_mask;
     let mut driver_futs: FuturesUnordered<_> = request
         .transactions
         .iter()
         .enumerate()
         .map(|(i, item)| async move {
+            let mut metrics = None;
             let result = execute_single_transaction(
                 reader,
                 executor,
@@ -377,18 +381,24 @@ pub async fn execute_transactions(
                 item,
                 read_mask_ref,
                 skip_certification,
+                &mut metrics,
             )
             .await;
-            (i, result)
+            (i, result, metrics)
         })
         .collect();
-    while let Some((i, result)) = driver_futs.next().await {
+    while let Some((i, result, metrics)) = driver_futs.next().await {
         transaction_results[i] = match result {
             Ok((digest, tx, rebuild_ctx)) => {
-                successful_digests.push((i, digest, rebuild_ctx));
+                successful_digests.push((i, digest, rebuild_ctx, metrics));
                 ExecuteTransactionResult::default().with_executed_transaction(tx)
             }
-            Err(error) => ExecuteTransactionResult::default().with_error(error.into_status_proto()),
+            Err(error) => {
+                let result =
+                    ExecuteTransactionResult::default().with_error(error.into_status_proto());
+                complete_execution_metrics(metrics, &result);
+                result
+            }
         };
     }
 
@@ -397,7 +407,7 @@ pub async fn execute_transactions(
     // uncertified single-validator data) or patch checkpoint/timestamp on the
     // already-built response for the cert path.
     if let (Some(timeout), false) = (checkpoint_timeout, successful_digests.is_empty()) {
-        let digests: Vec<_> = successful_digests.iter().map(|(_, d, _)| *d).collect();
+        let digests: Vec<_> = successful_digests.iter().map(|(_, d, _, _)| *d).collect();
         let (checkpoint_map, wait_error) = match executor
             .wait_for_checkpoint_inclusion(&digests, timeout)
             .await
@@ -417,7 +427,7 @@ pub async fn execute_transactions(
         // in per-index slots so the response order matches the request.
         let mut finalize_futs: FuturesUnordered<_> = successful_digests
             .into_iter()
-            .map(|(i, digest, rebuild_ctx)| {
+            .map(|(i, digest, rebuild_ctx, metrics)| {
                 let original = std::mem::take(&mut transaction_results[i]);
                 let checkpoint_entry = checkpoint_map.get(&digest).copied();
                 async move {
@@ -434,6 +444,7 @@ pub async fn execute_transactions(
                         wait_error_ref,
                     )
                     .await;
+                    complete_execution_metrics(metrics, &result);
                     (i, result)
                 }
             })
@@ -497,6 +508,27 @@ fn patch_checkpoint_timestamp(
 
 fn error_result(code: tonic::Code, message: String) -> ExecuteTransactionResult {
     ExecuteTransactionResult::default().with_error(RpcError::new(code, message).into_status_proto())
+}
+
+fn complete_execution_metrics(
+    metrics: Option<TransactionExecutionMetrics>,
+    result: &ExecuteTransactionResult,
+) {
+    if let Some(complete) = metrics {
+        let outcome = match &result.result {
+            Some(execute_transaction_result::Result::Error(error)) => {
+                if tonic::Code::from(error.code) == tonic::Code::DeadlineExceeded {
+                    Err(QuorumDriverError::TimeoutBeforeFinality)
+                } else {
+                    Err(QuorumDriverError::QuorumDriverInternal(IotaError::Unknown(
+                        error.message.clone(),
+                    )))
+                }
+            }
+            _ => Ok(()),
+        };
+        complete(outcome);
+    }
 }
 
 /// Produce the final result for one item after the checkpoint wait. Handles
@@ -674,6 +706,7 @@ async fn execute_single_transaction(
     item: &ExecuteTransactionItem,
     read_mask: &FieldMaskTree,
     skip_certification: bool,
+    metrics: &mut Option<TransactionExecutionMetrics>,
 ) -> Result<(TransactionDigest, ExecutedTransaction, Option<RebuildCtx>), RpcError> {
     let sdk_transaction = parse_transaction_proto(item.transaction.as_ref())?;
 
@@ -731,16 +764,17 @@ async fn execute_single_transaction(
     };
 
     // Execute the transaction
+    let (result, deferred_metrics) = executor
+        .execute_transaction_with_metrics(exec_request, skip_certification, None)
+        .await;
+    *metrics = deferred_metrics;
     let ExecuteTransactionResponseV1 {
         effects,
         events,
         input_objects,
         output_objects,
         auxiliary_data: _,
-    } = executor
-        .execute_transaction(exec_request, skip_certification, None)
-        .await
-        .map_err(RpcError::from)?;
+    } = result.map_err(RpcError::from)?;
 
     let digest = *effects.effects.transaction_digest();
 

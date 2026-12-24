@@ -43,7 +43,7 @@ use iota_types::{
     transaction_driver_types::{
         EffectsFinalityInfo as TdEffectsFinalityInfo, FinalizedEffects as TdFinalizedEffects,
     },
-    transaction_executor::{SimulateTransactionResult, VmChecks},
+    transaction_executor::{SimulateTransactionResult, TransactionExecutionMetrics, VmChecks},
 };
 use parking_lot::Mutex;
 use prometheus_filtered::{
@@ -362,8 +362,11 @@ where
             )
             .map_err(map_dependency_check_error_to_qd)?;
 
-        let (mut response, seq) =
-            match (self.select_driver(&epoch_store)?, wait_for_local_execution) {
+        let driver = self.select_driver(&epoch_store)?;
+        let track_request = matches!(&driver, Driver::Transaction(_));
+        let contains_shared_object = transaction.contains_shared_object();
+        let execute = async {
+            let (mut response, seq) = match (driver, wait_for_local_execution) {
                 (Driver::Transaction(td), true) => {
                     let in_flight_transactions = self.in_flight_transactions.clone();
                     let validator_state = self.validator_state.clone();
@@ -413,115 +416,122 @@ where
                 }
             };
 
-        // `needs_cache_rebuild` is derived from finality, not caller intent:
-        // the QD fallback path returns `Certified` and a duplicate
-        // submission inheriting the outcome of an in-flight certifying
-        // submission returns `QuorumExecuted` — neither needs a rebuild —
-        // even when the caller asked for `WaitForLocalExecution`, while only
-        // the TD skip-cert engine produces `UncertifiedSingleValidator`. The
-        // checkpoint sequence comes from `submit_with_checkpoint_race`, which
-        // relies on `executed_transactions_to_checkpoint` being written
-        // strictly after every tx's effects — so a `Some(seq)` here implies
-        // the cache has authoritative effects.
-        let needs_cache_rebuild = matches!(
-            response.as_ref().map(|r| &r.effects.finality_info),
-            None | Some(EffectsFinalityInfo::UncertifiedSingleValidator(_)),
-        );
+            // `needs_cache_rebuild` is derived from finality, not caller intent:
+            // the QD fallback path returns `Certified` and a duplicate
+            // submission inheriting the outcome of an in-flight certifying
+            // submission returns `QuorumExecuted` — neither needs a rebuild —
+            // even when the caller asked for `WaitForLocalExecution`, while only
+            // the TD skip-cert engine produces `UncertifiedSingleValidator`. The
+            // checkpoint sequence comes from `submit_with_checkpoint_race`, which
+            // relies on `executed_transactions_to_checkpoint` being written
+            // strictly after every tx's effects — so a `Some(seq)` here implies
+            // the cache has authoritative effects.
+            let needs_cache_rebuild = matches!(
+                response.as_ref().map(|r| &r.effects.finality_info),
+                None | Some(EffectsFinalityInfo::UncertifiedSingleValidator(_)),
+            );
 
-        let executed_locally = if !wait_for_local_execution {
-            false
-        } else if needs_cache_rebuild {
-            let Some(seq) = seq else {
-                // Timed out waiting for the tx to land in a local checkpoint.
-                // In this branch `response` is either `None` (recovery) or
-                // `UncertifiedSingleValidator` (TD skip-cert) — both must
-                // surface as `TimeoutBeforeFinality` rather than leaking
-                // uncorroborated single-validator effects to the client.
-                return Err(QuorumDriverError::TimeoutBeforeFinality);
-            };
-            match response.as_mut() {
-                Some(existing) => Self::reconcile_effects_from_cache(
-                    &self.validator_state,
-                    tx_digest,
-                    seq,
-                    include_events,
-                    include_input_objects,
-                    include_output_objects,
-                    existing,
-                    &self.metrics,
-                )?,
-                None => {
-                    response = Some(Self::build_response_from_cache(
+            let executed_locally = if !wait_for_local_execution {
+                false
+            } else if needs_cache_rebuild {
+                let Some(seq) = seq else {
+                    // Timed out waiting for the tx to land in a local checkpoint.
+                    // In this branch `response` is either `None` (recovery) or
+                    // `UncertifiedSingleValidator` (TD skip-cert) — both must
+                    // surface as `TimeoutBeforeFinality` rather than leaking
+                    // uncorroborated single-validator effects to the client.
+                    return Err(QuorumDriverError::TimeoutBeforeFinality);
+                };
+                match response.as_mut() {
+                    Some(existing) => Self::reconcile_effects_from_cache(
                         &self.validator_state,
                         tx_digest,
                         seq,
                         include_events,
                         include_input_objects,
                         include_output_objects,
-                    )?);
+                        existing,
+                        &self.metrics,
+                    )?,
+                    None => {
+                        response = Some(Self::build_response_from_cache(
+                            &self.validator_state,
+                            tx_digest,
+                            seq,
+                            include_events,
+                            include_input_objects,
+                            include_output_objects,
+                        )?);
+                    }
                 }
-            }
-            // The checkpoint is final, but a read right after the response
-            // sees the transaction only once the indexes include it.
-            self.validator_state
-                .is_checkpoint_indexed(seq)
-                .unwrap_or(false)
-        } else {
-            // The response is already 2f+1 certified — from the QuorumDriver,
-            // or inherited by a duplicate submission from an in-flight
-            // certifying submission — so just confirm local execution
-            // finished. Both waits share one deadline: a fullnode often
-            // executes the transaction only with its checkpoint, so a shorter
-            // limit on the first wait would give up before the second could
-            // succeed.
-            let deadline = tokio::time::Instant::now() + WAIT_FOR_FINALITY_TIMEOUT;
-            let executed = Self::wait_for_finalized_tx_executed_locally_with_timeout(
-                &self.validator_state,
-                &transaction,
-                &self.metrics,
-                deadline,
-            )
-            .await
-            .is_ok();
-            add_server_timing("local_execution");
-            // Only the checkpoint indexes the transaction, so wait for it too
-            // for an index-backed read after the response to see it.
-            executed
-                && self
-                    .validator_state
-                    .wait_for_checkpoint_inclusion(
-                        &[tx_digest],
-                        deadline.saturating_duration_since(tokio::time::Instant::now()),
-                    )
-                    .await
-                    .is_ok_and(|inclusion| self.is_indexed(&inclusion, &tx_digest))
-        };
+                // The checkpoint is final, but a read right after the response
+                // sees the transaction only once the indexes include it.
+                self.validator_state
+                    .is_checkpoint_indexed(seq)
+                    .unwrap_or(false)
+            } else {
+                // The response is already 2f+1 certified — from the QuorumDriver,
+                // or inherited by a duplicate submission from an in-flight
+                // certifying submission — so just confirm local execution
+                // finished. Both waits share one deadline: a fullnode often
+                // executes the transaction only with its checkpoint, so a shorter
+                // limit on the first wait would give up before the second could
+                // succeed.
+                let deadline = tokio::time::Instant::now() + WAIT_FOR_FINALITY_TIMEOUT;
+                let executed = Self::wait_for_finalized_tx_executed_locally_with_timeout(
+                    &self.validator_state,
+                    &transaction,
+                    &self.metrics,
+                    deadline,
+                )
+                .await
+                .is_ok();
+                add_server_timing("local_execution");
+                // Only the checkpoint indexes the transaction, so wait for it too
+                // for an index-backed read after the response to see it.
+                executed
+                    && self
+                        .validator_state
+                        .wait_for_checkpoint_inclusion(
+                            &[tx_digest],
+                            deadline.saturating_duration_since(tokio::time::Instant::now()),
+                        )
+                        .await
+                        .is_ok_and(|inclusion| self.is_indexed(&inclusion, &tx_digest))
+            };
 
-        let response = response.expect("response must be populated before return");
+            let response = response.expect("response must be populated before return");
 
-        // Safety guard: `UncertifiedSingleValidator` finality carries effects
-        // from the single submitting validator only — they MUST NOT reach the
-        // client without first being corroborated against the local cache. The
-        // reachable paths today all either upgrade finality via
-        // `reconcile_effects_from_cache` / `build_response_from_cache`, or
-        // branch to `TimeoutBeforeFinality`; this guard is the last-chance
-        // fallback for a future refactor that forgets to reconcile. Do not
-        // remove as dead code.
-        if matches!(
-            response.effects.finality_info,
-            EffectsFinalityInfo::UncertifiedSingleValidator(_)
-        ) {
-            debug_fatal!(
-                "Uncertified effects (UncertifiedSingleValidator) about to be returned \
+            // Safety guard: `UncertifiedSingleValidator` finality carries effects
+            // from the single submitting validator only — they MUST NOT reach the
+            // client without first being corroborated against the local cache. The
+            // reachable paths today all either upgrade finality via
+            // `reconcile_effects_from_cache` / `build_response_from_cache`, or
+            // branch to `TimeoutBeforeFinality`; this guard is the last-chance
+            // fallback for a future refactor that forgets to reconcile. Do not
+            // remove as dead code.
+            if matches!(
+                response.effects.finality_info,
+                EffectsFinalityInfo::UncertifiedSingleValidator(_)
+            ) {
+                debug_fatal!(
+                    "Uncertified effects (UncertifiedSingleValidator) about to be returned \
                  to the client for tx {:?}",
-                response.effects.effects.transaction_digest()
-            );
-            return Err(QuorumDriverError::QuorumDriverInternal(IotaError::Unknown(
-                "internal error: transaction effects not finalized".to_string(),
-            )));
-        }
+                    response.effects.effects.transaction_digest()
+                );
+                return Err(QuorumDriverError::QuorumDriverInternal(IotaError::Unknown(
+                    "internal error: transaction effects not finalized".to_string(),
+                )));
+            }
 
-        Ok((response, executed_locally))
+            Ok((response, executed_locally))
+        };
+        if track_request {
+            self.record_transaction_driver_request(contains_shared_object, execute)
+                .await
+        } else {
+            execute.await
+        }
     }
 
     /// Replace the response's effects, events, and input/output objects with
@@ -618,6 +628,12 @@ where
         include_input_objects: bool,
         include_output_objects: bool,
     ) -> Result<ExecuteTransactionResponseV1, QuorumDriverError> {
+        #[cfg(any(msim, fail_points))]
+        if let Some(error) =
+            iota_macros::handle_fail_point_arg("transaction-orchestrator-cache-read-error")
+        {
+            return Err(error);
+        }
         let cached = read_cached_transaction_data(
             validator_state,
             &tx_digest,
@@ -705,8 +721,10 @@ where
         }))
     }
 
-    // Utilize the handle_certificate_v1 validator api to request input/output
-    // objects
+    /// Executes a transaction without waiting for local checkpoint inclusion.
+    ///
+    /// Use `TransactionExecutor::execute_transaction_with_metrics` to retain
+    /// metrics through a caller-owned finality wait for uncertified effects.
     #[instrument(name = "tx_orchestrator_execute_transaction_v1", level = "trace", skip_all,
         fields(tx_digest = ?request.transaction.digest()))]
     pub async fn execute_transaction_v1(
@@ -714,6 +732,23 @@ where
         request: ExecuteTransactionRequestV1,
         skip_certification: bool,
         client_addr: Option<SocketAddr>,
+    ) -> Result<ExecuteTransactionResponseV1, QuorumDriverError> {
+        let mut deferred_metrics = None;
+        self.execute_transaction_v1_impl(
+            request,
+            skip_certification,
+            client_addr,
+            &mut deferred_metrics,
+        )
+        .await
+    }
+
+    async fn execute_transaction_v1_impl(
+        &self,
+        request: ExecuteTransactionRequestV1,
+        skip_certification: bool,
+        client_addr: Option<SocketAddr>,
+        deferred_metrics: &mut Option<TransactionExecutionMetrics>,
     ) -> Result<ExecuteTransactionResponseV1, QuorumDriverError> {
         let epoch_store = self.validator_state.load_epoch_store_one_call_per_task();
 
@@ -768,15 +803,30 @@ where
                 //
                 // Detached so a client disconnect does not cancel a submission
                 // that may already be in consensus.
-                join_submission_task(spawn_monitored_task!(Self::submit_with_transaction_driver(
-                    td,
-                    in_flight_transactions,
-                    validator_state,
-                    request,
-                    client_addr,
-                    skip_certification,
-                )))
-                .await
+                let complete_metrics =
+                    self.start_transaction_driver_request(transaction.contains_shared_object());
+                let result = join_submission_task(spawn_monitored_task!(
+                    Self::submit_with_transaction_driver(
+                        td,
+                        in_flight_transactions,
+                        validator_state,
+                        request,
+                        client_addr,
+                        skip_certification,
+                    )
+                ))
+                .await;
+                if result.as_ref().is_ok_and(|response| {
+                    matches!(
+                        response.effects.finality_info,
+                        EffectsFinalityInfo::UncertifiedSingleValidator(_)
+                    )
+                }) {
+                    *deferred_metrics = Some(complete_metrics);
+                } else {
+                    complete_metrics(result.as_ref().map(|_| ()).map_err(Clone::clone));
+                }
+                result
             }
             Driver::Quorum(qd) => {
                 let qd_resp = self
@@ -821,6 +871,16 @@ where
         ),
         QuorumDriverError,
     > {
+        metrics.local_execution_in_flight.inc();
+        let _local_execution_gauge =
+            scopeguard::guard(metrics.local_execution_in_flight.clone(), |in_flight| {
+                in_flight.dec();
+            });
+        let local_execution_timer = if request.transaction.data().contains_shared_object() {
+            metrics.local_execution_latency_shared_obj.start_timer()
+        } else {
+            metrics.local_execution_latency_single_writer.start_timer()
+        };
         let digests = [tx_digest];
         let checkpoint_inclusion =
             validator_state.wait_for_checkpoint_inclusion(&digests, WAIT_FOR_FINALITY_TIMEOUT);
@@ -838,16 +898,25 @@ where
             inclusion_map.get(&tx_digest).map(|&(seq, _)| seq)
         };
 
-        let result = tokio::select! {
+        let (response, checkpoint_result) = tokio::select! {
             biased;
             // `SubmittedButFetchFailed` is retriable (`ErrorCategory::Unavailable`)
             // so the driver's outer loop reissues submission internally and
             // only returns here as `Ok`, `TimeoutWithLastRetriableError`, or
             // a non-retriable error like `RejectedByValidators`.
             driver_result = driver => {
-                let response = Some(driver_result?);
-                let seq = (&mut checkpoint_inclusion).await.ok().and_then(seq_for_tx);
-                (response, seq)
+                let response = match driver_result {
+                    Ok(response) => response,
+                    Err(error) => {
+                        if is_transaction_driver_timeout(&error) {
+                            metrics.local_execution_timeout.inc();
+                        } else {
+                            metrics.local_execution_failure.inc();
+                        }
+                        return Err(error);
+                    }
+                };
+                (Some(response), (&mut checkpoint_inclusion).await)
             }
             checkpoint_result = &mut checkpoint_inclusion => {
                 metrics.skip_effect_cert_checkpoint_overrode_driver.inc();
@@ -855,12 +924,33 @@ where
                 // channel; duplicate submissions fall back to waiting for
                 // checkpoint inclusion, which this race winning guarantees
                 // resolves immediately.
-                let seq = checkpoint_result.ok().and_then(seq_for_tx);
-                (None, seq)
+                (None, checkpoint_result)
             }
         };
+        let checkpoint_failed = checkpoint_result.is_err();
+        let seq = checkpoint_result.ok().and_then(seq_for_tx);
+        if matches!(
+            response
+                .as_ref()
+                .map(|response| &response.effects.finality_info),
+            None | Some(EffectsFinalityInfo::UncertifiedSingleValidator(_)),
+        ) {
+            if seq.is_some() {
+                metrics.local_execution_success.inc();
+            } else {
+                if checkpoint_failed {
+                    metrics.local_execution_failure.inc();
+                } else {
+                    metrics.local_execution_timeout.inc();
+                }
+                return Err(QuorumDriverError::TimeoutBeforeFinality);
+            }
+        } else {
+            // Certified duplicates use the local-execution wait in the caller.
+            local_execution_timer.stop_and_discard();
+        }
         add_server_timing("local_execution");
-        Ok(result)
+        Ok((response, seq))
     }
 
     /// Submit a transaction via the TransactionDriver (P-COOL flow).
@@ -1111,7 +1201,8 @@ where
         transaction: VerifiedTransaction,
         client_addr: Option<SocketAddr>,
     ) -> Result<QuorumDriverResponse, QuorumDriverError> {
-        let (_in_flight_metrics_guards, good_response_metrics) = self.update_metrics(&transaction);
+        let (_in_flight_metrics_guards, good_response_metrics) =
+            self.update_metrics(transaction.contains_shared_object());
         let tx_digest = *transaction.digest();
         debug!(?tx_digest, "TO Received transaction execution request.");
 
@@ -1375,11 +1466,81 @@ where
         self.select_driver(epoch_store).map(|_| ())
     }
 
+    async fn record_transaction_driver_request<T>(
+        &self,
+        contains_shared_object: bool,
+        request: impl Future<Output = Result<T, QuorumDriverError>>,
+    ) -> Result<T, QuorumDriverError> {
+        let complete_metrics = self.start_transaction_driver_request(contains_shared_object);
+        let result = request.await;
+        complete_metrics(result.as_ref().map(|_| ()).map_err(Clone::clone));
+        result
+    }
+
+    fn start_transaction_driver_request(
+        &self,
+        contains_shared_object: bool,
+    ) -> TransactionExecutionMetrics {
+        let metrics = self.metrics.clone();
+        let (request_gauge, good_response) = if contains_shared_object {
+            metrics.total_req_received_shared_object.inc();
+            (
+                metrics.req_in_flight_shared_object.clone(),
+                metrics.good_response_shared_object.clone(),
+            )
+        } else {
+            metrics.total_req_received_single_writer.inc();
+            (
+                metrics.req_in_flight_single_writer.clone(),
+                metrics.good_response_single_writer.clone(),
+            )
+        };
+        request_gauge.inc();
+        let request_gauge = scopeguard::guard(request_gauge, |in_flight| {
+            in_flight.dec();
+        });
+        let (request_timer, finality_timer) = if contains_shared_object {
+            (
+                self.metrics.request_latency_shared_obj.start_timer(),
+                self.metrics
+                    .wait_for_finality_latency_shared_obj
+                    .start_timer(),
+            )
+        } else {
+            (
+                self.metrics.request_latency_single_writer.start_timer(),
+                self.metrics
+                    .wait_for_finality_latency_single_writer
+                    .start_timer(),
+            )
+        };
+        self.metrics.wait_for_finality_in_flight.inc();
+        let finality_gauge = scopeguard::guard(
+            self.metrics.wait_for_finality_in_flight.clone(),
+            |in_flight| {
+                in_flight.dec();
+            },
+        );
+
+        Box::new(move |result| {
+            let _guards = (request_gauge, request_timer, finality_timer, finality_gauge);
+            if result.as_ref().is_err_and(is_transaction_driver_timeout) {
+                metrics.wait_for_finality_timeout.inc();
+            } else {
+                metrics.wait_for_finality_finished.inc();
+            }
+            if result.is_ok() {
+                good_response.inc();
+            }
+            add_server_timing("wait_for_finality");
+        })
+    }
+
     fn update_metrics(
         &'_ self,
-        transaction: &VerifiedTransaction,
+        contains_shared_object: bool,
     ) -> (impl Drop, &'_ GenericCounter<AtomicU64>) {
-        let (in_flight, good_response) = if transaction.contains_shared_object() {
+        let (in_flight, good_response) = if contains_shared_object {
             self.metrics.total_req_received_shared_object.inc();
             (
                 self.metrics.req_in_flight_shared_object.clone(),
@@ -1665,6 +1826,17 @@ async fn join_submission_task<T>(
     })
 }
 
+fn is_transaction_driver_timeout(error: &QuorumDriverError) -> bool {
+    // Overload-dominated TransactionDriver timeouts retain the validators' retry hints.
+    matches!(
+        error,
+        QuorumDriverError::TimeoutBeforeFinality
+            | QuorumDriverError::TimeoutBeforeFinalityWithErrors { .. }
+            | QuorumDriverError::SystemOverload { .. }
+            | QuorumDriverError::SystemOverloadRetryAfter { .. }
+    )
+}
+
 /// Prometheus metrics which can be displayed in Grafana, queried and alerted on
 #[derive(Clone)]
 pub struct TransactionOrchestratorMetrics {
@@ -1798,7 +1970,7 @@ impl TransactionOrchestratorMetrics {
                 .unwrap(),
             wait_for_finality_finished: register_int_counter_with_registry!(
                 "tx_orchestrator_wait_for_finality_finished",
-                "Total number of txns Transaction Orchestrator gets responses from Quorum Driver before timeout, either success or failure",
+                "Total number of txns Transaction Orchestrator gets responses for before timeout, either success or failure",
                 registry;
                 MetricLevel::Warn,
             )
@@ -1841,7 +2013,8 @@ impl TransactionOrchestratorMetrics {
             early_cached_response: register_int_counter_with_registry!(
                 "tx_orchestrator_early_cached_response",
                 "Total number of requests returning cached results for already-executed transactions",
-                registry,
+                registry;
+                MetricLevel::Warn,
             )
                 .unwrap(),
             skip_effect_cert_events_cache_miss: register_int_counter_with_registry!(
@@ -1849,7 +2022,8 @@ impl TransactionOrchestratorMetrics {
                 "Number of skip-effect-certification responses rejected because the \
                  single submitter claimed to have events but the local cache did not \
                  corroborate them",
-                registry,
+                registry;
+                MetricLevel::Warn,
             )
                 .unwrap(),
             skip_effect_cert_checkpoint_overrode_driver: register_int_counter_with_registry!(
@@ -1857,7 +2031,8 @@ impl TransactionOrchestratorMetrics {
                 "Number of skip-effect-certification requests where local checkpoint \
                  inclusion completed before the TransactionDriver call returned; the \
                  driver future was cancelled and the response was rebuilt from cache",
-                registry,
+                registry;
+                MetricLevel::Warn,
             )
                 .unwrap(),
             request_latency_single_writer: request_latency
@@ -1895,6 +2070,27 @@ where
             .await
     }
 
+    async fn execute_transaction_with_metrics(
+        &self,
+        request: ExecuteTransactionRequestV1,
+        skip_certification: bool,
+        client_addr: Option<SocketAddr>,
+    ) -> (
+        Result<ExecuteTransactionResponseV1, QuorumDriverError>,
+        Option<TransactionExecutionMetrics>,
+    ) {
+        let mut deferred_metrics = None;
+        let result = self
+            .execute_transaction_v1_impl(
+                request,
+                skip_certification,
+                client_addr,
+                &mut deferred_metrics,
+            )
+            .await;
+        (result, deferred_metrics)
+    }
+
     fn simulate_transaction(
         &self,
         transaction: Transaction,
@@ -1915,6 +2111,12 @@ where
         digests: &[TransactionDigest],
         timeout: Duration,
     ) -> Result<BTreeMap<TransactionDigest, (CheckpointSequenceNumber, u64)>, IotaError> {
+        #[cfg(any(msim, fail_points))]
+        if let Some(result) =
+            iota_macros::handle_fail_point_arg("transaction-executor-checkpoint-inclusion-result")
+        {
+            return result;
+        }
         self.validator_state
             .wait_for_checkpoint_inclusion(digests, timeout)
             .await
@@ -2075,6 +2277,52 @@ impl Drop for TransactionSubmissionGuard {
 mod tests {
     use super::*;
 
+    #[test]
+    fn pcool_metrics_are_exposed_with_default_groups() {
+        let (filter, errors) = iota_metrics::MetricGroups::default().startup_filter(None);
+        assert!(errors.is_empty());
+        let registry = Registry::new_custom(None, None, Some(Arc::new(filter))).unwrap();
+        let driver = TransactionDriverMetrics::new(&registry);
+        let _orchestrator = TransactionOrchestratorMetrics::new(&registry);
+        driver
+            .drive_transaction_errors
+            .with_label_values(&["Unavailable"])
+            .inc();
+        driver
+            .validator_submit_transaction_errors
+            .with_label_values(&["validator", "Unavailable"])
+            .inc();
+        driver
+            .validator_submit_transaction_successes
+            .with_label_values(&["validator"])
+            .inc();
+        driver
+            .validator_selections
+            .with_label_values(&["validator"])
+            .inc();
+        driver
+            .transaction_retries
+            .with_label_values(&["success"])
+            .observe(0.0);
+
+        let families = registry.gather();
+        for (prefix, expected) in [("transaction_driver_", 20), ("tx_orchestrator_", 16)] {
+            assert_eq!(
+                families
+                    .iter()
+                    .filter(|family| family.name().starts_with(prefix))
+                    .count(),
+                expected,
+                "missing default metrics for {prefix}"
+            );
+        }
+        registry
+            .filter()
+            .set_runtime_filter(prometheus_filtered::FilterSource::new("off"))
+            .unwrap();
+        assert!(registry.gather().is_empty());
+    }
+
     fn acquire_driving(
         in_flight: &InFlightTransactions,
         tx_digest: TransactionDigest,
@@ -2215,6 +2463,124 @@ mod tests {
             None,
         );
         (state, orchestrator, tempdir, reconfig_tx)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn transaction_driver_request_metrics_track_outcomes() {
+        let (_state, orchestrator, _tempdir, _reconfig_tx) =
+            build_orchestrator_with_pcool(true).await;
+        for contains_shared_object in [false, true] {
+            orchestrator
+                .record_transaction_driver_request(contains_shared_object, async { Ok(()) })
+                .await
+                .unwrap();
+        }
+        for error in [
+            QuorumDriverError::TimeoutBeforeFinality,
+            QuorumDriverError::TimeoutBeforeFinalityWithErrors {
+                last_error: "unavailable".to_string(),
+            },
+            QuorumDriverError::SystemOverload {
+                overloaded_stake: 4000,
+                errors: vec![],
+            },
+            QuorumDriverError::SystemOverloadRetryAfter {
+                overload_stake: 4000,
+                errors: vec![],
+                retry_after_secs: 1,
+            },
+            QuorumDriverError::RejectedByValidators {
+                errors: vec!["rejected".to_string()],
+            },
+            QuorumDriverError::FailedWithTransientErrorAfterMaximumAttempts { total_attempts: 4 },
+        ] {
+            let result = orchestrator
+                .record_transaction_driver_request(false, async { Err::<(), _>(error.clone()) })
+                .await;
+            assert_eq!(result, Err(error));
+        }
+
+        let metrics = &orchestrator.metrics;
+        assert_eq!(metrics.total_req_received_single_writer.get(), 7);
+        assert_eq!(metrics.total_req_received_shared_object.get(), 1);
+        assert_eq!(metrics.good_response_single_writer.get(), 1);
+        assert_eq!(metrics.good_response_shared_object.get(), 1);
+        assert_eq!(metrics.wait_for_finality_finished.get(), 4);
+        assert_eq!(metrics.wait_for_finality_timeout.get(), 4);
+        assert_eq!(metrics.req_in_flight_single_writer.get(), 0);
+        assert_eq!(metrics.req_in_flight_shared_object.get(), 0);
+        assert_eq!(metrics.wait_for_finality_in_flight.get(), 0);
+        assert_eq!(metrics.request_latency_single_writer.get_sample_count(), 7);
+        assert_eq!(metrics.request_latency_shared_obj.get_sample_count(), 1);
+        assert_eq!(
+            metrics
+                .wait_for_finality_latency_single_writer
+                .get_sample_count(),
+            7
+        );
+        assert_eq!(
+            metrics
+                .wait_for_finality_latency_shared_obj
+                .get_sample_count(),
+            1
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn transaction_driver_request_metrics_defer_finality_until_completion() {
+        let (_state, orchestrator, _tempdir, _reconfig_tx) =
+            build_orchestrator_with_pcool(true).await;
+        let complete = orchestrator.start_transaction_driver_request(false);
+        let metrics = &orchestrator.metrics;
+        assert_eq!(metrics.total_req_received_single_writer.get(), 1);
+        assert_eq!(metrics.req_in_flight_single_writer.get(), 1);
+        assert_eq!(metrics.wait_for_finality_in_flight.get(), 1);
+        assert_eq!(metrics.good_response_single_writer.get(), 0);
+        assert_eq!(metrics.wait_for_finality_finished.get(), 0);
+        assert_eq!(metrics.wait_for_finality_timeout.get(), 0);
+        assert_eq!(
+            metrics
+                .wait_for_finality_latency_single_writer
+                .get_sample_count(),
+            0
+        );
+
+        complete(Err(QuorumDriverError::TimeoutBeforeFinality));
+
+        assert_eq!(metrics.req_in_flight_single_writer.get(), 0);
+        assert_eq!(metrics.wait_for_finality_in_flight.get(), 0);
+        assert_eq!(metrics.good_response_single_writer.get(), 0);
+        assert_eq!(metrics.wait_for_finality_finished.get(), 0);
+        assert_eq!(metrics.wait_for_finality_timeout.get(), 1);
+        assert_eq!(
+            metrics
+                .wait_for_finality_latency_single_writer
+                .get_sample_count(),
+            1
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn transaction_driver_request_metrics_release_gauges_on_cancellation() {
+        let (_state, orchestrator, _tempdir, _reconfig_tx) =
+            build_orchestrator_with_pcool(true).await;
+        let metrics = &orchestrator.metrics;
+        {
+            let request = orchestrator.record_transaction_driver_request(
+                true,
+                std::future::pending::<Result<(), QuorumDriverError>>(),
+            );
+            tokio::pin!(request);
+            assert!(futures::poll!(&mut request).is_pending());
+            assert_eq!(metrics.req_in_flight_shared_object.get(), 1);
+            assert_eq!(metrics.wait_for_finality_in_flight.get(), 1);
+        }
+        assert_eq!(metrics.req_in_flight_shared_object.get(), 0);
+        assert_eq!(metrics.wait_for_finality_in_flight.get(), 0);
+        assert_eq!(metrics.good_response_shared_object.get(), 0);
+        assert_eq!(metrics.wait_for_finality_finished.get(), 0);
+        assert_eq!(metrics.wait_for_finality_timeout.get(), 0);
+        assert_eq!(metrics.request_latency_shared_obj.get_sample_count(), 1);
     }
 
     /// A flag-off boot builds the quorum driver and runs WAL recovery at

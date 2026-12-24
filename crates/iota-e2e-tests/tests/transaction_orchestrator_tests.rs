@@ -43,6 +43,74 @@ fn make_socket_addr() -> std::net::SocketAddr {
     std::net::SocketAddr::new([127, 0, 0, 1].into(), 0)
 }
 
+#[cfg(msim)]
+fn assert_orchestrator_metrics(
+    families: &[prometheus_filtered::proto::MetricFamily],
+    requests: u64,
+    good_responses: u64,
+    timeouts: u64,
+    local_attempts: u64,
+    local_successes: u64,
+) {
+    let family = |name| {
+        families
+            .iter()
+            .find(|family| family.name() == name)
+            .unwrap_or_else(|| panic!("missing metric {name}"))
+    };
+    for (name, expected) in [
+        ("tx_orchestrator_total_req_received", requests),
+        ("tx_orchestrator_good_response", good_responses),
+        (
+            "tx_orchestrator_wait_for_finality_finished",
+            requests - timeouts,
+        ),
+        ("tx_orchestrator_wait_for_finality_timeout", timeouts),
+        ("tx_orchestrator_local_execution_success", local_successes),
+    ] {
+        let value: f64 = family(name)
+            .get_metric()
+            .iter()
+            .map(|metric| metric.get_counter().value())
+            .sum();
+        assert_eq!(value, expected as f64, "{name}");
+    }
+    let local_errors: f64 = [
+        "tx_orchestrator_local_execution_timeout",
+        "tx_orchestrator_local_execution_failure",
+    ]
+    .into_iter()
+    .flat_map(|name| family(name).get_metric())
+    .map(|metric| metric.get_counter().value())
+    .sum();
+    assert_eq!(local_errors, (local_attempts - local_successes) as f64);
+    for name in [
+        "tx_orchestrator_req_in_flight",
+        "tx_orchestrator_wait_for_finality_in_flight",
+        "tx_orchestrator_local_execution_in_flight",
+    ] {
+        assert!(
+            family(name)
+                .get_metric()
+                .iter()
+                .all(|metric| metric.get_gauge().value() == 0.0),
+            "{name}"
+        );
+    }
+    for (name, expected) in [
+        ("tx_orchestrator_request_latency", requests),
+        ("tx_orchestrator_wait_for_finality_latency", requests),
+        ("tx_orchestrator_local_execution_latency", local_attempts),
+    ] {
+        let count: u64 = family(name)
+            .get_metric()
+            .iter()
+            .map(|metric| metric.get_histogram().sample_count())
+            .sum();
+        assert_eq!(count, expected, "{name}");
+    }
+}
+
 #[sim_test]
 async fn test_blocking_execution() -> Result<(), anyhow::Error> {
     let _pcool_guard = override_pcool_flow(false);
@@ -601,7 +669,7 @@ async fn execute_transaction_v1() -> Result<(), anyhow::Error> {
     let handle = &test_cluster.fullnode_handle.iota_node;
     let orchestrator = handle.with(|n| n.transaction_orchestrator().as_ref().unwrap().clone());
 
-    let txn_count = 1;
+    let txn_count = 2;
     let mut txns = batch_make_transfer_transactions(context, txn_count).await;
     assert!(
         txns.len() >= txn_count,
@@ -653,6 +721,17 @@ async fn execute_transaction_v1() -> Result<(), anyhow::Error> {
         .collect::<Vec<_>>();
     actual_output_objects_received.sort_by_key(|&object_ref| object_ref.object_id);
     assert_eq!(expected_output_objects, actual_output_objects_received);
+
+    let (_, executed_locally) = orchestrator
+        .execute_transaction_block(
+            ExecuteTransactionRequestV1::new(txns.pop().unwrap()),
+            ExecuteTransactionRequestType::WaitForEffectsCert,
+            None,
+        )
+        .await?;
+    assert!(!executed_locally);
+    #[cfg(msim)]
+    assert_orchestrator_metrics(&handle.with(|node| node.gather_metrics()), 2, 2, 0, 0, 0);
 
     Ok(())
 }
@@ -715,7 +794,42 @@ async fn test_skip_effect_cert_reconciles_to_checkpointed() -> Result<(), anyhow
     assert!(response.input_objects.is_some());
     assert!(response.output_objects.is_some());
 
+    #[cfg(msim)]
+    assert_orchestrator_metrics(&handle.with(|node| node.gather_metrics()), 1, 1, 0, 1, 1);
+
     Ok(())
+}
+
+#[cfg(msim)]
+#[sim_test]
+async fn skip_effect_cert_cache_failures_are_not_good_responses() {
+    let test_cluster = TestClusterBuilder::new().build().await;
+    let handle = &test_cluster.fullnode_handle.iota_node;
+    let orchestrator =
+        handle.with(|node| node.transaction_orchestrator().as_ref().unwrap().clone());
+    let transactions = batch_make_transfer_transactions(&test_cluster.wallet, 2).await;
+    for (transaction, error) in transactions.into_iter().zip([
+        QuorumDriverError::TimeoutBeforeFinality,
+        QuorumDriverError::QuorumDriverInternal(IotaError::Storage(
+            "cache read failed".to_string(),
+        )),
+    ]) {
+        let injected_error = error.clone();
+        iota_macros::register_fail_point_arg(
+            "transaction-orchestrator-cache-read-error",
+            move || Some(injected_error.clone()),
+        );
+        let result = orchestrator
+            .execute_transaction_block(
+                ExecuteTransactionRequestV1::new(transaction),
+                ExecuteTransactionRequestType::WaitForLocalExecution,
+                None,
+            )
+            .await;
+        iota_macros::clear_fail_point("transaction-orchestrator-cache-read-error");
+        assert_eq!(result.unwrap_err(), error);
+    }
+    assert_orchestrator_metrics(&handle.with(|node| node.gather_metrics()), 2, 0, 1, 2, 2);
 }
 
 /// Under the P-COOL flow, a resubmission of an already-executed transaction
@@ -930,6 +1044,9 @@ async fn test_pcool_deduplicates_concurrent_submissions() -> Result<(), anyhow::
         "driver path must not write to the pending transaction log, found {pending:?}"
     );
 
+    #[cfg(msim)]
+    assert_orchestrator_metrics(&handle.with(|node| node.gather_metrics()), 2, 2, 0, 2, 2);
+
     Ok(())
 }
 
@@ -993,6 +1110,9 @@ async fn test_pcool_duplicate_submission_inherits_failure() -> Result<(), anyhow
         first_err, second_err,
         "the duplicate submission must inherit the in-flight submission's error"
     );
+
+    #[cfg(msim)]
+    assert_orchestrator_metrics(&handle.with(|node| node.gather_metrics()), 3, 1, 0, 3, 1);
 
     Ok(())
 }
@@ -1111,6 +1231,12 @@ async fn test_skip_effect_cert_timeout_without_quorum() -> Result<(), anyhow::Er
         )
         .await;
 
+    #[cfg(msim)]
+    let timed_out = matches!(
+        &result,
+        Err(QuorumDriverError::TimeoutBeforeFinality)
+            | Err(QuorumDriverError::TimeoutBeforeFinalityWithErrors { .. })
+    );
     match result {
         Err(QuorumDriverError::TimeoutBeforeFinality)
         | Err(QuorumDriverError::TimeoutBeforeFinalityWithErrors { .. })
@@ -1127,6 +1253,16 @@ async fn test_skip_effect_cert_timeout_without_quorum() -> Result<(), anyhow::Er
             response.effects.finality_info
         ),
     }
+
+    #[cfg(msim)]
+    assert_orchestrator_metrics(
+        &handle.with(|node| node.gather_metrics()),
+        2,
+        1,
+        u64::from(timed_out),
+        2,
+        1,
+    );
 
     Ok(())
 }
@@ -1327,6 +1463,25 @@ async fn test_submission_survives_caller_abort() -> Result<(), anyhow::Error> {
         }
     });
     tokio::time::sleep(Duration::from_secs(1)).await;
+    #[cfg(msim)]
+    {
+        let families = handle.with(|node| node.gather_metrics());
+        for name in [
+            "tx_orchestrator_req_in_flight",
+            "tx_orchestrator_wait_for_finality_in_flight",
+            "tx_orchestrator_local_execution_in_flight",
+        ] {
+            let value: f64 = families
+                .iter()
+                .find(|family| family.name() == name)
+                .unwrap()
+                .get_metric()
+                .iter()
+                .map(|metric| metric.get_gauge().value())
+                .sum();
+            assert_eq!(value, 1.0, "{name}");
+        }
+    }
     caller_task.abort();
     assert!(
         caller_task
