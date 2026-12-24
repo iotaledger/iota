@@ -933,6 +933,270 @@ async fn test_pcool_deduplicates_concurrent_submissions() -> Result<(), anyhow::
     Ok(())
 }
 
+/// A submission that fails with a retriable error is retried in the
+/// background: the caller receives the error, but the transaction still
+/// reaches finality once the transient condition clears — without any
+/// resubmission.
+#[cfg(msim)]
+#[sim_test]
+async fn test_pcool_background_retry_reaches_finality() -> Result<(), anyhow::Error> {
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_enable_pcool_flow_for_testing(true);
+        config
+    });
+
+    let mut test_cluster = TestClusterBuilder::new().build().await;
+    let context = &mut test_cluster.wallet;
+    let handle = &test_cluster.fullnode_handle.iota_node;
+    let orchestrator = handle.with(|n| n.transaction_orchestrator().as_ref().unwrap().clone());
+
+    let txn = batch_make_transfer_transactions(context, 1)
+        .await
+        .pop()
+        .expect("gas objects should produce at least one tx");
+    let digest = *txn.digest();
+
+    // Stop every validator so the first submission cannot reach consensus.
+    let validator_addresses = test_cluster.get_validator_pubkeys();
+    assert_eq!(validator_addresses.len(), 4);
+    for validator in &validator_addresses {
+        test_cluster.stop_node(validator);
+    }
+
+    let err = orchestrator
+        .execute_transaction_block(
+            ExecuteTransactionRequestV1::new(txn),
+            ExecuteTransactionRequestType::WaitForLocalExecution,
+            Some(make_socket_addr()),
+        )
+        .await
+        .expect_err("submission without quorum must fail");
+    assert!(
+        matches!(
+            err,
+            QuorumDriverError::TimeoutBeforeFinality
+                | QuorumDriverError::TimeoutBeforeFinalityWithErrors { .. }
+                | QuorumDriverError::FailedWithTransientErrorAfterMaximumAttempts { .. }
+        ),
+        "expected a retriable finality error, got {err:?}"
+    );
+
+    // Restore quorum. The background retry — no resubmission happens — must
+    // drive the transaction to finality on its own.
+    for validator in &validator_addresses {
+        test_cluster.start_node(validator).await;
+    }
+
+    let inclusion = handle
+        .state()
+        .wait_for_checkpoint_inclusion(&[digest], Duration::from_secs(300))
+        .await
+        .expect("wait_for_checkpoint_inclusion should not error");
+    assert!(
+        inclusion.contains_key(&digest),
+        "the background retry should drive the transaction to finality without a resubmission"
+    );
+
+    wait_for_background_retries_to_finish(&test_cluster).await;
+    assert_eq!(
+        fullnode_metric(&test_cluster, BACKGROUND_RETRY_STARTED, None),
+        1.0
+    );
+    assert_eq!(background_retry_attempts(&test_cluster, "success"), 1.0);
+    assert_eq!(
+        background_retry_attempts(&test_cluster, "non-retriable"),
+        0.0
+    );
+    assert_eq!(background_retry_attempts(&test_cluster, "exhausted"), 0.0);
+
+    Ok(())
+}
+
+/// A background retry that keeps failing with a retriable error stops after
+/// its last attempt.
+#[cfg(msim)]
+#[sim_test]
+async fn test_pcool_background_retry_stops_after_last_attempt() -> Result<(), anyhow::Error> {
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_enable_pcool_flow_for_testing(true);
+        config
+    });
+
+    let mut test_cluster = TestClusterBuilder::new().build().await;
+    let txn = batch_make_transfer_transactions(&mut test_cluster.wallet, 1)
+        .await
+        .pop()
+        .expect("gas objects should produce at least one tx");
+    let orchestrator = test_cluster
+        .fullnode_handle
+        .iota_node
+        .with(|n| n.transaction_orchestrator().as_ref().unwrap().clone());
+
+    // The validators stay stopped, so every attempt fails.
+    for validator in &test_cluster.get_validator_pubkeys() {
+        test_cluster.stop_node(validator);
+    }
+
+    orchestrator
+        .execute_transaction_block(
+            ExecuteTransactionRequestV1::new(txn),
+            ExecuteTransactionRequestType::WaitForLocalExecution,
+            Some(make_socket_addr()),
+        )
+        .await
+        .expect_err("submission without quorum must fail");
+
+    wait_for_background_retries_to_finish(&test_cluster).await;
+    assert_eq!(
+        fullnode_metric(&test_cluster, BACKGROUND_RETRY_STARTED, None),
+        1.0
+    );
+    assert_eq!(background_retry_attempts(&test_cluster, "retriable"), 9.0);
+    assert_eq!(background_retry_attempts(&test_cluster, "exhausted"), 1.0);
+    assert_eq!(background_retry_attempts(&test_cluster, "success"), 0.0);
+    assert_eq!(
+        background_retry_attempts(&test_cluster, "non-retriable"),
+        0.0
+    );
+
+    Ok(())
+}
+
+/// When the checkpoint wait gives up while the driver is still running, the
+/// race drops the driver, so the background retry starts from the checkpoint
+/// wait instead and drives the transaction to finality.
+#[cfg(msim)]
+#[sim_test]
+async fn test_pcool_background_retry_starts_when_checkpoint_wait_times_out()
+-> Result<(), anyhow::Error> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use iota_macros::{clear_fail_point, register_fail_point_async};
+
+    let _guard = ProtocolConfig::apply_overrides_for_testing(|_, mut config| {
+        config.set_enable_pcool_flow_for_testing(true);
+        config
+    });
+
+    let mut test_cluster = TestClusterBuilder::new().build().await;
+    let txn = batch_make_transfer_transactions(&mut test_cluster.wallet, 1)
+        .await
+        .pop()
+        .expect("gas objects should produce at least one tx");
+    let digest = *txn.digest();
+    let handle = &test_cluster.fullnode_handle.iota_node;
+    let orchestrator = handle.with(|n| n.transaction_orchestrator().as_ref().unwrap().clone());
+
+    // Hold only the first submission back for longer than the checkpoint
+    // wait, so the checkpoint wait times out first.
+    let delayed = Arc::new(AtomicBool::new(false));
+    register_fail_point_async("transaction-driver-submission-delay", move || {
+        let delayed = delayed.clone();
+        async move {
+            if !delayed.swap(true, Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        }
+    });
+
+    let err = orchestrator
+        .execute_transaction_block(
+            ExecuteTransactionRequestV1::new(txn),
+            ExecuteTransactionRequestType::WaitForLocalExecution,
+            Some(make_socket_addr()),
+        )
+        .await
+        .expect_err("the checkpoint wait must time out before the delayed submission");
+    assert!(
+        matches!(err, QuorumDriverError::TimeoutBeforeFinality),
+        "expected TimeoutBeforeFinality, got {err:?}"
+    );
+
+    let inclusion = handle
+        .state()
+        .wait_for_checkpoint_inclusion(&[digest], Duration::from_secs(300))
+        .await
+        .expect("wait_for_checkpoint_inclusion should not error");
+    assert!(
+        inclusion.contains_key(&digest),
+        "the background retry should drive the transaction to finality without a resubmission"
+    );
+
+    wait_for_background_retries_to_finish(&test_cluster).await;
+    clear_fail_point("transaction-driver-submission-delay");
+    assert_eq!(
+        fullnode_metric(
+            &test_cluster,
+            "tx_orchestrator_skip_effect_cert_checkpoint_overrode_driver",
+            None
+        ),
+        1.0
+    );
+    assert_eq!(
+        fullnode_metric(&test_cluster, BACKGROUND_RETRY_STARTED, None),
+        1.0
+    );
+    assert_eq!(background_retry_attempts(&test_cluster, "success"), 1.0);
+
+    Ok(())
+}
+
+#[cfg(msim)]
+const BACKGROUND_RETRY_STARTED: &str = "tx_orchestrator_background_retry_started";
+
+/// Sums the values of a fullnode metric, keeping only the series with the
+/// given `status` label when it is set.
+#[cfg(msim)]
+fn fullnode_metric(
+    test_cluster: &test_cluster::TestCluster,
+    name: &str,
+    status: Option<&str>,
+) -> f64 {
+    test_cluster
+        .fullnode_handle
+        .iota_node
+        .with(|node| node.gather_metrics())
+        .iter()
+        .filter(|family| family.name() == name)
+        .flat_map(|family| family.get_metric())
+        .filter(|metric| {
+            status.is_none_or(|status| {
+                metric
+                    .get_label()
+                    .iter()
+                    .any(|label| label.name() == "status" && label.value() == status)
+            })
+        })
+        // A series is either a counter or a gauge; the other one reads as 0.
+        .map(|metric| metric.get_counter().value() + metric.get_gauge().value())
+        .sum()
+}
+
+#[cfg(msim)]
+fn background_retry_attempts(test_cluster: &test_cluster::TestCluster, status: &str) -> f64 {
+    fullnode_metric(
+        test_cluster,
+        "tx_orchestrator_background_retry_attempts",
+        Some(status),
+    )
+}
+
+#[cfg(msim)]
+async fn wait_for_background_retries_to_finish(test_cluster: &test_cluster::TestCluster) {
+    timeout(Duration::from_secs(900), async {
+        while fullnode_metric(
+            test_cluster,
+            "tx_orchestrator_background_retry_in_progress",
+            None,
+        ) > 0.0
+        {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .await
+    .expect("background retries should finish");
+}
+
 /// A duplicate submission must inherit the outcome of the in-flight
 /// submission it waited on. With a transaction validators deterministically
 /// reject (its gas object version was already consumed), the duplicate must
