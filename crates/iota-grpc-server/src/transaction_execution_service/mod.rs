@@ -80,22 +80,12 @@ impl grpc_tx_service::transaction_execution_service_server::TransactionExecution
             request.into_inner(),
         )
         .await
-        .map(Response::new)
         .map_err(tonic::Status::from)?;
-        // Each batch item is invisible to the transport-level traffic control:
-        // account for every item so a batch is charged per item, and its
-        // embedded per-item errors feed the error policy.
-        if let Some(tally_handle) = &tally_handle {
-            tally_handle.tally_items(response.get_ref().transaction_results.iter().map(|result| {
-                match &result.result {
-                    Some(execute_transaction_result::Result::Error(error)) => {
-                        tonic::Code::from(error.code)
-                    }
-                    _ => tonic::Code::Ok,
-                }
-            }));
-        }
-        Ok(append_info_headers!(response, self.reader.clone()))
+        self.tally_items_check_size_and_append_info_headers(
+            response,
+            tally_handle.as_ref(),
+            "; the transactions may have been executed",
+        )
     }
 
     async fn simulate_transactions(
@@ -110,22 +100,8 @@ impl grpc_tx_service::transaction_execution_service_server::TransactionExecution
             request.into_inner(),
         )
         .await
-        .map(Response::new)
         .map_err(tonic::Status::from)?;
-        // Each batch item is invisible to the transport-level traffic control:
-        // account for every item so a batch is charged per item, and its
-        // embedded per-item errors feed the error policy.
-        if let Some(tally_handle) = &tally_handle {
-            tally_handle.tally_items(response.get_ref().transaction_results.iter().map(|result| {
-                match &result.result {
-                    Some(simulate_transaction_result::Result::Error(error)) => {
-                        tonic::Code::from(error.code)
-                    }
-                    _ => tonic::Code::Ok,
-                }
-            }));
-        }
-        Ok(append_info_headers!(response, self.reader.clone()))
+        self.tally_items_check_size_and_append_info_headers(response, tally_handle.as_ref(), "")
     }
 
     async fn view_function_calls(
@@ -141,23 +117,118 @@ impl grpc_tx_service::transaction_execution_service_server::TransactionExecution
             request.into_inner(),
         )
         .await
-        .map(Response::new)
         .map_err(tonic::Status::from)?;
+        self.tally_items_check_size_and_append_info_headers(response, tally_handle.as_ref(), "")
+    }
+}
+
+impl TransactionExecutionGrpcService {
+    /// Tallies each item of `response` for traffic control, then returns
+    /// `OutOfRange` if the encoded size of `response` is larger than the max
+    /// message size, then appends the info headers. `context` is appended to
+    /// the error message.
+    fn tally_items_check_size_and_append_info_headers<T: BatchResponse>(
+        &self,
+        response: T,
+        tally_handle: Option<&TallyHandle>,
+        context: &str,
+    ) -> Result<Response<T>, tonic::Status> {
         // Each batch item is invisible to the transport-level traffic control:
         // account for every item so a batch is charged per item, and its
-        // embedded per-item errors feed the error policy.
-        if let Some(tally_handle) = &tally_handle {
-            tally_handle.tally_items(response.get_ref().call_results.iter().map(|result| {
-                match &result.result {
-                    Some(view_function_call_result::Result::Error(error)) => {
-                        tonic::Code::from(error.code)
-                    }
-                    _ => tonic::Code::Ok,
-                }
-            }));
+        // embedded per-item errors feed the error policy. Tally before the
+        // size check: it returns early, and the items are already processed.
+        if let Some(tally_handle) = tally_handle {
+            tally_handle.tally_items(response.item_codes());
         }
-        Ok(append_info_headers!(response, self.reader.clone()))
+        check_response_size(&response, self.config.max_message_size_bytes(), context)?;
+        Ok(append_info_headers!(
+            Response::new(response),
+            self.reader.clone()
+        ))
     }
+}
+
+/// The encoded size of the results of a batch so far, to stop a batch whose
+/// response is already larger than the max message size.
+struct BatchResultsSize {
+    max_message_size_bytes: usize,
+    size_bytes: usize,
+}
+
+impl BatchResultsSize {
+    fn new(config: &iota_config::node::GrpcApiConfig) -> Self {
+        Self {
+            max_message_size_bytes: config.max_message_size_bytes() as usize,
+            size_bytes: 0,
+        }
+    }
+
+    /// Adds `result` and returns whether the results are now larger than the
+    /// max message size.
+    fn add_result_and_check_over_limit(&mut self, result: &impl prost::Message) -> bool {
+        let result_len = result.encoded_len();
+        self.size_bytes += result_len + crate::utils::repeated_field_item_overhead(result_len);
+        self.size_bytes > self.max_message_size_bytes
+    }
+}
+
+/// A batch response whose items carry their own status.
+trait BatchResponse: prost::Message {
+    /// The status code of each item.
+    fn item_codes(&self) -> impl Iterator<Item = tonic::Code>;
+}
+
+impl BatchResponse for ExecuteTransactionsResponse {
+    fn item_codes(&self) -> impl Iterator<Item = tonic::Code> {
+        self.transaction_results
+            .iter()
+            .map(|result| match &result.result {
+                Some(execute_transaction_result::Result::Error(error)) => {
+                    tonic::Code::from(error.code)
+                }
+                _ => tonic::Code::Ok,
+            })
+    }
+}
+
+impl BatchResponse for SimulateTransactionsResponse {
+    fn item_codes(&self) -> impl Iterator<Item = tonic::Code> {
+        self.transaction_results
+            .iter()
+            .map(|result| match &result.result {
+                Some(simulate_transaction_result::Result::Error(error)) => {
+                    tonic::Code::from(error.code)
+                }
+                _ => tonic::Code::Ok,
+            })
+    }
+}
+
+impl BatchResponse for ViewFunctionCallsResponse {
+    fn item_codes(&self) -> impl Iterator<Item = tonic::Code> {
+        self.call_results.iter().map(|result| match &result.result {
+            Some(view_function_call_result::Result::Error(error)) => tonic::Code::from(error.code),
+            _ => tonic::Code::Ok,
+        })
+    }
+}
+
+/// Returns `OutOfRange` if the encoded size of `response` is larger than
+/// `max_message_size_bytes`, so that the call fails in the handler. tonic
+/// checks the size only later, when it encodes the response for sending.
+/// `context` is appended to the error message.
+fn check_response_size<T: prost::Message>(
+    response: &T,
+    max_message_size_bytes: u32,
+    context: &str,
+) -> Result<(), tonic::Status> {
+    let encoded_len = response.encoded_len();
+    if encoded_len > max_message_size_bytes as usize {
+        return Err(tonic::Status::out_of_range(format!(
+            "response size ({encoded_len} bytes) exceeds max message size ({max_message_size_bytes} bytes){context}"
+        )));
+    }
+    Ok(())
 }
 
 // === Shared helpers for execute and simulate ===
@@ -778,4 +849,35 @@ async fn execute_single_transaction(
         .map_err(|e| e.with_context("failed to merge executed transaction"))?;
 
     Ok((digest, executed, rebuild_ctx))
+}
+
+#[cfg(test)]
+mod tests {
+    use iota_grpc_types::v1::bcs::BcsData;
+    use prost::Message;
+
+    use super::*;
+
+    /// `BcsData { bytes data = 1; }` encodes as a 1-byte tag, a 1-byte length
+    /// (for lengths under 128), and the data itself.
+    fn bcs_data_of_encoded_len(encoded_len: usize) -> BcsData {
+        BcsData::default().with_data(vec![0u8; encoded_len - 2])
+    }
+
+    #[test]
+    fn check_response_size_allows_exactly_the_max() {
+        let max = 100u32;
+        let response = bcs_data_of_encoded_len(max as usize);
+        assert_eq!(response.encoded_len(), max as usize);
+        assert!(check_response_size(&response, max, "").is_ok());
+    }
+
+    #[test]
+    fn check_response_size_rejects_one_byte_over_the_max() {
+        let max = 100u32;
+        let response = bcs_data_of_encoded_len(max as usize + 1);
+        assert_eq!(response.encoded_len(), max as usize + 1);
+        let status = check_response_size(&response, max, "").unwrap_err();
+        assert_eq!(status.code(), tonic::Code::OutOfRange);
+    }
 }
