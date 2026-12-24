@@ -1550,9 +1550,15 @@ impl<C: CoreThreadDispatcher> NetworkService for AuthorityService<C> {
             (dag_state.last_commit_index(), solid_commit_lag)
         };
         if self.exceeds_commit_lag_threshold(block_ref, last_commit_index) {
+            self.context
+                .peer_responsiveness
+                .record_rejected_bundle(peer, now);
             return Ok(BlockBundleOutcome::RejectedCommitLag);
         }
         if self.exceeds_solid_commit_lag_threshold(block_ref, solid_commit_lag) {
+            self.context
+                .peer_responsiveness
+                .record_rejected_bundle(peer, now);
             return Ok(BlockBundleOutcome::RejectedSolidCommitLag);
         }
 
@@ -2438,11 +2444,12 @@ mod tests {
     use crate::{
         CommitConsumer, CommitIndex, Round, Transaction, TransactionClient,
         authority_service::{
-            AuthorityService, BroadcastedBlockStream, FilterForHeaders, MAX_FILTER_SIZE, RefCursor,
-            SubscriptionCounter, TransactionCursor, check_first_commit_payloads, chunk_stream,
-            fast_sync_search_bound, filtered_header_info, header_fetch_response,
-            read_transaction_payloads, read_transactions_up_to_budget,
-            serialize_transactions_entry, transaction_fetch_response,
+            AuthorityService, BroadcastedBlockStream, COMMIT_LAG_MULTIPLIER, FilterForHeaders,
+            MAX_FILTER_SIZE, RefCursor, SubscriptionCounter, TransactionCursor,
+            check_first_commit_payloads, chunk_stream, fast_sync_search_bound,
+            filtered_header_info, header_fetch_response, read_transaction_payloads,
+            read_transactions_up_to_budget, serialize_transactions_entry,
+            transaction_fetch_response,
         },
         block_header::{
             BlockHeaderAPI, BlockHeaderDigest, BlockRef, CommitmentVerifiedTransactions,
@@ -2678,6 +2685,10 @@ mod tests {
                 .has_voted_for_commit(peer, 7),
             "commit votes of a dropped far-future block are still observed"
         );
+        assert!(
+            penalizes_missing_shard(&context, peer),
+            "a peer's own far-future block does not excuse its missing shards"
+        );
 
         let error = fixture
             .authority_service
@@ -2759,6 +2770,21 @@ mod tests {
             dag_state,
             tx_message_receiver,
         }
+    }
+
+    /// Records that `peer` sent no shard of a block of authority 1 completed
+    /// now, and returns whether it was penalized for it.
+    fn penalizes_missing_shard(context: &Context, peer: AuthorityIndex) -> bool {
+        let author = context.committee.to_authority_index(1).unwrap();
+        let now = context.clock.timestamp_utc_ms();
+        context.peer_responsiveness.record_shard_deliveries(
+            author,
+            now,
+            &BTreeMap::new(),
+            &[peer],
+            now + 1_000,
+        );
+        context.peer_responsiveness.shard_delivery(peer, author).1
     }
 
     /// A block of authority 0 at `round`; `ancestors` only varies the digest.
@@ -3136,6 +3162,10 @@ mod tests {
                 .get(),
             1,
         );
+        assert!(
+            !penalizes_missing_shard(&context, peer),
+            "a shard missing around the rejection may have been in the rejected bundle"
+        );
 
         // Solidify up to leader round 2: the lag is exactly the threshold,
         // which is accepted.
@@ -3163,6 +3193,57 @@ mod tests {
             .unwrap();
         assert_eq!(outcome, BlockBundleOutcome::ForwardedToCore);
         assert_eq!(fixture.core_dispatcher.get_blocks(), vec![input_block]);
+    }
+
+    /// A bundle is rejected while the local commit index lags the quorum commit
+    /// index by more than `commit_sync_batch_size * COMMIT_LAG_MULTIPLIER`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_handle_subscribed_block_bundle_rejects_when_commit_lags() {
+        let (context, _keys) = Context::new_for_test(4);
+        let context = Arc::new(context);
+        let mut fixture = stream_fixture(context.clone());
+        let mut encoder = create_encoder(&context);
+
+        // A quorum votes for a commit past the threshold while the local node
+        // has none.
+        let quorum_commit_index =
+            context.parameters.commit_sync_batch_size * COMMIT_LAG_MULTIPLIER + 1;
+        for author in 1..=3 {
+            fixture.authority_service.commit_vote_monitor.observe_block(
+                &VerifiedBlockHeader::new_for_test(
+                    TestBlockHeader::new(1, author)
+                        .set_commit_votes(vec![CommitRef::new(
+                            quorum_commit_index,
+                            CommitDigest::MIN,
+                        )])
+                        .build(),
+                ),
+            );
+        }
+
+        let peer = context.committee.to_authority_index(0).unwrap();
+        let input_block = VerifiedBlock::new_for_test(
+            TestBlockHeader::new_with_commitment(1, 0, &context, &mut encoder).build(),
+        );
+        let outcome = fixture
+            .authority_service
+            .handle_subscribed_block_bundle(
+                peer,
+                SerializedBlockBundle::try_from(input_block).unwrap(),
+                &mut encoder,
+                &mut StreamPosition::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, BlockBundleOutcome::RejectedCommitLag);
+        assert!(
+            fixture.tx_message_receiver.try_recv().is_err(),
+            "a rejected bundle must not feed the shard reconstructor"
+        );
+        assert!(
+            !penalizes_missing_shard(&context, peer),
+            "a shard missing around the rejection may have been in the rejected bundle"
+        );
     }
 
     /// During fast sync commits are applied in bulk before their payloads
