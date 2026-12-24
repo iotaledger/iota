@@ -66,6 +66,9 @@
 //!     wrapped, unwrapped, published) derived from the transaction's effects and input/output
 //!     objects.
 //!
+//! A read whose mask needs an object the node has pruned fails with
+//! `FAILED_PRECONDITION`; narrow the `read_mask`.
+//!
 //! ## Event Fields
 //! - `events` - includes all event fields (all events of all transactions in the checkpoint)
 //!   - `events.bcs` - the full BCS-encoded event
