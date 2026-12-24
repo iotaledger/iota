@@ -4,8 +4,8 @@
 
 use async_graphql::{connection::Connection, *};
 use iota_json_rpc_types::{Stake as RpcStakedIota, StakeStatus as RpcStakeStatus};
+use iota_sdk_move_types::iota_system::staking_pool::StakedIota as NativeStakedIota;
 use iota_sdk_types::StructTag;
-use iota_types::governance::StakedIota as NativeStakedIota;
 
 use crate::{
     config::DEFAULT_PAGE_SIZE,
@@ -320,7 +320,7 @@ impl StakedIota {
     async fn activated_epoch(&self, ctx: &Context<'_>) -> Result<Option<Epoch>> {
         Epoch::query(
             ctx,
-            Some(self.native.activation_epoch()),
+            Some(self.native.stake_activation_epoch()),
             self.super_.super_.checkpoint_viewed_at,
         )
         .await
@@ -331,7 +331,8 @@ impl StakedIota {
     async fn requested_epoch(&self, ctx: &Context<'_>) -> Result<Option<Epoch>> {
         Epoch::query(
             ctx,
-            Some(self.native.request_epoch()),
+            // TODO: this might change when we implement warm up period.
+            Some(self.native.stake_activation_epoch().saturating_sub(1)),
             self.super_.super_.checkpoint_viewed_at,
         )
         .await
@@ -340,7 +341,7 @@ impl StakedIota {
 
     /// The object id of the validator staking pool this stake belongs to.
     async fn pool_id(&self) -> Option<IotaAddress> {
-        Some(self.native.pool_id().into())
+        Some((*self.native.pool_id()).into())
     }
 
     /// The IOTA that was initially staked.

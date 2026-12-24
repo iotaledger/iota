@@ -14,10 +14,8 @@ use iota_indexer::{
     store::PgIndexerStore,
 };
 use iota_json_rpc_types::Stake as RpcStakedIota;
-use iota_types::{
-    governance::StakedIota as NativeStakedIota,
-    iota_system_state::iota_system_state_summary::IotaSystemStateSummary as NativeIotaSystemStateSummary,
-};
+use iota_sdk_move_types::iota_system::staking_pool::StakedIota as NativeStakedIota;
+use iota_types::iota_system_state::iota_system_state_summary::IotaSystemStateSummary as NativeIotaSystemStateSummary;
 use prometheus_filtered::Registry;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
