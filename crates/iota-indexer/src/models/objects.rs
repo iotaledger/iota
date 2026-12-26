@@ -615,6 +615,56 @@ impl TryFrom<CoinBalance> for Balance {
     }
 }
 
+#[derive(Queryable, Insertable, Selectable, Debug, Identifiable, Clone, QueryableByName)]
+#[diesel(table_name = objects_backward_history, primary_key(superseded_at_checkpoint, object_id, object_version))]
+pub struct StoredBackwardHistoryObject {
+    pub object_id: Vec<u8>,
+    pub object_version: i64,
+    pub object_status: i16,
+    pub object_digest: Option<Vec<u8>>,
+    pub superseded_at_checkpoint: i64,
+    pub owner_type: Option<i16>,
+    pub owner_id: Option<Vec<u8>>,
+    pub object_type: Option<String>,
+    pub object_type_package: Option<Vec<u8>>,
+    pub object_type_module: Option<String>,
+    pub object_type_name: Option<String>,
+    pub serialized_object: Option<Vec<u8>>,
+    pub coin_type: Option<String>,
+    pub coin_balance: Option<i64>,
+    pub df_kind: Option<i16>,
+}
+
+impl StoredBackwardHistoryObject {
+    /// Builds a backward history entry with no object data.
+    ///
+    /// Used for `NotYetCreated` and `WrappedOrDeleted` statuses.
+    pub fn from_empty(
+        object_id: ObjectId,
+        object_version: i64,
+        status: ObjectStatus,
+        superseded_at_checkpoint: i64,
+    ) -> Self {
+        Self {
+            object_id: object_id.as_bytes().to_vec(),
+            object_version,
+            object_status: status as i16,
+            object_digest: None,
+            superseded_at_checkpoint,
+            owner_type: None,
+            owner_id: None,
+            object_type: None,
+            object_type_package: None,
+            object_type_module: None,
+            object_type_name: None,
+            serialized_object: None,
+            coin_type: None,
+            coin_balance: None,
+            df_kind: None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use iota_sdk_types::{
@@ -717,56 +767,6 @@ mod tests {
             None => {
                 panic!("object_type should not be none");
             }
-        }
-    }
-}
-
-#[derive(Queryable, Insertable, Selectable, Debug, Identifiable, Clone, QueryableByName)]
-#[diesel(table_name = objects_backward_history, primary_key(superseded_at_checkpoint, object_id, object_version))]
-pub struct StoredBackwardHistoryObject {
-    pub object_id: Vec<u8>,
-    pub object_version: i64,
-    pub object_status: i16,
-    pub object_digest: Option<Vec<u8>>,
-    pub superseded_at_checkpoint: i64,
-    pub owner_type: Option<i16>,
-    pub owner_id: Option<Vec<u8>>,
-    pub object_type: Option<String>,
-    pub object_type_package: Option<Vec<u8>>,
-    pub object_type_module: Option<String>,
-    pub object_type_name: Option<String>,
-    pub serialized_object: Option<Vec<u8>>,
-    pub coin_type: Option<String>,
-    pub coin_balance: Option<i64>,
-    pub df_kind: Option<i16>,
-}
-
-impl StoredBackwardHistoryObject {
-    /// Builds a backward history entry with no object data.
-    ///
-    /// Used for `NotYetCreated` and `WrappedOrDeleted` statuses.
-    pub fn from_empty(
-        object_id: ObjectId,
-        object_version: i64,
-        status: ObjectStatus,
-        superseded_at_checkpoint: i64,
-    ) -> Self {
-        Self {
-            object_id: object_id.as_bytes().to_vec(),
-            object_version,
-            object_status: status as i16,
-            object_digest: None,
-            superseded_at_checkpoint,
-            owner_type: None,
-            owner_id: None,
-            object_type: None,
-            object_type_package: None,
-            object_type_module: None,
-            object_type_name: None,
-            serialized_object: None,
-            coin_type: None,
-            coin_balance: None,
-            df_kind: None,
         }
     }
 }

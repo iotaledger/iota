@@ -272,6 +272,61 @@ fn update_tcp_port_in_multiaddr(addr: &Multiaddr, port: u16) -> Multiaddr {
     .expect("tcp protocol at index 1")
 }
 
+#[derive(Clone)]
+struct RequestLifetimeLayer<M: MetricsCallbackProvider> {
+    metrics_provider: M,
+}
+
+impl<M: MetricsCallbackProvider, S> Layer<S> for RequestLifetimeLayer<M> {
+    type Service = RequestLifetime<M, S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        RequestLifetime {
+            inner,
+            metrics_provider: self.metrics_provider.clone(),
+            path: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RequestLifetime<M: MetricsCallbackProvider, S> {
+    inner: S,
+    metrics_provider: M,
+    path: Option<String>,
+}
+
+impl<M: MetricsCallbackProvider, S, RequestBody> Service<Request<RequestBody>>
+    for RequestLifetime<M, S>
+where
+    S: Service<Request<RequestBody>>,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: Request<RequestBody>) -> Self::Future {
+        if self.path.is_none() {
+            let path = request.uri().path().to_string();
+            self.metrics_provider.on_start(&path);
+            self.path = Some(path);
+        }
+        self.inner.call(request)
+    }
+}
+
+impl<M: MetricsCallbackProvider, S> Drop for RequestLifetime<M, S> {
+    fn drop(&mut self) {
+        if let Some(path) = &self.path {
+            self.metrics_provider.on_drop(path)
+        }
+    }
+}
+
 #[cfg(test)]
 mod test {
     use std::{
@@ -1017,60 +1072,5 @@ mod test {
         assert_eq!(*paths.0.lock().unwrap(), ["invalid"]);
 
         server.server_handle.shutdown().await;
-    }
-}
-
-#[derive(Clone)]
-struct RequestLifetimeLayer<M: MetricsCallbackProvider> {
-    metrics_provider: M,
-}
-
-impl<M: MetricsCallbackProvider, S> Layer<S> for RequestLifetimeLayer<M> {
-    type Service = RequestLifetime<M, S>;
-
-    fn layer(&self, inner: S) -> Self::Service {
-        RequestLifetime {
-            inner,
-            metrics_provider: self.metrics_provider.clone(),
-            path: None,
-        }
-    }
-}
-
-#[derive(Clone)]
-struct RequestLifetime<M: MetricsCallbackProvider, S> {
-    inner: S,
-    metrics_provider: M,
-    path: Option<String>,
-}
-
-impl<M: MetricsCallbackProvider, S, RequestBody> Service<Request<RequestBody>>
-    for RequestLifetime<M, S>
-where
-    S: Service<Request<RequestBody>>,
-{
-    type Response = S::Response;
-    type Error = S::Error;
-    type Future = S::Future;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
-    }
-
-    fn call(&mut self, request: Request<RequestBody>) -> Self::Future {
-        if self.path.is_none() {
-            let path = request.uri().path().to_string();
-            self.metrics_provider.on_start(&path);
-            self.path = Some(path);
-        }
-        self.inner.call(request)
-    }
-}
-
-impl<M: MetricsCallbackProvider, S> Drop for RequestLifetime<M, S> {
-    fn drop(&mut self) {
-        if let Some(path) = &self.path {
-            self.metrics_provider.on_drop(path)
-        }
     }
 }

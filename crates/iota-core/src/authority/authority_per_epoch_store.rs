@@ -7445,8 +7445,8 @@ impl AuthorityPerEpochStore {
 
                             let suggested_gas_price = previously_deferred_tx_digests
                                 .get(verified_executable_tx.digest())
-                                .map_or_else(
-                                    || current_commit_suggested_gas_price,
+                                .map_or(
+                                    current_commit_suggested_gas_price,
                                     |deferral_key_suggested_gas_price_pair| {
                                         deferral_key_suggested_gas_price_pair
                                             .1

@@ -249,6 +249,92 @@ fn normalize(err: ErrorCode) -> Weight {
     }
 }
 
+async fn process_request<L: Logger>(
+    req: Request<'_>,
+    api_version: Option<&str>,
+    call: CallData<'_, L>,
+) -> MethodResponse {
+    let CallData {
+        methods,
+        rpc_router,
+        logger,
+        extensions,
+        max_response_body_size,
+        request_start,
+    } = call;
+    let conn_id = ConnectionId(0); // unused
+
+    let name = rpc_router.route(&req.method, api_version);
+    let params = Params::new(req.params.as_ref().map(|params| params.get()));
+
+    let id = req.id;
+
+    let response = match methods.method_with_name(name) {
+        None => {
+            logger.on_call(name, params.clone(), MethodKind::NotFound);
+            MethodResponse::error(id, ErrorObject::from(ErrorCode::MethodNotFound))
+        }
+        Some((name, method)) => match method {
+            MethodCallback::Sync(callback) => {
+                logger.on_call(name, params.clone(), MethodKind::MethodCall);
+                (callback)(
+                    id,
+                    params,
+                    max_response_body_size as usize,
+                    extensions.clone(),
+                )
+            }
+            MethodCallback::Async(callback) => {
+                logger.on_call(name, params.clone(), MethodKind::MethodCall);
+
+                let id = id.into_owned();
+                let params = params.into_owned();
+
+                (callback)(
+                    id,
+                    params,
+                    conn_id,
+                    max_response_body_size as usize,
+                    extensions.clone(),
+                )
+                .await
+            }
+            MethodCallback::Subscription(_) | MethodCallback::Unsubscription(_) => {
+                logger.on_call(name, params.clone(), MethodKind::NotFound);
+                // Subscriptions not supported on HTTP
+                MethodResponse::error(id, ErrorObject::from(ErrorCode::InternalError))
+            }
+        },
+    };
+
+    logger.on_result(
+        name,
+        response.is_success(),
+        response.as_error_code(),
+        request_start,
+    );
+    response
+}
+
+/// Figure out if this is a sufficiently complete request that we can extract an
+/// [`Id`] out of, or just plain unparsable garbage.
+pub fn prepare_error(data: &str) -> (Id<'_>, ErrorCode) {
+    match serde_json::from_str::<InvalidRequest>(data) {
+        Ok(InvalidRequest { id }) => (id, ErrorCode::InvalidRequest),
+        Err(_) => (Id::Null, ErrorCode::ParseError),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CallData<'a, L: Logger> {
+    logger: &'a L,
+    methods: &'a Methods,
+    rpc_router: &'a RpcRouter,
+    extensions: &'a Extensions,
+    max_response_body_size: u32,
+    request_start: L::Instant,
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -400,90 +486,4 @@ mod tests {
             Weight::one()
         );
     }
-}
-
-async fn process_request<L: Logger>(
-    req: Request<'_>,
-    api_version: Option<&str>,
-    call: CallData<'_, L>,
-) -> MethodResponse {
-    let CallData {
-        methods,
-        rpc_router,
-        logger,
-        extensions,
-        max_response_body_size,
-        request_start,
-    } = call;
-    let conn_id = ConnectionId(0); // unused
-
-    let name = rpc_router.route(&req.method, api_version);
-    let params = Params::new(req.params.as_ref().map(|params| params.get()));
-
-    let id = req.id;
-
-    let response = match methods.method_with_name(name) {
-        None => {
-            logger.on_call(name, params.clone(), MethodKind::NotFound);
-            MethodResponse::error(id, ErrorObject::from(ErrorCode::MethodNotFound))
-        }
-        Some((name, method)) => match method {
-            MethodCallback::Sync(callback) => {
-                logger.on_call(name, params.clone(), MethodKind::MethodCall);
-                (callback)(
-                    id,
-                    params,
-                    max_response_body_size as usize,
-                    extensions.clone(),
-                )
-            }
-            MethodCallback::Async(callback) => {
-                logger.on_call(name, params.clone(), MethodKind::MethodCall);
-
-                let id = id.into_owned();
-                let params = params.into_owned();
-
-                (callback)(
-                    id,
-                    params,
-                    conn_id,
-                    max_response_body_size as usize,
-                    extensions.clone(),
-                )
-                .await
-            }
-            MethodCallback::Subscription(_) | MethodCallback::Unsubscription(_) => {
-                logger.on_call(name, params.clone(), MethodKind::NotFound);
-                // Subscriptions not supported on HTTP
-                MethodResponse::error(id, ErrorObject::from(ErrorCode::InternalError))
-            }
-        },
-    };
-
-    logger.on_result(
-        name,
-        response.is_success(),
-        response.as_error_code(),
-        request_start,
-    );
-    response
-}
-
-/// Figure out if this is a sufficiently complete request that we can extract an
-/// [`Id`] out of, or just plain unparsable garbage.
-pub fn prepare_error(data: &str) -> (Id<'_>, ErrorCode) {
-    match serde_json::from_str::<InvalidRequest>(data) {
-        Ok(InvalidRequest { id }) => (id, ErrorCode::InvalidRequest),
-        Err(_) => (Id::Null, ErrorCode::ParseError),
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct CallData<'a, L: Logger> {
-    logger: &'a L,
-    methods: &'a Methods,
-    rpc_router: &'a RpcRouter,
-    extensions: &'a Extensions,
-    max_response_body_size: u32,
-    request_start: L::Instant,
 }
